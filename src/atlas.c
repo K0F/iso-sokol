@@ -1667,6 +1667,294 @@ static void draw_m3app_building(
     }
 }
 
+// Milestone 3B-1: Grenadier (role=0, 6x8), Scout (role=1, 6x8), Bazooka AT (role=2, 7x8)
+static void draw_m3b1_infantry(atlas_t* a, sprite_id_t id, int ox, int oy, int dir, int pose, int role) {
+    int sw = (role == 2) ? 7 : 6;
+    int sh = 8;
+    register_rect(a, id, ox, oy, sw, sh, (float)sw * 0.5f, 7.0f);
+
+    static const int8_t k_dx[8] = {  1,  1,  0, -1, -1, -1,  0,  1 };
+    static const int8_t k_dy[8] = {  0,  1,  1,  1,  0, -1, -1, -1 };
+    int dx = k_dx[dir & 7];
+    int dy = k_dy[dir & 7];
+
+    uint32_t helmet = (role == 1) ? rgba(92, 108, 82, 255)
+                    : ((role == 0) ? rgba(154, 168, 134, 255) : rgba(168, 164, 148, 255));
+    uint32_t helmet_d = (role == 1) ? rgba(64, 76, 58, 255) : rgba(102, 106, 94, 255);
+    uint32_t face = rgba(226, 190, 152, 255);
+    uint32_t torso_lit = (role == 1) ? rgba(188, 200, 174, 255) : rgba(234, 234, 232, 255);
+    uint32_t torso_shd = (role == 1) ? rgba(132, 144, 122, 255) : rgba(174, 174, 172, 255);
+    uint32_t legs = rgba(74, 76, 72, 255);
+    uint32_t boot = rgba(36, 34, 32, 255);
+    uint32_t pack = (role == 0) ? rgba(124, 132, 76, 255) : rgba(112, 92, 64, 255);
+    uint32_t tube = rgba(76, 84, 62, 255);
+    uint32_t warhead = rgba(224, 162, 54, 255);
+
+    if (pose == 2) {
+        int hx = (dx < 0) ? 1 : ((dx > 0) ? (sw - 2) : 2);
+        put_px(a, ox, oy, hx, 4, sw, sh, helmet);
+        put_px(a, ox, oy, hx, 5, sw, sh, (dy >= 0) ? face : helmet_d);
+        put_px(a, ox, oy, 2, 5, sw, sh, torso_lit);
+        put_px(a, ox, oy, 3, 5, sw, sh, torso_shd);
+        put_px(a, ox, oy, (dx < 0) ? 4 : 1, 6, sw, sh, legs);
+        put_px(a, ox, oy, (dx < 0) ? 5 : 0, 6, sw, sh, boot);
+        if (role == 2) {
+            put_px(a, ox, oy, hx - dx, 4, sw, sh, tube);
+            put_px(a, ox, oy, hx + dx, 4, sw, sh, tube);
+            put_px(a, ox, oy, hx + dx * 2, 4, sw, sh, warhead);
+        } else {
+            put_px(a, ox, oy, hx + dx, 5, sw, sh, (role == 0) ? pack : rgba(44, 48, 50, 255));
+        }
+        return;
+    }
+
+    int cx = (role == 2) ? 3 : 2;
+    put_px(a, ox, oy, cx, 0, sw, sh, helmet);
+    put_px(a, ox, oy, cx + 1, 0, sw, sh, helmet_d);
+    put_px(a, ox, oy, cx, 1, sw, sh, (dy >= 0) ? face : helmet);
+    put_px(a, ox, oy, cx + 1, 1, sw, sh, (dy >= 0) ? face : helmet_d);
+
+    put_px(a, ox, oy, cx, 2, sw, sh, torso_lit);
+    put_px(a, ox, oy, cx + 1, 2, sw, sh, torso_shd);
+    put_px(a, ox, oy, cx, 3, sw, sh, torso_lit);
+    put_px(a, ox, oy, cx + 1, 3, sw, sh, torso_shd);
+    put_px(a, ox, oy, cx, 4, sw, sh, torso_shd);
+    put_px(a, ox, oy, cx + 1, 4, sw, sh, torso_shd);
+
+    int l_off = (pose == 0) ? 0 : 1;
+    int r_off = (pose == 0) ? 1 : 0;
+    put_px(a, ox, oy, cx - l_off, 5, sw, sh, legs);
+    put_px(a, ox, oy, cx - l_off, 6, sw, sh, boot);
+    put_px(a, ox, oy, cx + 1 + r_off, 5, sw, sh, legs);
+    put_px(a, ox, oy, cx + 1 + r_off, 6, sw, sh, boot);
+
+    if (role == 0) {
+        // Grenadier: grenade bandolier satchel + short stubby launcher/grenade arc
+        put_px(a, ox, oy, cx - 1, 2, sw, sh, pack);
+        put_px(a, ox, oy, cx - 1, 3, sw, sh, rgba(84, 96, 56, 255));
+        int gx = cx + (dx >= 0 ? 1 : 0);
+        put_px(a, ox, oy, gx + dx, 2, sw, sh, rgba(64, 72, 54, 255));
+        put_px(a, ox, oy, gx + dx, 3, sw, sh, rgba(44, 48, 44, 255));
+    } else if (role == 1) {
+        // Scout: light recon scarf/hood + compact carbine + bright binocular glint
+        put_px(a, ox, oy, cx, 2, sw, sh, rgba(168, 178, 148, 255));
+        int gx = cx + (dx >= 0 ? 1 : 0);
+        put_px(a, ox, oy, gx + dx, 2, sw, sh, rgba(112, 198, 224, 255)); /* optics glint */
+        put_px(a, ox, oy, gx + dx, 3, sw, sh, rgba(42, 46, 48, 255));
+    } else {
+        // Bazooka AT: prominent shoulder-mounted anti-tank launcher tube + amber rocket tip
+        int sd = (dx >= 0) ? 1 : -1;
+        put_px(a, ox, oy, cx - sd * 2, 2, sw, sh, rgba(42, 44, 42, 255)); /* rear exhaust bell */
+        put_px(a, ox, oy, cx - sd,     2, sw, sh, tube);
+        put_px(a, ox, oy, cx,          2, sw, sh, tube);
+        put_px(a, ox, oy, cx + sd,     2, sw, sh, tube);
+        put_px(a, ox, oy, cx + sd * 2, 2, sw, sh, warhead);
+    }
+}
+
+static void draw_drone_sprites(atlas_t* a, int ox0, int oy) {
+    // 12x10 tactical quad-rotor scouting drone (2 rotor frames + crashed wreck)
+    for (int f = 0; f < 2; f++) {
+        int ox = ox0 + f * 16;
+        register_rect(a, (f == 0) ? SPR_DRONE0 : SPR_DRONE1, ox, oy, 12, 10, 6.0f, 5.0f);
+        uint32_t arm  = rgba(78, 84, 90, 255);
+        uint32_t body = rgba(226, 232, 238, 255);
+        uint32_t dark = rgba(38, 42, 48, 255);
+        uint32_t lens = rgba(102, 224, 252, 255);
+        uint32_t rot  = (f == 0) ? rgba(196, 210, 220, 210) : rgba(140, 158, 170, 175);
+
+        // X-frame arms
+        for (int i = 0; i < 4; i++) {
+            put_px(a, ox, oy, 2 + i, 2 + i, 12, 10, arm);
+            put_px(a, ox, oy, 9 - i, 2 + i, 12, 10, arm);
+            put_px(a, ox, oy, 2 + i, 7 - i, 12, 10, arm);
+            put_px(a, ox, oy, 9 - i, 7 - i, 12, 10, arm);
+        }
+        // Central avionics pod + optics dome
+        for (int y = 3; y <= 6; y++) {
+            for (int x = 4; x <= 7; x++) {
+                put_px(a, ox, oy, x, y, 12, 10, (y == 3 || x == 4) ? body : rgba(164, 172, 180, 255));
+            }
+        }
+        put_px(a, ox, oy, 5, 5, 12, 10, lens);
+        put_px(a, ox, oy, 6, 5, 12, 10, lens);
+        put_px(a, ox, oy, 4, 3, 12, 10, dark);
+        put_px(a, ox, oy, 7, 6, 12, 10, dark);
+
+        // 4 spinning rotor blurs alternating orientation per frame
+        static const int rx[4] = { 2, 9, 2, 9 };
+        static const int ry[4] = { 2, 2, 7, 7 };
+        for (int r = 0; r < 4; r++) {
+            put_px(a, ox, oy, rx[r], ry[r], 12, 10, dark);
+            if (f == 0) {
+                put_px(a, ox, oy, rx[r] - 1, ry[r], 12, 10, rot);
+                put_px(a, ox, oy, rx[r] + 1, ry[r], 12, 10, rot);
+            } else {
+                put_px(a, ox, oy, rx[r], ry[r] - 1, 12, 10, rot);
+                put_px(a, ox, oy, rx[r], ry[r] + 1, 12, 10, rot);
+            }
+        }
+    }
+
+    // SPR_WRECK_DRONE (12x10 charred bent quadcopter wreckage)
+    int wox = ox0 + 32;
+    register_rect(a, SPR_WRECK_DRONE, wox, oy, 12, 10, 6.0f, 5.0f);
+    for (int y = 3; y <= 7; y++) {
+        for (int x = 3; x <= 8; x++) {
+            uint32_t h = hash2d(x, y, 2111u);
+            if ((h & 3u) == 0u) continue;
+            uint32_t c = ((h % 7u) == 0u) ? rgba(214, 96, 36, 255) : rgba(54, 52, 50, 255);
+            put_px(a, wox, oy, x, y, 12, 10, c);
+        }
+    }
+    put_px(a, wox, oy, 2, 3, 12, 10, rgba(72, 70, 68, 255));
+    put_px(a, wox, oy, 9, 6, 12, 10, rgba(72, 70, 68, 255));
+}
+
+static void draw_ltank_dir(atlas_t* a, sprite_id_t id, int ox, int oy, int dir) {
+    float ang = (float)dir * (TWO_PI_F / 16.0f);
+    const vox_box_t boxes[5] = {
+        { -4.2f, 4.2f, -3.4f, -2.0f, 0.0f, 1.6f, rgba(84, 86, 82, 255), rgba(62, 64, 62, 255), rgba(42, 44, 42, 255) },
+        { -4.2f, 4.2f,  2.0f,  3.4f, 0.0f, 1.6f, rgba(84, 86, 82, 255), rgba(62, 64, 62, 255), rgba(42, 44, 42, 255) },
+        { -4.0f, 4.2f, -2.2f,  2.2f, 0.7f, 2.6f, rgba(232, 234, 228, 255), rgba(186, 188, 184, 255), rgba(136, 138, 136, 255) },
+        { -1.8f, 1.8f, -1.6f,  1.6f, 2.6f, 4.3f, rgba(248, 248, 244, 255), rgba(202, 204, 200, 255), rgba(148, 150, 148, 255) },
+        {  1.4f, 7.0f, -0.45f, 0.45f, 3.4f, 4.2f, rgba(168, 174, 180, 255), rgba(112, 118, 124, 255), rgba(68, 72, 76, 255) },
+    };
+    render_vehicle_voxel(a, id, ox, oy, 18, 14, ang, boxes, 5);
+}
+
+static void draw_htank_dir(atlas_t* a, sprite_id_t id, int ox, int oy, int dir) {
+    float ang = (float)dir * (TWO_PI_F / 16.0f);
+    const vox_box_t boxes[6] = {
+        /* wide heavy armored tracks */
+        { -6.5f, 6.5f, -5.2f, -3.2f, 0.0f, 2.4f, rgba(78, 80, 76, 255), rgba(56, 58, 56, 255), rgba(38, 40, 38, 255) },
+        { -6.5f, 6.5f,  3.2f,  5.2f, 0.0f, 2.4f, rgba(78, 80, 76, 255), rgba(56, 58, 56, 255), rgba(38, 40, 38, 255) },
+        /* massive boxy heavy hull */
+        { -6.2f, 6.2f, -3.6f,  3.6f, 0.8f, 3.8f, rgba(214, 216, 212, 255), rgba(168, 170, 168, 255), rgba(118, 120, 122, 255) },
+        /* oversized heavy turret + cupola */
+        { -3.2f, 2.8f, -2.8f,  2.8f, 3.8f, 6.3f, rgba(242, 242, 238, 255), rgba(192, 194, 192, 255), rgba(138, 140, 142, 255) },
+        /* long high-velocity 88/122mm barrel */
+        {  2.4f, 10.4f, -0.70f, 0.70f, 4.9f, 6.0f, rgba(160, 164, 170, 255), rgba(102, 106, 112, 255), rgba(58, 62, 66, 255) },
+        /* distinctive muzzle brake */
+        {  9.6f, 10.9f, -1.05f, 1.05f, 4.6f, 6.2f, rgba(124, 128, 134, 255), rgba(84, 88, 92, 255), rgba(48, 50, 54, 255) },
+    };
+    render_vehicle_voxel(a, id, ox, oy, 24, 18, ang, boxes, 6);
+}
+
+static void draw_harty_dir(atlas_t* a, sprite_id_t id, int ox, int oy, int dir) {
+    float ang = (float)dir * (TWO_PI_F / 16.0f);
+    const vox_box_t boxes[6] = {
+        /* long heavy siege crawler tracks */
+        { -6.0f, 6.0f, -4.4f, -2.6f, 0.0f, 2.0f, rgba(68, 70, 68, 255), rgba(50, 52, 50, 255), rgba(34, 36, 36, 255) },
+        { -6.0f, 6.0f,  2.6f,  4.4f, 0.0f, 2.0f, rgba(68, 70, 68, 255), rgba(50, 52, 50, 255), rgba(34, 36, 36, 255) },
+        /* armored lower hull + recoil spade */
+        { -6.4f, 5.4f, -2.9f,  2.9f, 0.7f, 2.9f, rgba(202, 202, 198, 255), rgba(158, 158, 154, 255), rgba(112, 114, 114, 255) },
+        /* tall heavy siege casemate shield */
+        { -5.2f, 0.8f, -2.6f,  2.6f, 2.8f, 5.2f, rgba(226, 224, 220, 255), rgba(178, 178, 174, 255), rgba(128, 130, 130, 255) },
+        /* massive elevated 155mm siege howitzer barrel */
+        {  0.2f, 9.8f, -0.85f, 0.85f, 4.4f, 6.2f, rgba(116, 118, 118, 255), rgba(82, 84, 86, 255), rgba(52, 54, 56, 255) },
+        /* breech recoil cradle */
+        { -2.4f, 1.4f, -1.4f,  1.4f, 4.2f, 5.8f, rgba(146, 148, 144, 255), rgba(108, 110, 108, 255), rgba(74, 76, 76, 255) },
+    };
+    render_vehicle_voxel(a, id, ox, oy, 22, 18, ang, boxes, 6);
+}
+
+static void draw_aircraft_sprites(atlas_t* a, int ox0, int oy) {
+    // 1. SPR_AIRCRAFT_E & SPR_AIRCRAFT_W (32x26 swept-wing fighter-bomber flying East-SE or West-NW)
+    for (int dir = 0; dir < 2; dir++) {
+        int ox = ox0 + dir * 36;
+        sprite_id_t sid = (dir == 0) ? SPR_AIRCRAFT_E : SPR_AIRCRAFT_W;
+        register_rect(a, sid, ox, oy, 32, 26, 16.0f, 13.0f);
+        float sgn = (dir == 0) ? 1.0f : -1.0f;
+        /* In dimetric iso, world (+0.97, +0.24) projects along screen (+0.73*16, +1.21*8) -> (+0.76, +0.65) */
+        float fx = sgn * 0.78f, fy = sgn * 0.62f;
+        float rx = -fy, ry = fx; /* right-wing perpendicular */
+
+        for (int y = 1; y < 25; y++) {
+            for (int x = 1; x < 31; x++) {
+                float dx = (float)x - 15.5f;
+                float dy = (float)y - 12.5f;
+                float u = dx * fx + dy * fy;  /* nose (+13) to tail (-12) */
+                float v = dx * rx + dy * ry;  /* left/right wingspan (-13..+13) */
+                float av = fabsf(v);
+
+                bool fuselage = (u >= -11.5f && u <= 13.0f && av <= (2.3f - fabsf(u - 1.0f) * 0.13f));
+                float w_front = 4.5f - av * 0.55f;
+                float w_back  = -2.5f - av * 0.35f;
+                bool main_wing = (av <= 13.2f && u <= w_front && u >= w_back);
+                bool tail_plane = (av <= 5.4f && u <= (-7.0f - av * 0.35f) && u >= (-10.8f - av * 0.25f));
+
+                if (!fuselage && !main_wing && !tail_plane) continue;
+
+                uint32_t col;
+                if (fuselage && u >= 4.0f && u <= 8.5f && av <= 1.25f) {
+                    col = rgba(86, 174, 212, 255); /* glass canopy cockpit */
+                } else if (main_wing && av >= 4.0f && av <= 6.2f && u <= 1.0f && u >= -1.5f) {
+                    col = (dir == 0) ? rgba(132, 186, 98, 255) : rgba(214, 96, 86, 255); /* faction wing roundel */
+                } else if (fuselage && u <= -9.5f) {
+                    col = rgba(242, 146, 54, 255); /* jet exhaust glow */
+                } else {
+                    int lit = (v < 0.0f ? 16 : -14) + ((u > 2.0f) ? 8 : -6);
+                    col = shade_rgb(176, 184, 192, lit);
+                }
+                put_px(a, ox, oy, x, y, 32, 26, col);
+            }
+        }
+        // Crisp 1px dark airframe outline
+        uint32_t copy[32 * 26];
+        for (int y = 0; y < 26; y++)
+            for (int x = 0; x < 32; x++)
+                copy[y * 32 + x] = get_px(a, ox, oy, x, y, 32, 26);
+        for (int y = 1; y < 25; y++) {
+            for (int x = 1; x < 31; x++) {
+                if ((copy[y * 32 + x] >> 24) > 0u) continue;
+                bool adj = (copy[y * 32 + x - 1] >> 24) > 0u || (copy[y * 32 + x + 1] >> 24) > 0u ||
+                           (copy[(y - 1) * 32 + x] >> 24) > 0u || (copy[(y + 1) * 32 + x] >> 24) > 0u;
+                if (adj) put_px(a, ox, oy, x, y, 32, 26, rgba(24, 28, 32, 240));
+            }
+        }
+    }
+
+    // 2. SPR_SHADOW_AIRCRAFT (32x20 soft translucent swept-wing shadow)
+    int sox = ox0 + 72;
+    register_rect(a, SPR_SHADOW_AIRCRAFT, sox, oy, 32, 20, 16.0f, 10.0f);
+    for (int y = 1; y < 19; y++) {
+        for (int x = 1; x < 31; x++) {
+            float dx = (float)x - 15.5f;
+            float dy = ((float)y - 9.5f) * 1.35f;
+            float u = dx * 0.78f + dy * 0.62f;
+            float v = -dx * 0.62f + dy * 0.78f;
+            float av = fabsf(v);
+            bool body = (u >= -10.5f && u <= 11.5f && av <= 2.4f);
+            bool wing = (av <= 12.5f && u <= (4.0f - av * 0.55f) && u >= (-2.5f - av * 0.35f));
+            bool tail = (av <= 4.8f && u <= -6.8f && u >= -10.2f);
+            if (body || wing || tail) {
+                put_px(a, sox, oy, x, y, 32, 20, rgba(10, 12, 16, 105));
+            }
+        }
+    }
+
+    // 3. SPR_AIR_MARKER (16x10 bright orange-amber target reticle for incoming airstrike)
+    int mox = ox0 + 108;
+    register_rect(a, SPR_AIR_MARKER, mox, oy, 16, 10, 8.0f, 5.0f);
+    uint32_t orn = rgba(255, 136, 36, 245);
+    uint32_t yel = rgba(255, 224, 112, 255);
+    for (int y = 0; y < 10; y++) {
+        for (int x = 0; x < 16; x++) {
+            float nx = ((float)x - 7.5f) / 6.8f;
+            float ny = ((float)y - 4.5f) / 3.8f;
+            float r2 = nx * nx + ny * ny;
+            if (r2 >= 0.68f && r2 <= 1.08f) {
+                put_px(a, mox, oy, x, y, 16, 10, orn);
+            }
+        }
+    }
+    for (int x = 2; x <= 13; x++) if (abs(x - 8) >= 2) put_px(a, mox, oy, x, 4, 16, 10, yel);
+    for (int y = 1; y <= 8; y++) if (abs(y - 5) >= 2) put_px(a, mox, oy, 7, y, 16, 10, yel);
+    put_px(a, mox, oy, 7, 4, 16, 10, yel);
+    put_px(a, mox, oy, 8, 5, 16, 10, yel);
+}
+
 void atlas_generate(atlas_t* a) {
     memset(a, 0, sizeof(*a));
 
@@ -1818,4 +2106,43 @@ void atlas_generate(atlas_t* a) {
     for (int st = 0; st < 3; st++) {
         draw_m3app_building(a, (sprite_id_t)(SPR_BLDG_FACTORY_OK + st), 2 + st * 60, 452, 56, 44, 3, 0, st);
     }
+
+    // Row 18 (y=500..508): M3B-1 Grenadier (6x8 x 24, step 8) & Scout (6x8 x 24, step 8)
+    for (int d = 0; d < 8; d++) {
+        draw_m3b1_infantry(a, (sprite_id_t)(SPR_GREN_WALK0_BASE + d),        2 + d * 8,        500, d, 0, 0);
+        draw_m3b1_infantry(a, (sprite_id_t)(SPR_GREN_WALK1_BASE + d),        2 + (d + 8) * 8,  500, d, 1, 0);
+        draw_m3b1_infantry(a, (sprite_id_t)(SPR_GREN_CRAWL_BASE + d),        2 + (d + 16) * 8, 500, d, 2, 0);
+        draw_m3b1_infantry(a, (sprite_id_t)(SPR_SCOUT_WALK0_BASE + d),     200 + d * 8,        500, d, 0, 1);
+        draw_m3b1_infantry(a, (sprite_id_t)(SPR_SCOUT_WALK1_BASE + d),     200 + (d + 8) * 8,  500, d, 1, 1);
+        draw_m3b1_infantry(a, (sprite_id_t)(SPR_SCOUT_CRAWL_BASE + d),     200 + (d + 16) * 8, 500, d, 2, 1);
+    }
+
+    // Row 19 (y=512..522): Bazooka AT (7x8 x 24, step 9) & Recon Drone (12x10 x 3)
+    for (int d = 0; d < 8; d++) {
+        draw_m3b1_infantry(a, (sprite_id_t)(SPR_AT_WALK0_BASE + d),          2 + d * 9,        512, d, 0, 2);
+        draw_m3b1_infantry(a, (sprite_id_t)(SPR_AT_WALK1_BASE + d),          2 + (d + 8) * 9,  512, d, 1, 2);
+        draw_m3b1_infantry(a, (sprite_id_t)(SPR_AT_CRAWL_BASE + d),          2 + (d + 16) * 9, 512, d, 2, 2);
+    }
+    draw_drone_sprites(a, 226, 512);
+
+    // Row 20 (y=526..540): 16-facing Light Tank (18x14, step 20) + Wreck
+    for (int d = 0; d < 16; d++) {
+        draw_ltank_dir(a, (sprite_id_t)(SPR_LTANK_BASE + d), 2 + d * 20, 526, d);
+    }
+    draw_wreck(a, SPR_WRECK_LTANK, 326, 526, 18, 14, true);
+
+    // Row 21 (y=544..562): 16-facing Heavy Tank (24x18, step 26) + Wreck
+    for (int d = 0; d < 16; d++) {
+        draw_htank_dir(a, (sprite_id_t)(SPR_HTANK_BASE + d), 2 + d * 26, 544, d);
+    }
+    draw_wreck(a, SPR_WRECK_HTANK, 422, 544, 24, 18, true);
+
+    // Row 22 (y=566..584): 16-facing Heavy Artillery (22x18, step 24) + Wreck
+    for (int d = 0; d < 16; d++) {
+        draw_harty_dir(a, (sprite_id_t)(SPR_HARTY_BASE + d), 2 + d * 24, 566, d);
+    }
+    draw_wreck(a, SPR_WRECK_HARTY, 390, 566, 22, 18, true);
+
+    // Row 23 (y=590..616): CAS Fighter-Bomber E/W (32x26), Aircraft Shadow (32x20) & Target Flare Marker (16x10)
+    draw_aircraft_sprites(a, 2, 590);
 }

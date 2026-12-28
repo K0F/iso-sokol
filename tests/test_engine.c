@@ -927,6 +927,39 @@ static void test_atlas_integrity(void) {
     ASSERT_EQ_INT(a->rects[SPR_BLDG_FACTORY_OK].pw, 56);
     ASSERT_EQ_INT(a->rects[SPR_BLDG_FACTORY_SHELL].ph, 44);
 
+    // M3B-1 sprites: 7 new unit classes, wrecks, recon drone & CAS aircraft inside y <= 620
+    for (int d = 0; d < 8; d++) {
+        ASSERT_EQ_INT(a->rects[SPR_GREN_WALK0_BASE + d].pw, 6);
+        ASSERT_EQ_INT(a->rects[SPR_GREN_WALK0_BASE + d].ph, 8);
+        ASSERT_EQ_INT(a->rects[SPR_SCOUT_WALK0_BASE + d].pw, 6);
+        ASSERT_EQ_INT(a->rects[SPR_SCOUT_WALK0_BASE + d].ph, 8);
+        ASSERT_EQ_INT(a->rects[SPR_AT_WALK0_BASE + d].pw, 7);
+        ASSERT_EQ_INT(a->rects[SPR_AT_WALK0_BASE + d].ph, 8);
+    }
+    ASSERT_EQ_INT(a->rects[SPR_DRONE0].pw, 12);
+    ASSERT_EQ_INT(a->rects[SPR_DRONE0].ph, 10);
+    ASSERT_EQ_INT(a->rects[SPR_DRONE1].pw, 12);
+    ASSERT_EQ_INT(a->rects[SPR_WRECK_DRONE].pw, 12);
+    for (int d = 0; d < 16; d++) {
+        ASSERT_EQ_INT(a->rects[SPR_LTANK_BASE + d].pw, 18);
+        ASSERT_EQ_INT(a->rects[SPR_LTANK_BASE + d].ph, 14);
+        ASSERT_EQ_INT(a->rects[SPR_HTANK_BASE + d].pw, 24);
+        ASSERT_EQ_INT(a->rects[SPR_HTANK_BASE + d].ph, 18);
+        ASSERT_EQ_INT(a->rects[SPR_HARTY_BASE + d].pw, 22);
+        ASSERT_EQ_INT(a->rects[SPR_HARTY_BASE + d].ph, 18);
+    }
+    ASSERT_EQ_INT(a->rects[SPR_WRECK_LTANK].pw, 18);
+    ASSERT_EQ_INT(a->rects[SPR_WRECK_HTANK].pw, 24);
+    ASSERT_EQ_INT(a->rects[SPR_WRECK_HARTY].pw, 22);
+    ASSERT_EQ_INT(a->rects[SPR_AIRCRAFT_E].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_AIRCRAFT_E].ph, 26);
+    ASSERT_EQ_INT(a->rects[SPR_AIRCRAFT_W].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_SHADOW_AIRCRAFT].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_SHADOW_AIRCRAFT].ph, 20);
+    ASSERT_EQ_INT(a->rects[SPR_AIR_MARKER].pw, 16);
+    ASSERT_EQ_INT(a->rects[SPR_AIR_MARKER].ph, 10);
+    ASSERT_TRUE(a->rects[SPR_AIRCRAFT_E].py + a->rects[SPR_AIRCRAFT_E].ph <= 624);
+
     // Verify pairwise non-overlap of all sprite rectangles
     for (int i = 0; i < SPR_COUNT; i++) {
         const sprite_rect_t* ri = &a->rects[i];
@@ -3364,6 +3397,50 @@ static void test_m3b1_fog_of_war_pov_ai_and_airstrikes(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_m3b1_audio_weapons_and_air(void) {
+    osc_audio_t audio;
+    osc_audio_init(&audio, "127.0.0.1", 57129u, false);
+    audio.enabled = true; /* dry-run packet counter + last_amp_sent */
+
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(w != NULL);
+    units_init(w);
+    iso_vec2_t cam = iso_world_to_screen(32.0f, 32.0f);
+
+    // 1. All 10 distinct weapon kinds (0..9) + CAS air flyover emit independently without throttle collision
+    for (uint8_t wk = 0; wk < 10u; wk++) {
+        w->audio_events[w->audio_event_count++] = (audio_event_t){
+            .wx = 32.0f, .wy = 32.0f, .kind = AUDIO_EVT_FIRE, .subtype = wk, .flag = 0u, .intensity = 128u
+        };
+    }
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 32.0f, .wy = 32.0f, .kind = AUDIO_EVT_AIR, .subtype = 0u, .flag = 1u, .intensity = 255u
+    };
+    osc_audio_emit_events(&audio, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 10.0);
+    ASSERT_EQ_INT((int)audio.packets_sent, 11);
+
+    // 2. Damage-altered amplitude scaling: heavy penetration strictly louder than small-arms bounce
+    ASSERT_NEAR(osc_audio_scale_amp(0.5f, 0u), 0.5f, 1e-4);
+    ASSERT_NEAR(osc_audio_scale_amp(0.5f, 128u), 0.5f, 1e-4);
+    ASSERT_TRUE(osc_audio_scale_amp(0.5f, 255u) > osc_audio_scale_amp(0.5f, 40u) * 3.5f);
+
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 32.0f, .wy = 32.0f, .kind = AUDIO_EVT_HIT, .subtype = 1u, .flag = 2u, .intensity = 40u
+    };
+    osc_audio_emit_events(&audio, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 11.0);
+    float amp_bounce = audio.last_amp_sent;
+
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 32.0f, .wy = 32.0f, .kind = AUDIO_EVT_HIT, .subtype = 1u, .flag = 0u, .intensity = 255u
+    };
+    osc_audio_emit_events(&audio, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 12.0);
+    float amp_pen = audio.last_amp_sent;
+    ASSERT_TRUE(amp_bounce >= 0.06f && amp_pen > amp_bounce * 3.5f && amp_pen <= 1.45f);
+
+    osc_audio_shutdown(&audio);
+    free(w);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -3489,6 +3566,7 @@ int main(void) {
     RUN_TEST(test_m3app_fix_scrap_double_dip_psych_throttle_and_ai_pinned);
     RUN_TEST(test_m3b1_combined_arms_and_recon_drone);
     RUN_TEST(test_m3b1_fog_of_war_pov_ai_and_airstrikes);
+    RUN_TEST(test_m3b1_audio_weapons_and_air);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

@@ -114,7 +114,7 @@ void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enable
     a->enabled = false;
     a->last_step_t = -10.0;
     a->last_tread_t = -10.0;
-    for (int i = 0; i < 5; i++) a->last_fire_t[i] = -10.0;
+    for (int i = 0; i < 10; i++) a->last_fire_t[i] = -10.0;
     a->last_gore_t = -10.0;
     a->last_wreck_t = -10.0;
     a->last_bldg_hit_t = -10.0;
@@ -126,8 +126,10 @@ void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enable
     a->last_impact_t = -10.0;
     a->last_blast_t = -10.0;
     a->last_action_t = -10.0;
+    a->last_air_t = -10.0;
     a->last_weather_sent_kind = -1;
     a->last_weather_sent_int = -1.0f;
+    a->last_amp_sent = 0.0f;
 
     struct in_addr ia;
     if (!host || inet_pton(AF_INET, host, &ia) != 1) {
@@ -337,6 +339,14 @@ static bool spatialize(
     return true;
 }
 
+float osc_audio_scale_amp(float base_amp, uint8_t intensity) {
+    float scale = (intensity == 0u) ? 1.0f : ((float)intensity / 128.0f);
+    float out = base_amp * scale;
+    if (out < 0.06f) out = 0.06f;
+    if (out > 1.45f) out = 1.45f;
+    return out;
+}
+
 void osc_audio_emit_events(
     osc_audio_t* a, unit_world_t* w,
     float cam_x, float cam_y, float zoom, float vp_w, float vp_h,
@@ -348,7 +358,10 @@ void osc_audio_emit_events(
         return;
     }
 
-    static const double k_fire_cd[5] = { 0.032, 0.080, 0.026, 0.090, 0.120 };
+    static const double k_fire_cd[10] = {
+        0.032, 0.080, 0.026, 0.090, 0.120,
+        0.065, 0.085, 0.055, 0.110, 0.145
+    };
 
     uint8_t pkt[128];
     for (int i = 0; i < w->audio_event_count; i++) {
@@ -364,6 +377,7 @@ void osc_audio_emit_events(
 
         float pan = 0.0f, amp = 0.0f;
         if (!spatialize(e->wx, e->wy, cam_x, cam_y, zoom, vp_w, vp_h, &pan, &amp)) continue;
+        amp = osc_audio_scale_amp(amp, e->intensity);
 
         size_t len = 0u;
         switch ((audio_evt_kind_t)e->kind) {
@@ -379,7 +393,7 @@ void osc_audio_emit_events(
                 break;
 
             case AUDIO_EVT_FIRE: {
-                int wk = (e->subtype < 5u) ? (int)e->subtype : 0;
+                int wk = (e->subtype < 10u) ? (int)e->subtype : 0;
                 if (now_sec - a->last_fire_t[wk] < k_fire_cd[wk]) continue;
                 a->last_fire_t[wk] = now_sec;
                 len = osc_encode_iff(pkt, sizeof(pkt), "/iso/fire", (int32_t)wk, pan, amp);
@@ -443,11 +457,19 @@ void osc_audio_emit_events(
                 len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/action", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
                 break;
 
-            case AUDIO_EVT_WEATHER:
             case AUDIO_EVT_AIR:
+                if (now_sec - a->last_air_t < 0.20) continue;
+                a->last_air_t = now_sec;
+                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/air", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                break;
+
+            case AUDIO_EVT_WEATHER:
                 break;
         }
-        if (len > 0u) osc_send_packet(a, pkt, len);
+        if (len > 0u) {
+            a->last_amp_sent = amp;
+            osc_send_packet(a, pkt, len);
+        }
     }
 
     units_clear_audio_events(w);

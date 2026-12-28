@@ -2,8 +2,9 @@
 // Auto-launched by ./iso-sokol or manually via: make audio
 // Listens on UDP OSC port (default 57120) for:
 //   /iso/step     [int terrain, float pan, float amp, int isVehicle]
-//   /iso/fire     [int kind (0=rifle, 1=cannon, 2=mg, 3=sniper, 4=arty), float pan, float amp]
-//   /iso/reload   [int wkind (0..4), float pan, float amp, int isEmpty]
+//   /iso/fire     [int kind (0..9: rifle,cannon,mg,sniper,arty,grenade,bazooka,ltank,htank,harty), float pan, float amp]
+//   /iso/reload   [int wkind (0..9), float pan, float amp, int isEmpty]
+//   /iso/air      [int faction, float pan, float amp, int isFlyover (0=radio warning, 1=jet flyover)]
 //   /iso/hit      [int kind (0=flesh/gore, 1=armor/wreck, 2=masonry), float pan, float amp, int flag (0=hit,1=kill,2=bounce)]
 //   /iso/impact   [int kind (0=ricochet/dirt, 1=prop shatter, 2=HE crater blast), float pan, float amp, int iceCrack]
 //   /iso/psych    [int kind (0=routed, 1=pinned, 2=frag/rankup), float pan, float amp, int flag]
@@ -137,6 +138,69 @@ s.waitForBoot({
         Out.ar(out, Pan2.ar(sig, pan));
     }).add;
 
+    // Grenadier hollow launcher thump + pin pop (kind=5)
+    SynthDef(\iso_grenade, { |out=0, pan=0, amp=0.40|
+        var env = EnvGen.kr(Env.perc(0.002, 0.24, 1, -4), doneAction: 2);
+        var pop = SinOsc.ar(XLine.kr(Rand(220, 280), 68, 0.08)) * env * 1.1;
+        var puff = BPF.ar(PinkNoise.ar(0.9), Rand(520, 880), 0.45) * EnvGen.kr(Env.perc(0.002, 0.12));
+        var sig = (pop + puff).tanh * amp * 0.44;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Bazooka AT rocket whoosh + backblast hiss (kind=6)
+    SynthDef(\iso_bazooka, { |out=0, pan=0, amp=0.48|
+        var env = EnvGen.kr(Env.perc(0.004, 0.42, 1, -3), doneAction: 2);
+        var whoosh = BPF.ar(WhiteNoise.ar(1.2) + PinkNoise.ar(0.7), XLine.kr(2600, 460, 0.36), 0.38) * env;
+        var thump = SinOsc.ar(XLine.kr(180, 44, 0.14)) * EnvGen.kr(Env.perc(0.002, 0.16)) * 0.9;
+        var sig = (whoosh + thump).tanh * amp * 0.52;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Light Tank snappy 37mm autocannon bark (kind=7)
+    SynthDef(\iso_light_cannon, { |out=0, pan=0, amp=0.44|
+        var env = EnvGen.kr(Env.perc(0.001, 0.28, 1, -5), doneAction: 2);
+        var bark = SinOsc.ar(XLine.kr(Rand(210, 260), 56, 0.14)) * env * 0.95;
+        var crack = BPF.ar(WhiteNoise.ar(1.2), XLine.kr(3400, 520, 0.18), 0.5) * env;
+        var sig = (bark + crack).tanh * amp * 0.50;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Heavy Tank thunderous 88/122mm cannon + steel breech ring (kind=8)
+    SynthDef(\iso_heavy_cannon, { |out=0, pan=0, amp=0.60|
+        var env = EnvGen.kr(Env.perc(0.002, 0.72, 1, -3), doneAction: 2);
+        var sub = SinOsc.ar(XLine.kr(Rand(118, 142), 24, 0.42)) * env * 1.4;
+        var blast = LPF.ar(WhiteNoise.ar(1.1) + BrownNoise.ar(1.2), XLine.kr(3600, 160, 0.42)) * env;
+        var ring = Ringz.ar(Impulse.ar(0), Rand(520, 740), 0.18) * env * 0.24;
+        var sig = (sub + blast + ring).tanh * amp * 0.70;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Heavy Siege Artillery massive 155mm detonation + low falling shell whistle (kind=9)
+    SynthDef(\iso_heavy_arty, { |out=0, pan=0, amp=0.65|
+        var env = EnvGen.kr(Env.perc(0.004, 1.05, 1, -3), doneAction: 2);
+        var sub = SinOsc.ar(XLine.kr(98, 20, 0.65)) * env * 1.5;
+        var blast = LPF.ar(BrownNoise.ar(1.5) + WhiteNoise.ar(0.8), XLine.kr(1800, 110, 0.78)) * env;
+        var whistle = SinOsc.ar(XLine.kr(940, 310, 0.68)) * EnvGen.kr(Env.perc(0.12, 0.58)) * 0.11;
+        var sig = (sub + blast + whistle).tanh * amp * 0.74;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Close Air Support: flag=0 radio target call chirp, flag=1 sweeping Doppler jet flyover
+    SynthDef(\iso_air_flyover, { |out=0, pan=0, amp=0.55, isFlyover=1, dir=1|
+        var fly = isFlyover.clip(0, 1);
+        var dur = Select.kr(fly, [0.32, 2.35]);
+        var env = EnvGen.kr(Env.perc(Select.kr(fly, [0.005, 0.45]), dur, 1, -2), doneAction: 2);
+        var radio = (SinOsc.ar(1180) * EnvGen.kr(Env.perc(0.003, 0.08)) +
+                     SinOsc.ar(1480) * EnvGen.kr(Env.perc(0.08, 0.12)) +
+                     BPF.ar(PinkNoise.ar(0.5), 1800, 0.4) * EnvGen.kr(Env.perc(0.01, 0.24))) * 0.45;
+        var dFreq = XLine.kr(1650, 240, 2.35);
+        var jet = BPF.ar(WhiteNoise.ar(1.1) + BrownNoise.ar(1.0), dFreq, 0.42) +
+                  LPF.ar(Saw.ar(XLine.kr(220, 72, 2.35)), 520) * 0.45;
+        var sig = Select.ar(fly, [radio, jet]).tanh * env * amp * 0.58;
+        var panSweep = Select.kr(fly, [pan, Line.kr(dir.neg * 0.85, dir * 0.85, 2.35)]);
+        Out.ar(out, Pan2.ar(sig, panSweep.clip(-1, 1)));
+    }).add;
+
     // Flesh hit & animated gore splat
     SynthDef(\iso_gore, { |out=0, pan=0, amp=0.3, isKill=0|
         var dur = Select.kr(isKill > 0, [0.065, 0.16]);
@@ -171,15 +235,15 @@ s.waitForBoot({
         Out.ar(out, Pan2.ar(sig, pan));
     }).add;
 
-    // Mechanical weapon reloading: rifle bolt clack, tank breech clang, MG belt ratchet, sniper bolt, arty breech, dry-click
+    // Mechanical weapon reloading for all 10 weapon classes (0..9)
     SynthDef(\iso_reload, { |out=0, wkind=0, pan=0, amp=0.30, isEmpty=0|
-        var wk = wkind.clip(0, 4);
+        var wk = wkind.clip(0, 9);
         var emp = isEmpty.clip(0, 1);
-        var dur = Select.kr(wk, [0.11, 0.28, 0.14, 0.15, 0.34]);
-        var baseF = Select.kr(wk, [1850, 460, 1380, 2150, 380]) * Rand(0.92, 1.08);
+        var dur = Select.kr(wk, [0.11, 0.28, 0.14, 0.15, 0.34, 0.16, 0.24, 0.19, 0.32, 0.38]);
+        var baseF = Select.kr(wk, [1850, 460, 1380, 2150, 380, 920, 640, 720, 390, 310]) * Rand(0.92, 1.08);
         var env = EnvGen.kr(Env.perc(0.001, dur, 1, -4), doneAction: 2);
         var c1 = Ringz.ar(Impulse.ar(0), baseF, 0.032) * 0.55;
-        var c2 = Ringz.ar(DelayN.ar(Impulse.ar(0), 0.12, Select.kr(wk, [0.042, 0.11, 0.055, 0.062, 0.13])), baseF * 1.28, 0.045) * (1 - emp) * 0.65;
+        var c2 = Ringz.ar(DelayN.ar(Impulse.ar(0), 0.16, Select.kr(wk, [0.042, 0.11, 0.055, 0.062, 0.13, 0.065, 0.095, 0.075, 0.125, 0.145])), baseF * 1.28, 0.045) * (1 - emp) * 0.65;
         var slide = BPF.ar(WhiteNoise.ar(0.6), baseF * 1.4, 0.25) * EnvGen.kr(Env.perc(0.005, dur * 0.65));
         var dry = HPF.ar(Impulse.ar(0), 2200) * emp * 0.9;
         var sig = (c1 + c2 + slide + dry).tanh * env * amp * 0.28;
@@ -280,10 +344,11 @@ s.waitForBoot({
     }, '/iso/step');
 
     OSCdef(\isoFire, { |msg|
-        var kind = msg[1].asInteger.clip(0, 4);
+        var kind = msg[1].asInteger.clip(0, 9);
         var pan = msg[2].asFloat;
         var amp = msg[3].asFloat;
-        var defName = #[\iso_rifle, \iso_cannon, \iso_mg, \iso_sniper, \iso_arty][kind];
+        var defName = #[\iso_rifle, \iso_cannon, \iso_mg, \iso_sniper, \iso_arty,
+                        \iso_grenade, \iso_bazooka, \iso_light_cannon, \iso_heavy_cannon, \iso_heavy_arty][kind];
         Synth.head(s, defName, [\out, masterBus, \pan, pan, \amp, amp]);
     }, '/iso/fire');
 
@@ -304,12 +369,21 @@ s.waitForBoot({
     }, '/iso/hit');
 
     OSCdef(\isoReload, { |msg|
-        var wk = msg[1].asInteger.clip(0, 4);
+        var wk = msg[1].asInteger.clip(0, 9);
         var pan = msg[2].asFloat;
         var amp = msg[3].asFloat;
         var emp = msg[4].asInteger;
         Synth.head(s, \iso_reload, [\out, masterBus, \wkind, wk, \pan, pan, \amp, amp, \isEmpty, emp]);
     }, '/iso/reload');
+
+    OSCdef(\isoAir, { |msg|
+        var fac = msg[1].asInteger;
+        var pan = msg[2].asFloat;
+        var amp = msg[3].asFloat;
+        var isFly = msg[4].asInteger.clip(0, 1);
+        var dir = if(fac == 0, { 1 }, { -1 });
+        Synth.head(s, \iso_air_flyover, [\out, masterBus, \pan, pan, \amp, amp, \isFlyover, isFly, \dir, dir]);
+    }, '/iso/air');
 
     OSCdef(\isoImpact, { |msg|
         var kind = msg[1].asInteger.clip(0, 2);

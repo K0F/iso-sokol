@@ -17,7 +17,7 @@ typedef struct {
     uint32_t addr_be;
     double last_step_t;
     double last_tread_t;
-    double last_fire_t[5];
+    double last_fire_t[10];
     double last_gore_t;
     double last_wreck_t;
     double last_bldg_hit_t;
@@ -29,10 +29,14 @@ typedef struct {
     double last_impact_t;
     double last_blast_t;
     double last_action_t;
+    double last_air_t;
     int last_weather_sent_kind;
     float last_weather_sent_int;
+    float last_amp_sent;
     uint64_t packets_sent;
 } osc_audio_t;
+
+float osc_audio_scale_amp(float base_amp, uint8_t intensity);
 
 size_t osc_encode_iff(uint8_t* buf, size_t cap, const char* addr, int32_t a, float b, float c);
 size_t osc_encode_ifi(uint8_t* buf, size_t cap, const char* addr, int32_t a, float b, int32_t c);

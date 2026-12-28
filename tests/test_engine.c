@@ -784,7 +784,9 @@ static void test_atlas_integrity(void) {
                 if ((a->pixels[y * ATLAS_W + x] >> 24) > 0u) opaque++;
             }
         }
-        ASSERT_TRUE(opaque > 0);
+        if (i != SPR_FONT_BASE) {
+            ASSERT_TRUE(opaque > 0);
+        }
     }
 
     // Verify exact native sprite dimensions from spec
@@ -814,6 +816,36 @@ static void test_atlas_integrity(void) {
     ASSERT_EQ_INT(a->rects[SPR_ICON_ROUTED].ph, 3);
     ASSERT_EQ_INT(a->rects[SPR_ICON_INJURED].pw, 3);
     ASSERT_EQ_INT(a->rects[SPR_ICON_INJURED].ph, 3);
+    ASSERT_EQ_INT(a->rects[SPR_ICON_PINNED].pw, 3);
+    ASSERT_EQ_INT(a->rects[SPR_ICON_PINNED].ph, 3);
+
+    // M2 decals: tracks, 3-stage blood pools, 4-frame corpse collapse, wrecks, Semplice 8px font
+    for (int d = 0; d < 8; d++) {
+        ASSERT_EQ_INT(a->rects[SPR_TRACK_BASE + d].pw, 10);
+        ASSERT_EQ_INT(a->rects[SPR_TRACK_BASE + d].ph, 6);
+    }
+    ASSERT_EQ_INT(a->rects[SPR_BLOOD_POOL0].pw, 6);
+    ASSERT_EQ_INT(a->rects[SPR_BLOOD_POOL0].ph, 4);
+    ASSERT_EQ_INT(a->rects[SPR_BLOOD_POOL1].pw, 10);
+    ASSERT_EQ_INT(a->rects[SPR_BLOOD_POOL1].ph, 6);
+    ASSERT_EQ_INT(a->rects[SPR_BLOOD_POOL2].pw, 14);
+    ASSERT_EQ_INT(a->rects[SPR_BLOOD_POOL2].ph, 8);
+    for (int f = 0; f < 4; f++) {
+        ASSERT_EQ_INT(a->rects[SPR_CORPSE_ANIM0 + f].pw, 8);
+        ASSERT_EQ_INT(a->rects[SPR_CORPSE_ANIM0 + f].ph, 8);
+    }
+    ASSERT_EQ_INT(a->rects[SPR_WRECK_TANK].pw, 20);
+    ASSERT_EQ_INT(a->rects[SPR_WRECK_TANK].ph, 16);
+    ASSERT_EQ_INT(a->rects[SPR_WRECK_SUPPLY].pw, 18);
+    ASSERT_EQ_INT(a->rects[SPR_WRECK_SUPPLY].ph, 14);
+
+    // Verify Semplice Regular 8px proportional advances and valid glyph rects
+    ASSERT_TRUE(a->font_adv['A' - 32] >= 4 && a->font_adv['A' - 32] <= 7);
+    ASSERT_TRUE(a->font_adv['i' - 32] < a->font_adv['M' - 32]);
+    ASSERT_TRUE(a->font_adv[' ' - 32] >= 2);
+    for (int g = 1; g < 95; g++) {
+        ASSERT_TRUE(a->rects[SPR_FONT_BASE + g].pw >= 1 && a->rects[SPR_FONT_BASE + g].ph >= 1);
+    }
 
     // Verify pairwise non-overlap of all sprite rectangles
     for (int i = 0; i < SPR_COUNT; i++) {

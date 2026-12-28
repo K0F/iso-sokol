@@ -5,6 +5,9 @@
 
 #define ATLAS_W 512
 #define ATLAS_H 512
+#define ATLAS_FONT_FIRST 32
+#define ATLAS_FONT_COUNT 95
+#define ATLAS_FONT_LINE_H 11
 
 typedef enum {
     SPR_TILE_GRASS0 = 0,
@@ -32,8 +35,22 @@ typedef enum {
     SPR_ICON_LOW_SUPPLY,
     SPR_ICON_ROUTED,
     SPR_ICON_INJURED,
+    SPR_ICON_PINNED,
     SPR_WHITE_PX,
-    SPR_COUNT
+
+    SPR_TRACK_BASE,
+    SPR_BLOOD_POOL0 = SPR_TRACK_BASE + 8,
+    SPR_BLOOD_POOL1,
+    SPR_BLOOD_POOL2,
+    SPR_CORPSE_ANIM0,
+    SPR_CORPSE_ANIM1,
+    SPR_CORPSE_ANIM2,
+    SPR_CORPSE_ANIM3,
+    SPR_WRECK_TANK,
+    SPR_WRECK_SUPPLY,
+
+    SPR_FONT_BASE,
+    SPR_COUNT = SPR_FONT_BASE + ATLAS_FONT_COUNT
 } sprite_id_t;
 
 typedef struct {
@@ -46,6 +63,9 @@ typedef struct {
 typedef struct {
     uint32_t pixels[ATLAS_W * ATLAS_H];
     sprite_rect_t rects[SPR_COUNT];
+    uint8_t font_adv[ATLAS_FONT_COUNT];
+    int8_t font_xoff[ATLAS_FONT_COUNT];
+    int8_t font_yoff[ATLAS_FONT_COUNT];
 } atlas_t;
 
 void atlas_generate(atlas_t* a);

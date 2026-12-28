@@ -1,4 +1,5 @@
 #include "atlas.h"
+#include "font_semplice8.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -418,13 +419,187 @@ static void draw_micro_icons(atlas_t* a, int ox, int oy) {
     put_px(a, ox3, oy, 2, 1, 3, 3, red);
     put_px(a, ox3, oy, 1, 2, 3, 3, red);
 
-    // 2x2 solid white pixel for micro 1px selected HP bars
+    // Pinned psychology micro icon (3x3 yellow downward chevron)
     int ox4 = ox + 15;
-    register_rect(a, SPR_WHITE_PX, ox4, oy, 2, 2, 0.0f, 0.0f);
+    register_rect(a, SPR_ICON_PINNED, ox4, oy, 3, 3, 1.5f, 1.5f);
+    uint32_t yel = rgba(255, 224, 64, 255);
+    put_px(a, ox4, oy, 0, 0, 3, 3, yel);
+    put_px(a, ox4, oy, 2, 0, 3, 3, yel);
+    put_px(a, ox4, oy, 0, 1, 3, 3, yel);
+    put_px(a, ox4, oy, 1, 1, 3, 3, rgba(40, 30, 10, 230));
+    put_px(a, ox4, oy, 2, 1, 3, 3, yel);
+    put_px(a, ox4, oy, 1, 2, 3, 3, yel);
+
+    // 2x2 solid white pixel for micro 1px selected HP bars & particles & HUD rects
+    int ox5 = ox + 20;
+    register_rect(a, SPR_WHITE_PX, ox5, oy, 2, 2, 0.0f, 0.0f);
     for (int y = 0; y < 2; y++) {
         for (int x = 0; x < 2; x++) {
-            put_px(a, ox4, oy, x, y, 2, 2, rgba(255, 255, 255, 255));
+            put_px(a, ox5, oy, x, y, 2, 2, rgba(255, 255, 255, 255));
         }
+    }
+}
+
+static void draw_track_dir(atlas_t* a, sprite_id_t id, int ox, int oy, int dir) {
+    // 10x6 twin parallel tread marks oriented at screen angle dir * 2*PI/8
+    register_rect(a, id, ox, oy, 10, 6, 5.0f, 3.0f);
+    float ang = (float)dir * (TWO_PI_F / 8.0f);
+    float ca = cosf(ang);
+    float sa = sinf(ang);
+    float px_perp = -sa;
+    float py_perp = ca;
+
+    for (int side = -1; side <= 1; side += 2) {
+        float off = (float)side * 2.1f;
+        for (float t = -2.8f; t <= 2.8f; t += 0.55f) {
+            float sx = 5.0f + ca * t + px_perp * off;
+            float sy = 3.0f + (sa * t + py_perp * off) * 0.55f;
+            int ix = (int)floorf(sx);
+            int iy = (int)floorf(sy);
+            uint8_t alpha = (((int)floorf(t * 2.0f) & 1) == 0) ? 195u : 135u;
+            put_px(a, ox, oy, ix, iy, 10, 6, rgba(255, 255, 255, alpha));
+        }
+    }
+}
+
+static void draw_blood_pool(atlas_t* a, sprite_id_t id, int ox, int oy, int w, int h, uint32_t salt) {
+    register_rect(a, id, ox, oy, w, h, (float)w * 0.5f, (float)h * 0.5f);
+    float rx = (float)w * 0.45f;
+    float ry = (float)h * 0.45f;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float nx = ((float)x + 0.5f - (float)w * 0.5f) / rx;
+            float ny = ((float)y + 0.5f - (float)h * 0.5f) / ry;
+            uint32_t hv = hash2d(x, y, salt);
+            float jag = ((float)(hv & 15u) / 15.0f) * 0.30f;
+            float d2 = nx * nx + ny * ny + jag;
+            if (d2 <= 1.05f) {
+                uint32_t col;
+                if (d2 < 0.45f) col = rgba(128, 16, 20, 235);
+                else if (d2 < 0.80f) col = rgba(96, 12, 16, 220);
+                else col = rgba(68, 10, 14, 185);
+                put_px(a, ox, oy, x, y, w, h, col);
+            }
+        }
+    }
+}
+
+static void draw_corpse_frame(atlas_t* a, sprite_id_t id, int ox, int oy, int frame) {
+    // 8x8 animated tiny soldier death collapse (0=stagger, 1=kneel, 2=falling, 3=fallen prone)
+    register_rect(a, id, ox, oy, 8, 8, 4.0f, 6.5f);
+    uint32_t helmet = rgba(180, 182, 176, 255);
+    uint32_t face = rgba(224, 186, 150, 255);
+    uint32_t torso = rgba(220, 220, 220, 255); // faction tinted
+    uint32_t torso_d = rgba(154, 154, 154, 255);
+    uint32_t legs = rgba(76, 78, 74, 255);
+    uint32_t boot = rgba(38, 36, 36, 255);
+    uint32_t gun = rgba(36, 40, 44, 255);
+    uint32_t blood = rgba(145, 18, 22, 240);
+
+    if (frame == 0) {
+        // Staggering back
+        put_px(a, ox, oy, 2, 1, 8, 8, helmet);
+        put_px(a, ox, oy, 3, 1, 8, 8, face);
+        put_px(a, ox, oy, 3, 2, 8, 8, torso);
+        put_px(a, ox, oy, 4, 2, 8, 8, blood);
+        put_px(a, ox, oy, 3, 3, 8, 8, torso_d);
+        put_px(a, ox, oy, 4, 3, 8, 8, torso_d);
+        put_px(a, ox, oy, 3, 4, 8, 8, legs);
+        put_px(a, ox, oy, 4, 5, 8, 8, legs);
+        put_px(a, ox, oy, 2, 5, 8, 8, boot);
+        put_px(a, ox, oy, 5, 6, 8, 8, boot);
+        put_px(a, ox, oy, 5, 2, 8, 8, gun);
+    } else if (frame == 1) {
+        // Dropping to knees
+        put_px(a, ox, oy, 2, 2, 8, 8, helmet);
+        put_px(a, ox, oy, 3, 3, 8, 8, torso);
+        put_px(a, ox, oy, 4, 3, 8, 8, blood);
+        put_px(a, ox, oy, 3, 4, 8, 8, torso_d);
+        put_px(a, ox, oy, 4, 4, 8, 8, torso_d);
+        put_px(a, ox, oy, 3, 5, 8, 8, legs);
+        put_px(a, ox, oy, 4, 5, 8, 8, legs);
+        put_px(a, ox, oy, 2, 6, 8, 8, boot);
+        put_px(a, ox, oy, 5, 6, 8, 8, boot);
+        put_px(a, ox, oy, 5, 4, 8, 8, gun);
+        put_px(a, ox, oy, 6, 5, 8, 8, gun);
+    } else if (frame == 2) {
+        // Collapsing sideways
+        put_px(a, ox, oy, 1, 4, 8, 8, helmet);
+        put_px(a, ox, oy, 2, 4, 8, 8, face);
+        put_px(a, ox, oy, 3, 4, 8, 8, torso);
+        put_px(a, ox, oy, 4, 4, 8, 8, blood);
+        put_px(a, ox, oy, 3, 5, 8, 8, torso_d);
+        put_px(a, ox, oy, 4, 5, 8, 8, legs);
+        put_px(a, ox, oy, 5, 5, 8, 8, legs);
+        put_px(a, ox, oy, 6, 6, 8, 8, boot);
+        put_px(a, ox, oy, 2, 6, 8, 8, gun);
+        put_px(a, ox, oy, 3, 6, 8, 8, gun);
+    } else {
+        // Fallen prone body + dropped rifle
+        put_px(a, ox, oy, 1, 5, 8, 8, helmet);
+        put_px(a, ox, oy, 2, 5, 8, 8, torso);
+        put_px(a, ox, oy, 3, 5, 8, 8, blood);
+        put_px(a, ox, oy, 4, 5, 8, 8, torso_d);
+        put_px(a, ox, oy, 5, 5, 8, 8, legs);
+        put_px(a, ox, oy, 6, 5, 8, 8, boot);
+        put_px(a, ox, oy, 2, 6, 8, 8, torso_d);
+        put_px(a, ox, oy, 3, 6, 8, 8, legs);
+        put_px(a, ox, oy, 5, 6, 8, 8, boot);
+        put_px(a, ox, oy, 1, 7, 8, 8, gun);
+        put_px(a, ox, oy, 2, 7, 8, 8, gun);
+        put_px(a, ox, oy, 3, 7, 8, 8, gun);
+    }
+}
+
+static void draw_wreck(atlas_t* a, sprite_id_t id, int ox, int oy, int sw, int sh, bool is_tank) {
+    register_rect(a, id, ox, oy, sw, sh, (float)sw * 0.5f, (float)sh * 0.62f);
+    const vox_box_t tank_boxes[4] = {
+        { -5.4f, 5.2f, -4.0f, -2.2f, 0.0f, 1.7f, rgba(50, 48, 46, 255), rgba(38, 36, 36, 255), rgba(26, 26, 26, 255) },
+        { -5.0f, 5.4f,  2.2f,  4.0f, 0.0f, 1.7f, rgba(50, 48, 46, 255), rgba(38, 36, 36, 255), rgba(26, 26, 26, 255) },
+        { -5.0f, 4.8f, -2.8f,  2.8f, 0.6f, 2.8f, rgba(66, 62, 58, 255), rgba(48, 44, 42, 255), rgba(32, 30, 30, 255) },
+        // Glowing ember crater where turret blew out
+        { -2.0f, 1.8f, -1.6f,  1.6f, 2.6f, 3.4f, rgba(210, 88, 24, 255), rgba(140, 48, 16, 255), rgba(50, 24, 14, 255) },
+    };
+    const vox_box_t truck_boxes[3] = {
+        { -4.8f, 4.8f, -2.8f, 2.8f, 0.0f, 1.4f, rgba(44, 42, 40, 255), rgba(32, 30, 30, 255), rgba(22, 22, 22, 255) },
+        {  1.2f, 4.8f, -2.4f, 2.4f, 1.0f, 3.2f, rgba(64, 58, 54, 255), rgba(46, 42, 40, 255), rgba(32, 28, 28, 255) },
+        { -4.2f, 0.8f, -2.2f, 2.2f, 1.2f, 2.4f, rgba(185, 76, 24, 255), rgba(110, 42, 16, 255), rgba(44, 24, 16, 255) },
+    };
+    if (is_tank) {
+        render_vehicle_voxel(a, id, ox, oy, sw, sh, 0.35f, tank_boxes, 4);
+    } else {
+        render_vehicle_voxel(a, id, ox, oy, sw, sh, 0.55f, truck_boxes, 3);
+    }
+}
+
+static void blit_semplice8_font(atlas_t* a, int start_x, int start_y) {
+    int cx = start_x;
+    int cy = start_y;
+    const int cell_w = 12;
+    const int cell_h = 14;
+    for (int g = 0; g < FONT_SEMPLICE8_COUNT; g++) {
+        const semplice_glyph_t* gl = &k_semplice8_glyphs[g];
+        if (cx + cell_w > ATLAS_W - 2) {
+            cx = start_x;
+            cy += cell_h;
+        }
+        sprite_id_t id = (sprite_id_t)(SPR_FONT_BASE + g);
+        int gw = (gl->w > 0) ? gl->w : 1;
+        int gh = (gl->h > 0) ? gl->h : 1;
+        register_rect(a, id, cx, cy, gw, gh, 0.0f, 0.0f);
+        a->font_adv[g] = gl->adv;
+        a->font_xoff[g] = gl->xoff;
+        a->font_yoff[g] = gl->yoff;
+
+        for (int y = 0; y < gh && y < 12; y++) {
+            uint16_t bits = gl->rows[y];
+            for (int x = 0; x < gw; x++) {
+                if (bits & (1u << x)) {
+                    put_px(a, cx, cy, x, y, gw, gh, rgba(255, 255, 255, 255));
+                }
+            }
+        }
+        cx += cell_w;
     }
 }
 
@@ -466,4 +641,20 @@ void atlas_generate(atlas_t* a) {
     draw_select_ring(a,    SPR_SELECT_LARGE, 52,  86, 24, 12);
     draw_move_marker(a,    SPR_MOVE_MARKER,  80,  86);
     draw_micro_icons(a,                      96,  86);
+
+    // Row 5 (y=106): 8-dir tank tracks, 3-stage blood pools, 4-frame corpse collapse, wrecks
+    for (int d = 0; d < 8; d++) {
+        draw_track_dir(a, (sprite_id_t)(SPR_TRACK_BASE + d), 2 + d * 12, 106, d);
+    }
+    draw_blood_pool(a, SPR_BLOOD_POOL0, 104, 106,  6,  4, 301u);
+    draw_blood_pool(a, SPR_BLOOD_POOL1, 114, 106, 10,  6, 307u);
+    draw_blood_pool(a, SPR_BLOOD_POOL2, 128, 106, 14,  8, 313u);
+    for (int f = 0; f < 4; f++) {
+        draw_corpse_frame(a, (sprite_id_t)(SPR_CORPSE_ANIM0 + f), 148 + f * 10, 106, f);
+    }
+    draw_wreck(a, SPR_WRECK_TANK,   194, 106, 20, 16, true);
+    draw_wreck(a, SPR_WRECK_SUPPLY, 218, 106, 18, 14, false);
+
+    // Row 6+ (y=132): Baked Semplice Regular 8px 1-bit pixel font (95 ASCII glyphs)
+    blit_semplice8_font(a, 2, 132);
 }

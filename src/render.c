@@ -189,7 +189,7 @@ void render_init(render_state_t* r, const atlas_t* atlas) {
     });
 
     sdtx_setup(&(sdtx_desc_t){
-        .fonts[0] = sdtx_font_kc853(),
+        .fonts[0] = sdtx_font_cpc(),
         .logger.func = slog_func
     });
 }
@@ -341,6 +341,30 @@ static void draw_overlays(
         sgl_v2f(x0, y1); sgl_v2f(x0, y0);
         sgl_end();
     }
+    // Semi-transparent dark backdrop strips behind HUD & tactical inspector for razor-sharp readability
+    if (view->show_hud) {
+        sgl_begin_quads();
+        sgl_c4b(10, 14, 16, 175);
+        sgl_v2f(0.0f, 0.0f); sgl_v2f(vp_w, 0.0f); sgl_v2f(vp_w, 64.0f); sgl_v2f(0.0f, 64.0f);
+        sgl_end();
+    } else {
+        sgl_begin_quads();
+        sgl_c4b(10, 14, 16, 155);
+        sgl_v2f(0.0f, 0.0f); sgl_v2f(vp_w, 0.0f); sgl_v2f(vp_w, 36.0f); sgl_v2f(0.0f, 36.0f);
+        sgl_end();
+    }
+
+    int any_sel = 0;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (w->units[i].active && w->units[i].selected) { any_sel = 1; break; }
+    }
+    if (any_sel) {
+        sgl_begin_quads();
+        sgl_c4b(10, 14, 16, 185);
+        float bh = 58.0f;
+        sgl_v2f(0.0f, vp_h - bh); sgl_v2f(vp_w, vp_h - bh); sgl_v2f(vp_w, vp_h); sgl_v2f(0.0f, vp_h);
+        sgl_end();
+    }
     (void)m;
 }
 
@@ -348,7 +372,8 @@ static void draw_hud(
     const map_t* m, const unit_world_t* w, const path_queue_t* q,
     const render_view_t* view, float vp_w, float vp_h)
 {
-    sdtx_canvas(vp_w * 0.5f, vp_h * 0.5f);
+    const float hud_scale = 0.65f;
+    sdtx_canvas(vp_w * hud_scale, vp_h * hud_scale);
     sdtx_font(0);
 
     static const char* k_brush[4] = { "SELECT", "BRUSH:ROCK", "BRUSH:ROAD", "BRUSH:MUD" };
@@ -377,28 +402,30 @@ static void draw_hud(
     }
 
     // Top-left telemetry bar
-    sdtx_origin(1.0f, 1.0f);
-    sdtx_color3b(220, 240, 200);
+    sdtx_origin(1.0f, 0.7f);
+    sdtx_home();
+    sdtx_color3b(225, 245, 205);
     sdtx_printf("ISO-SOKOL  %dx%d  FPS:%4.0f (%.1fms)  ZOOM:%.1fx  TILES:%d  UNITS:%d  SEL:%d%s\n",
         m->w, m->h, view->fps, view->frame_ms, view->zoom,
         view->visible_tiles, w->active_count, sel_count,
         view->paused ? "  [PAUSED]" : "");
-    sdtx_color3b(175, 205, 185);
+    sdtx_color3b(175, 215, 195);
     sdtx_printf("A* Q:%u  AVG:%.0fus  LAST:%.0fus  TOTAL:%llu  MODE:%s  PATHS:%s  GRID:%s\n",
         q->count, w->avg_astar_us, w->last_astar_us,
         (unsigned long long)w->total_astar_queries,
         k_brush[bm], view->show_paths ? "ON" : "OFF", view->show_grid ? "ON" : "OFF");
 
     if (view->show_hud) {
-        sdtx_color3b(145, 165, 160);
+        sdtx_color3b(165, 185, 180);
         sdtx_puts("CAM:WASD/MMB/Wheel  SEL:LMB/Drag/+Shift/Ctrl+A  MOVE:RMB  ARMY:1-4  MARCH:T\n");
         sdtx_puts("TACTICAL(sel): F:Fire+XP  X:Wound  C:Suppress/Rout  V:DrainSupply  TERRAIN:B/R/M  P/G/H/SPC/Q\n");
     }
 
     // Bottom-left tactical inspector for selected unit or group
-    float rows = (vp_h * 0.5f) / 8.0f;
-    float base_row = (rows > 7.0f) ? (rows - 5.5f) : 6.0f;
+    float rows = (vp_h * hud_scale) / 8.0f;
+    float base_row = (rows > 5.0f) ? (rows - 4.0f) : 6.0f;
     sdtx_origin(1.0f, base_row);
+    sdtx_home();
 
     if (sel_count == 1 && first_sel >= 0) {
         const unit_t* u = &w->units[first_sel];

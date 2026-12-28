@@ -321,8 +321,8 @@ static void draw_tank_dir(atlas_t* a, sprite_id_t id, int ox, int oy, int dir) {
         { -5.0f, 5.0f, -2.8f,  2.8f, 0.8f, 3.2f, rgba(226, 226, 224, 255), rgba(182, 182, 180, 255), rgba(132, 132, 134, 255) },
         // Turret
         { -2.4f, 2.2f, -2.2f,  2.2f, 3.2f, 5.3f, rgba(246, 246, 244, 255), rgba(200, 200, 198, 255), rgba(146, 146, 148, 255) },
-        // Gun barrel pointing along +X
-        {  2.0f, 7.6f, -0.55f, 0.55f, 4.1f, 5.0f, rgba(96, 100, 106, 255), rgba(74, 78, 82, 255), rgba(52, 54, 58, 255) },
+        // Gun barrel pointing along +X (crisp longer steel barrel with lit upper edge)
+        {  1.8f, 8.6f, -0.65f, 0.65f, 4.3f, 5.4f, rgba(164, 168, 174, 255), rgba(108, 112, 118, 255), rgba(62, 66, 70, 255) },
     };
     render_vehicle_voxel(a, id, ox, oy, 20, 16, ang, boxes, 5);
 }

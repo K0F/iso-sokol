@@ -1,0 +1,479 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "atlas.h"
+#include "astar.h"
+#include "iso.h"
+#include "map.h"
+#include "render.h"
+#include "units.h"
+
+#define SOKOL_IMPL
+#include "sokol_app.h"
+#include "sokol_gfx.h"
+#include "sokol_glue.h"
+#include "sokol_log.h"
+#include "sokol_time.h"
+
+#define SOKOL_GL_IMPL
+#include "util/sokol_gl.h"
+
+#define SOKOL_DEBUGTEXT_IMPL
+#include "util/sokol_debugtext.h"
+
+typedef struct {
+    map_t map;
+    astar_ctx_t astar;
+    path_queue_t queue;
+    unit_world_t world;
+    atlas_t atlas;
+    render_state_t render;
+    render_view_t view;
+
+    uint64_t last_tick;
+    double sim_accum;
+    double fps_accum;
+    int fps_frames;
+
+    bool keys[512];
+    bool shift_down;
+    bool ctrl_down;
+    bool mmb_down;
+    bool lmb_down;
+    bool rmb_down;
+    float mouse_x, mouse_y;
+    float mmb_last_x, mmb_last_y;
+    terrain_t active_paint_terrain;
+
+    int smoke_frames;
+    int rendered_frames;
+    bool smoke_march;
+    int slog_errors;
+} app_state_t;
+
+static app_state_t* g_app = NULL;
+static int g_cli_smoke_frames = 0;
+static bool g_cli_smoke_march = false;
+
+static void app_log_func(
+    const char* tag, uint32_t log_level, uint32_t log_item_id,
+    const char* message_or_null, uint32_t line_nr, const char* filename_or_null, void* user_data)
+{
+    if (log_level <= 1u && g_app) {
+        g_app->slog_errors++;
+    }
+    slog_func(tag, log_level, log_item_id, message_or_null, line_nr, filename_or_null, user_data);
+}
+
+static iso_vec2_t screen_to_iso(float sx, float sy) {
+    float vp_w = (float)sapp_width();
+    float vp_h = (float)sapp_height();
+    return (iso_vec2_t){
+        .x = (sx - vp_w * 0.5f) / g_app->view.zoom + g_app->view.cam_x,
+        .y = (sy - vp_h * 0.5f) / g_app->view.zoom + g_app->view.cam_y
+    };
+}
+
+static iso_vec2_t world_to_screen_px(float wx, float wy) {
+    float vp_w = (float)sapp_width();
+    float vp_h = (float)sapp_height();
+    iso_vec2_t iso = iso_world_to_screen(wx, wy);
+    return (iso_vec2_t){
+        .x = (iso.x - g_app->view.cam_x) * g_app->view.zoom + vp_w * 0.5f,
+        .y = (iso.y - g_app->view.cam_y) * g_app->view.zoom + vp_h * 0.5f
+    };
+}
+
+static void reset_army(int count) {
+    path_queue_init(&g_app->queue);
+    units_spawn_demo_army(&g_app->world, &g_app->map, count, 1337u + (uint32_t)count);
+}
+
+static void clear_selection(void) {
+    for (int i = 0; i < MAX_UNITS; i++) {
+        g_app->world.units[i].selected = false;
+    }
+}
+
+static void select_click(float sx, float sy, bool additive) {
+    if (!additive) clear_selection();
+    int best_id = -1;
+    float best_depth = -1e30f;
+
+    for (int i = 0; i < MAX_UNITS; i++) {
+        const unit_t* u = &g_app->world.units[i];
+        if (!u->active) continue;
+        iso_vec2_t sp = world_to_screen_px(u->x, u->y);
+        float base_r = (u->kind == UNIT_SOLDIER) ? 6.0f : 14.0f;
+        float hit_r = base_r * g_app->view.zoom * 0.7f;
+        if (hit_r < 12.0f) hit_r = 12.0f;
+        // Center hit box slightly upward over unit sprite body
+        float dx = sx - sp.x;
+        float dy = sy - (sp.y - 3.0f * g_app->view.zoom);
+        if (dx * dx + dy * dy <= hit_r * hit_r) {
+            float d = iso_depth_key(u->x, u->y);
+            if (d > best_depth) {
+                best_depth = d;
+                best_id = i;
+            }
+        }
+    }
+    if (best_id >= 0) {
+        g_app->world.units[best_id].selected = true;
+    }
+}
+
+static void select_box(float x0, float y0, float x1, float y1, bool additive) {
+    if (!additive) clear_selection();
+    if (x0 > x1) { float t = x0; x0 = x1; x1 = t; }
+    if (y0 > y1) { float t = y0; y0 = y1; y1 = t; }
+
+    for (int i = 0; i < MAX_UNITS; i++) {
+        unit_t* u = &g_app->world.units[i];
+        if (!u->active) continue;
+        iso_vec2_t sp = world_to_screen_px(u->x, u->y);
+        if (sp.x >= x0 && sp.x <= x1 && sp.y >= y0 && sp.y <= y1) {
+            u->selected = true;
+        }
+    }
+}
+
+static void paint_at_screen(float sx, float sy, terrain_t t) {
+    iso_vec2_t iso = screen_to_iso(sx, sy);
+    iso_vec2_t wpos = iso_screen_to_world(iso.x, iso.y);
+    int tx = (int)floorf(wpos.x);
+    int ty = (int)floorf(wpos.y);
+    if (map_in_bounds(&g_app->map, tx, ty)) {
+        map_set_terrain(&g_app->map, tx, ty, t);
+    }
+}
+
+static void init(void) {
+    g_app = (app_state_t*)calloc(1, sizeof(app_state_t));
+    if (!g_app) {
+        fprintf(stderr, "iso-sokol: out of memory allocating app_state_t\n");
+        sapp_request_quit();
+        return;
+    }
+    g_app->smoke_frames = g_cli_smoke_frames;
+    g_app->smoke_march = g_cli_smoke_march;
+
+    stm_setup();
+    sg_setup(&(sg_desc){
+        .environment = sglue_environment(),
+        .logger.func = app_log_func
+    });
+
+    map_generate_demo(&g_app->map, 128, 128, 42u);
+    astar_ctx_init(&g_app->astar);
+    path_queue_init(&g_app->queue);
+    units_spawn_demo_army(&g_app->world, &g_app->map, 300, 1337u);
+    atlas_generate(&g_app->atlas);
+    render_init(&g_app->render, &g_app->atlas);
+
+    // Start camera focused on west depot, staging army, road, and central river bridge
+    iso_vec2_t focus = iso_world_to_screen(38.0f, 64.0f);
+    g_app->view = (render_view_t){
+        .cam_x = focus.x,
+        .cam_y = focus.y,
+        .zoom = 2.0f,
+        .show_paths = true,
+        .show_grid = false,
+        .show_hud = true,
+        .paused = false,
+        .brush_mode = 0
+    };
+
+    // Select a small starter squad near the west depot so the tactical inspector is immediately active
+    int pre_sel = 0;
+    for (int i = 0; i < MAX_UNITS && pre_sel < 8; i++) {
+        unit_t* u = &g_app->world.units[i];
+        if (u->active && u->faction == 0u) {
+            u->selected = true;
+            pre_sel++;
+        }
+    }
+
+    if (g_app->smoke_march) {
+        units_order_all_cross_map(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue);
+    }
+
+    g_app->last_tick = stm_now();
+}
+
+static void frame(void) {
+    if (!g_app) return;
+
+    double frame_sec = stm_sec(stm_laptime(&g_app->last_tick));
+    if (frame_sec > 0.1) frame_sec = 0.1;
+    if (frame_sec < 0.0) frame_sec = 0.0;
+
+    g_app->fps_accum += frame_sec;
+    g_app->fps_frames++;
+    if (g_app->fps_accum >= 0.25) {
+        g_app->view.fps = (float)((double)g_app->fps_frames / g_app->fps_accum);
+        g_app->view.frame_ms = (float)((g_app->fps_accum / (double)g_app->fps_frames) * 1000.0);
+        g_app->fps_accum = 0.0;
+        g_app->fps_frames = 0;
+    }
+
+    // Keyboard camera pan
+    float pan_speed = (420.0f / g_app->view.zoom) * (float)frame_sec;
+    if (g_app->keys[SAPP_KEYCODE_W] || g_app->keys[SAPP_KEYCODE_UP])    g_app->view.cam_y -= pan_speed;
+    if (g_app->keys[SAPP_KEYCODE_S] || g_app->keys[SAPP_KEYCODE_DOWN])  g_app->view.cam_y += pan_speed;
+    if (g_app->keys[SAPP_KEYCODE_A] || g_app->keys[SAPP_KEYCODE_LEFT])  g_app->view.cam_x -= pan_speed;
+    if (g_app->keys[SAPP_KEYCODE_D] || g_app->keys[SAPP_KEYCODE_RIGHT]) g_app->view.cam_x += pan_speed;
+
+    // Fixed 60 Hz simulation step
+    if (!g_app->view.paused) {
+        g_app->sim_accum += frame_sec;
+        int substeps = 0;
+        while (g_app->sim_accum >= (double)UNIT_FIXED_DT && substeps < 4) {
+            units_tick(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, UNIT_FIXED_DT);
+            g_app->sim_accum -= (double)UNIT_FIXED_DT;
+            substeps++;
+        }
+    }
+
+    render_frame(&g_app->render, &g_app->map, &g_app->world, &g_app->queue, &g_app->atlas, &g_app->view);
+
+    g_app->rendered_frames++;
+    if (g_app->smoke_frames > 0 && g_app->rendered_frames >= g_app->smoke_frames) {
+        printf("SMOKE OK frames=%d units=%d vis_tiles=%d vis_units=%d astar_q=%u avg_astar_us=%.1f slog_errors=%d\n",
+            g_app->rendered_frames, g_app->world.active_count,
+            g_app->view.visible_tiles, g_app->view.visible_units,
+            g_app->queue.count, g_app->world.avg_astar_us, g_app->slog_errors);
+        fflush(stdout);
+        sapp_request_quit();
+    }
+}
+
+static void event(const sapp_event* ev) {
+    if (!g_app) return;
+
+    g_app->shift_down = (ev->modifiers & SAPP_MODIFIER_SHIFT) != 0u;
+    g_app->ctrl_down  = (ev->modifiers & SAPP_MODIFIER_CTRL) != 0u;
+
+    switch (ev->type) {
+        case SAPP_EVENTTYPE_KEY_DOWN: {
+            int kc = (int)ev->key_code;
+            if (kc >= 0 && kc < 512) g_app->keys[kc] = true;
+            if (ev->key_repeat) break;
+
+            if (g_app->ctrl_down && ev->key_code == SAPP_KEYCODE_A) {
+                for (int i = 0; i < MAX_UNITS; i++) {
+                    if (g_app->world.units[i].active) g_app->world.units[i].selected = true;
+                }
+                break;
+            }
+
+            switch (ev->key_code) {
+                case SAPP_KEYCODE_1: reset_army(100); break;
+                case SAPP_KEYCODE_2: reset_army(300); break;
+                case SAPP_KEYCODE_3: reset_army(600); break;
+                case SAPP_KEYCODE_4: reset_army(1000); break;
+                case SAPP_KEYCODE_T:
+                    units_order_all_cross_map(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue);
+                    break;
+                case SAPP_KEYCODE_F:
+                    units_debug_fire_selected(&g_app->world);
+                    break;
+                case SAPP_KEYCODE_X:
+                    units_debug_wound_selected(&g_app->world, &g_app->queue, 42.0f);
+                    break;
+                case SAPP_KEYCODE_C:
+                    units_debug_suppress_selected(&g_app->world, -35.0f);
+                    break;
+                case SAPP_KEYCODE_V:
+                    units_debug_drain_supply_selected(&g_app->world);
+                    break;
+                case SAPP_KEYCODE_B:
+                    g_app->view.brush_mode = (g_app->view.brush_mode == 1) ? 0 : 1;
+                    break;
+                case SAPP_KEYCODE_R:
+                    g_app->view.brush_mode = (g_app->view.brush_mode == 2) ? 0 : 2;
+                    break;
+                case SAPP_KEYCODE_M:
+                    g_app->view.brush_mode = (g_app->view.brush_mode == 3) ? 0 : 3;
+                    break;
+                case SAPP_KEYCODE_P:
+                    g_app->view.show_paths = !g_app->view.show_paths;
+                    break;
+                case SAPP_KEYCODE_G:
+                    g_app->view.show_grid = !g_app->view.show_grid;
+                    break;
+                case SAPP_KEYCODE_H:
+                    g_app->view.show_hud = !g_app->view.show_hud;
+                    break;
+                case SAPP_KEYCODE_SPACE:
+                    g_app->view.paused = !g_app->view.paused;
+                    break;
+                case SAPP_KEYCODE_Q:
+                    sapp_request_quit();
+                    break;
+                case SAPP_KEYCODE_ESCAPE:
+                    if (g_app->view.brush_mode != 0) g_app->view.brush_mode = 0;
+                    else sapp_request_quit();
+                    break;
+                default: break;
+            }
+            break;
+        }
+        case SAPP_EVENTTYPE_KEY_UP: {
+            int kc = (int)ev->key_code;
+            if (kc >= 0 && kc < 512) g_app->keys[kc] = false;
+            break;
+        }
+        case SAPP_EVENTTYPE_MOUSE_DOWN: {
+            g_app->mouse_x = ev->mouse_x;
+            g_app->mouse_y = ev->mouse_y;
+            if (ev->mouse_button == SAPP_MOUSEBUTTON_MIDDLE) {
+                g_app->mmb_down = true;
+                g_app->mmb_last_x = ev->mouse_x;
+                g_app->mmb_last_y = ev->mouse_y;
+            } else if (ev->mouse_button == SAPP_MOUSEBUTTON_LEFT) {
+                g_app->lmb_down = true;
+                if (g_app->view.brush_mode != 0) {
+                    iso_vec2_t iso = screen_to_iso(ev->mouse_x, ev->mouse_y);
+                    iso_vec2_t wp = iso_screen_to_world(iso.x, iso.y);
+                    int tx = (int)floorf(wp.x), ty = (int)floorf(wp.y);
+                    if (g_app->view.brush_mode == 1) {
+                        g_app->active_paint_terrain = (map_get_terrain(&g_app->map, tx, ty) == TERRAIN_ROCK)
+                            ? TERRAIN_GRASS : TERRAIN_ROCK;
+                    } else if (g_app->view.brush_mode == 2) {
+                        g_app->active_paint_terrain = TERRAIN_ROAD;
+                    } else {
+                        g_app->active_paint_terrain = TERRAIN_MUD;
+                    }
+                    paint_at_screen(ev->mouse_x, ev->mouse_y, g_app->active_paint_terrain);
+                } else {
+                    g_app->view.drag_active = true;
+                    g_app->view.drag_x0 = ev->mouse_x;
+                    g_app->view.drag_y0 = ev->mouse_y;
+                    g_app->view.drag_x1 = ev->mouse_x;
+                    g_app->view.drag_y1 = ev->mouse_y;
+                }
+            } else if (ev->mouse_button == SAPP_MOUSEBUTTON_RIGHT) {
+                g_app->rmb_down = true;
+                if (g_app->view.brush_mode != 0) {
+                    paint_at_screen(ev->mouse_x, ev->mouse_y, TERRAIN_GRASS);
+                } else {
+                    iso_vec2_t iso = screen_to_iso(ev->mouse_x, ev->mouse_y);
+                    iso_vec2_t wp = iso_screen_to_world(iso.x, iso.y);
+                    int tx = (int)floorf(wp.x);
+                    int ty = (int)floorf(wp.y);
+                    units_order_move(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, tx, ty);
+                }
+            }
+            break;
+        }
+        case SAPP_EVENTTYPE_MOUSE_UP: {
+            g_app->mouse_x = ev->mouse_x;
+            g_app->mouse_y = ev->mouse_y;
+            if (ev->mouse_button == SAPP_MOUSEBUTTON_MIDDLE) {
+                g_app->mmb_down = false;
+            } else if (ev->mouse_button == SAPP_MOUSEBUTTON_LEFT) {
+                g_app->lmb_down = false;
+                if (g_app->view.drag_active) {
+                    g_app->view.drag_active = false;
+                    float dx = fabsf(ev->mouse_x - g_app->view.drag_x0);
+                    float dy = fabsf(ev->mouse_y - g_app->view.drag_y0);
+                    if (dx < 6.0f && dy < 6.0f) {
+                        select_click(ev->mouse_x, ev->mouse_y, g_app->shift_down);
+                    } else {
+                        select_box(g_app->view.drag_x0, g_app->view.drag_y0, ev->mouse_x, ev->mouse_y, g_app->shift_down);
+                    }
+                }
+            } else if (ev->mouse_button == SAPP_MOUSEBUTTON_RIGHT) {
+                g_app->rmb_down = false;
+            }
+            break;
+        }
+        case SAPP_EVENTTYPE_MOUSE_MOVE: {
+            g_app->mouse_x = ev->mouse_x;
+            g_app->mouse_y = ev->mouse_y;
+            if (g_app->mmb_down) {
+                float dx = ev->mouse_x - g_app->mmb_last_x;
+                float dy = ev->mouse_y - g_app->mmb_last_y;
+                g_app->view.cam_x -= dx / g_app->view.zoom;
+                g_app->view.cam_y -= dy / g_app->view.zoom;
+                g_app->mmb_last_x = ev->mouse_x;
+                g_app->mmb_last_y = ev->mouse_y;
+            }
+            if (g_app->lmb_down) {
+                if (g_app->view.brush_mode != 0) {
+                    paint_at_screen(ev->mouse_x, ev->mouse_y, g_app->active_paint_terrain);
+                } else if (g_app->view.drag_active) {
+                    g_app->view.drag_x1 = ev->mouse_x;
+                    g_app->view.drag_y1 = ev->mouse_y;
+                }
+            }
+            if (g_app->rmb_down && g_app->view.brush_mode != 0) {
+                paint_at_screen(ev->mouse_x, ev->mouse_y, TERRAIN_GRASS);
+            }
+            break;
+        }
+        case SAPP_EVENTTYPE_MOUSE_SCROLL: {
+            iso_vec2_t before = screen_to_iso(ev->mouse_x, ev->mouse_y);
+            float factor = (ev->scroll_y > 0.0f) ? 1.15f : (1.0f / 1.15f);
+            float nz = g_app->view.zoom * factor;
+            if (nz < 1.0f) nz = 1.0f;
+            if (nz > 4.0f) nz = 4.0f;
+            g_app->view.zoom = nz;
+            iso_vec2_t after = screen_to_iso(ev->mouse_x, ev->mouse_y);
+            g_app->view.cam_x += (before.x - after.x);
+            g_app->view.cam_y += (before.y - after.y);
+            break;
+        }
+        default: break;
+    }
+}
+
+static void cleanup(void) {
+    int err_exit = 0;
+    if (g_app) {
+        err_exit = g_app->slog_errors;
+        render_shutdown(&g_app->render);
+        free(g_app);
+        g_app = NULL;
+    }
+    sg_shutdown();
+    if (g_cli_smoke_frames > 0 && err_exit > 0) {
+        exit(1);
+    }
+}
+
+sapp_desc sokol_main(int argc, char* argv[]) {
+    for (int i = 1; i < argc; i++) {
+        if (strncmp(argv[i], "--smoke-frames=", 15) == 0) {
+            g_cli_smoke_frames = atoi(argv[i] + 15);
+        } else if (strcmp(argv[i], "--smoke-march") == 0) {
+            g_cli_smoke_march = true;
+        }
+    }
+
+    sapp_desc desc = {
+        .init_cb = init,
+        .frame_cb = frame,
+        .cleanup_cb = cleanup,
+        .event_cb = event,
+        .width = 1280,
+        .height = 720,
+        .window_title = "iso-sokol — C&C Tiny Tactical Engine",
+        .icon.sokol_default = true,
+        .logger.func = app_log_func
+    };
+#ifdef SOKOL_GLES3
+    desc.gl.major_version = 3;
+    desc.gl.minor_version = 0;
+#endif
+    return desc;
+}

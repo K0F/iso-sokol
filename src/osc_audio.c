@@ -218,6 +218,10 @@ void osc_audio_emit_events(
                 a->last_psych_t = now_sec;
                 len = osc_encode_iff(pkt, sizeof(pkt), "/iso/psych", (int32_t)e->subtype, pan, amp);
                 break;
+
+            case AUDIO_EVT_COLLAPSE:
+            case AUDIO_EVT_WEATHER:
+                break;
         }
         if (len > 0u) osc_send_packet(a, pkt, len);
     }

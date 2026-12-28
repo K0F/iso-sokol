@@ -753,7 +753,7 @@ static void test_500_unit_simulation_stability(void) {
         ASSERT_TRUE(isfinite(u->x) && isfinite(u->y) && isfinite(u->vx) && isfinite(u->vy));
         ASSERT_TRUE(u->x >= 0.0f && u->x < (float)m->w);
         ASSERT_TRUE(u->y >= 0.0f && u->y < (float)m->h);
-        ASSERT_TRUE(map_is_passable(m, (int)floorf(u->x), (int)floorf(u->y)));
+        ASSERT_TRUE(u->garrison_bldg >= 0 || map_is_passable(m, (int)floorf(u->x), (int)floorf(u->y)));
         if (u->faction == 0u) {
             surviving_west++;
             float dx = ((float)u->goal_tx + 0.5f) - u->x;
@@ -1089,7 +1089,7 @@ static void test_enemy_line_formation_and_return(void) {
         f1_count++;
         if (u->has_post) f1_with_post++;
         if (u->x >= 52.0f && u->x <= 95.0f) f1_near_river++;
-        if (test_defender < 0 && u->kind == UNIT_SOLDIER && u->has_post) test_defender = i;
+        if (test_defender < 0 && u->kind == UNIT_SOLDIER && u->has_post && u->garrison_bldg < 0) test_defender = i;
     }
     ASSERT_TRUE(f1_count >= 120);
     ASSERT_EQ_INT(f1_with_post, f1_count);
@@ -1787,6 +1787,222 @@ static void test_m3a_temperature_freeze_mud_and_river(void) {
 
     free(astar); free(m);
 }
+
+static void test_m3a_new_unit_classes_and_ballistics(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 40, 24, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    ASSERT_TRUE(!unit_is_vehicle(UNIT_SOLDIER) && !unit_is_vehicle(UNIT_MG) &&
+                !unit_is_vehicle(UNIT_SNIPER) && !unit_is_vehicle(UNIT_MEDIC));
+    ASSERT_TRUE(unit_is_vehicle(UNIT_TANK) && unit_is_vehicle(UNIT_ARTILLERY) && unit_is_vehicle(UNIT_SUPPLY));
+    ASSERT_NEAR(unit_min_attack_range(UNIT_ARTILLERY), 4.0f, 1e-4);
+    ASSERT_NEAR(unit_attack_range(UNIT_ARTILLERY), 14.5f, 1e-4);
+    ASSERT_NEAR(unit_heal_aura_range(UNIT_MEDIC), 2.5f, 1e-4);
+
+    // 1. MG heavy suppression & movement setup penalty (2.0x slower when moving >= 0.35)
+    int mg_still = units_spawn(w, m, UNIT_MG, 0, 5.5f, 4.5f);
+    int mg_move  = units_spawn(w, m, UNIT_MG, 0, 5.5f, 8.5f);
+    int tg1 = units_spawn(w, m, UNIT_SOLDIER, 1, 11.5f, 4.5f);
+    int tg2 = units_spawn(w, m, UNIT_SOLDIER, 1, 11.5f, 8.5f);
+    ASSERT_TRUE(mg_still >= 0 && mg_move >= 0 && tg1 >= 0 && tg2 >= 0);
+    w->units[tg1].ammo = 0; w->units[tg2].ammo = 0;
+    w->units[mg_move].vx = 1.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[tg1].suppression >= 20.0f);
+    ASSERT_TRUE(w->units[mg_move].fire_cd > w->units[mg_still].fire_cd * 1.8f);
+
+    // 2. Sniper: high anti-infantry damage (44), bounces off heavy tank armor (~0.15x), fast in forest (0.90x)
+    units_init(w);
+    int sn1 = units_spawn(w, m, UNIT_SNIPER, 0, 4.5f, 4.5f);
+    int e_inf = units_spawn(w, m, UNIT_SOLDIER, 1, 13.5f, 4.5f); // 9.0 tiles <= 10.5
+    int sn2 = units_spawn(w, m, UNIT_SNIPER, 0, 4.5f, 12.5f);
+    int e_tk  = units_spawn(w, m, UNIT_TANK, 1, 13.5f, 12.5f);
+    ASSERT_TRUE(sn1 >= 0 && e_inf >= 0 && sn2 >= 0 && e_tk >= 0);
+    w->units[e_inf].ammo = 0; w->units[e_tk].ammo = 0;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(100.0f - w->units[e_inf].hp >= 40.0f);
+    ASSERT_TRUE(300.0f - w->units[e_tk].hp <= 3.0f); // bounced off heavy tank armor!
+
+    // 3. Artillery: shoots INDIRECTLY OVER a solid rock wall at 11.0 tiles, ignores targets inside min_range (< 4.0)
+    units_init(w);
+    for (int y = 0; y < 24; y++) map_set_terrain(m, 14, y, TERRAIN_ROCK);
+    int arty = units_spawn(w, m, UNIT_ARTILLERY, 0, 8.5f, 12.5f);
+    int too_close = units_spawn(w, m, UNIT_SOLDIER, 1, 11.0f, 12.5f); // 2.5 < 4.0 min range
+    int far_tgt   = units_spawn(w, m, UNIT_SOLDIER, 1, 19.5f, 12.5f); // 11.0 across rock wall!
+    ASSERT_TRUE(arty >= 0 && too_close >= 0 && far_tgt >= 0);
+    w->units[too_close].ammo = 0; w->units[far_tgt].ammo = 0;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(w->units[too_close].hp, 100.0f, 1e-3); // ignored inside min_range
+    ASSERT_TRUE(w->units[far_tgt].hp < 100.0f);        // hit over rock wall!
+    ASSERT_EQ_INT(w->tracers[w->tracer_count - 1].kind, 4);
+
+    // 4. Medic heals wounded friendly infantry & auto-moves toward nearby wounded ally
+    map_init(m, 32, 20, TERRAIN_GRASS);
+    units_init(w);
+    int med = units_spawn(w, m, UNIT_MEDIC, 0, 6.5f, 10.5f);
+    int wnd = units_spawn(w, m, UNIT_SOLDIER, 0, 10.5f, 10.5f); // 4.0 tiles away (<= 6.0 auto-rush)
+    ASSERT_TRUE(med >= 0 && wnd >= 0);
+    w->units[wnd].hp = 40.0f;
+    w->units[wnd].suppression = 50.0f;
+    for (int t = 0; t < 240; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[wnd].hp > 60.0f);
+    ASSERT_TRUE(w->units[med].x > 7.5f); // auto-rushed toward wounded soldier
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_m3a_garrison_capture_collapse_and_mixed_rmb(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 24, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // Empty enemy bunker (fac 1) -> mixed infantry+tank RMB: infantry enters & captures, tank does NOT attack it
+    int bnk = map_add_building(m, 14, 10, BLDG_BUNKER, 1u, 0u);
+    int hse = map_add_building(m, 14, 16, BLDG_HOUSE, DEPOT_FACTION_NEUTRAL, 0u);
+    int cnt = map_add_building(m, 22, 10, BLDG_CANTEEN, 0u, 0u);
+    ASSERT_TRUE(bnk >= 0 && hse >= 0 && cnt >= 0);
+
+    // Mixed selection on neutral house: soldier enters, tank moves beside without setting target_bldg!
+    int s0 = units_spawn(w, m, UNIT_SOLDIER, 0, 12.5f, 16.5f);
+    int tk = units_spawn(w, m, UNIT_TANK, 0, 11.5f, 16.5f);
+    ASSERT_TRUE(s0 >= 0 && tk >= 0);
+    w->units[s0].selected = true;
+    w->units[tk].selected = true;
+    units_order_building_interact(w, m, astar, q, hse);
+    ASSERT_EQ_INT(w->units[s0].enter_bldg, hse);
+    ASSERT_EQ_INT(w->units[tk].target_bldg, -1); // safety: tank must NOT shoot house infantry is entering!
+
+    for (int t = 0; t < 90; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[s0].garrison_bldg, hse);
+    ASSERT_EQ_INT(m->buildings[hse].occupant_count, 1);
+    ASSERT_EQ_INT(m->buildings[hse].faction, 0u);
+    ASSERT_NEAR(m->buildings[hse].hp, m->buildings[hse].hp_max, 1e-3); // untouched by friendly tank!
+
+    // [K] eject puts soldier cleanly on a passable adjacent tile
+    units_eject_garrison_selected(w, m);
+    ASSERT_EQ_INT(w->units[s0].garrison_bldg, -1);
+    ASSERT_EQ_INT(m->buildings[hse].occupant_count, 0);
+    ASSERT_TRUE(map_is_passable(m, (int)floorf(w->units[s0].x), (int)floorf(w->units[s0].y)));
+
+    // Infantry captures empty enemy bunker (faction flips 1 -> 0) and gets +1.5 range bonus (5.5 + 1.5 = 7.0)
+    w->units[tk].selected = false;
+    w->units[s0].x = 12.8f; w->units[s0].y = 10.5f;
+    units_order_building_interact(w, m, astar, q, bnk);
+    for (int t = 0; t < 60; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[s0].garrison_bldg, bnk);
+    ASSERT_EQ_INT(m->buildings[bnk].faction, 0u);
+
+    // Enemy soldier at 6.5 tiles (> 5.5 base range, <= 7.0 garrison range!) gets shot by garrisoned s0
+    int e0 = units_spawn(w, m, UNIT_SOLDIER, 1, 21.0f, 10.5f);
+    ASSERT_TRUE(e0 >= 0);
+    w->units[e0].ammo = 0;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[e0].hp < 100.0f);
+
+    // Collapse building with garrison inside -> 70% hp_max damage, survivor ejected onto TERRAIN_RUBBLE
+    int e_tk = units_spawn(w, m, UNIT_TANK, 1, 10.5f, 10.5f);
+    ASSERT_TRUE(e_tk >= 0);
+    w->units[s0].hp = 100.0f;
+    m->buildings[bnk].hp = 40.0f; // 1 tank shot collapses it
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!m->buildings[bnk].active);
+    ASSERT_EQ_INT(map_get_terrain(m, 14, 10), TERRAIN_RUBBLE);
+    ASSERT_EQ_INT(w->units[s0].garrison_bldg, -1);
+    ASSERT_TRUE(w->units[s0].hp <= 35.0f); // suffered ~70% collapse trauma
+
+    // Canteen 5.5-tile morale aura works when INTACT, disabled when reduced to SHELL (<= 35%)
+    int tired = units_spawn(w, m, UNIT_SOLDIER, 0, 25.0f, 10.5f); // 3.0 tiles from canteen (22,10)
+    ASSERT_TRUE(tired >= 0);
+    w->units[tired].morale = 50.0f;
+    w->units[tired].supply = 0.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[tired].morale > 50.05f); // canteen lifts morale even at 0 supply!
+    m->buildings[cnt].hp = m->buildings[cnt].hp_max * 0.25f; // Stage 2 SHELL -> kitchen roof gone
+    float m_shell0 = w->units[tired].morale;
+    w->units[tired].supply = 0.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[tired].morale < m_shell0); // aura disabled in SHELL!
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_m3a_weather_cold_thaw_and_prop_crush(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 28, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // 1. FOG cuts direct-fire range (0.65x -> soldier 5.5*0.65=3.575) but does NOT cut artillery range (14.5)
+    w->weather.kind = WEATHER_FOG;
+    w->weather.auto_weather = false;
+    int s0 = units_spawn(w, m, UNIT_SOLDIER, 0, 6.5f, 3.5f);
+    int e_mid = units_spawn(w, m, UNIT_SOLDIER, 1, 11.0f, 3.5f); // 4.5 tiles from s0 (> 3.575 fog), > 19 tiles from arty
+    int arty = units_spawn(w, m, UNIT_ARTILLERY, 0, 6.5f, 23.5f);
+    int e_far = units_spawn(w, m, UNIT_SOLDIER, 1, 19.5f, 23.5f); // 13.0 tiles from arty (<= 14.5!)
+    ASSERT_TRUE(s0 >= 0 && e_mid >= 0 && arty >= 0 && e_far >= 0);
+    w->units[e_mid].ammo = 0; w->units[e_far].ammo = 0;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(w->units[e_mid].hp, 100.0f, 1e-3); // blocked by fog!
+    ASSERT_TRUE(w->units[e_far].hp < 100.0f);      // artillery unaffected!
+
+    // 2. Deep freeze (-12 C) drains exposed morale while canteen shields it; thawing river ejects unit safely
+    units_init(w);
+    w->weather.kind = WEATHER_CLEAR;
+    w->weather.auto_temp = false;
+    m->temperature_c = -12.0f;
+    m->freeze_level = 1.0f;
+    for (int y = 0; y < 24; y++) map_set_terrain(m, 16, y, TERRAIN_WATER);
+
+    int exposed = units_spawn(w, m, UNIT_SOLDIER, 0, 4.5f, 4.5f);
+    int on_ice  = units_spawn(w, m, UNIT_SOLDIER, 0, 16.5f, 12.5f); // valid on frozen water!
+    ASSERT_TRUE(exposed >= 0 && on_ice >= 0);
+    w->units[exposed].morale = 70.0f;
+    w->units[exposed].supply = 0.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    float m_cold_drop = 70.0f - w->units[exposed].morale;
+    ASSERT_TRUE(m_cold_drop > 0.025f); // cold + no supply drains noticeably faster than warm
+
+    // Thaw river (+12 C) -> unit standing on water must be safely pushed onto passable shore
+    w->weather.manual_temp_step = 1u; /* +12 C target */
+    for (int t = 0; t < 900; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!map_is_river_frozen(m));
+    ASSERT_TRUE(map_is_passable(m, (int)floorf(w->units[on_ice].x), (int)floorf(w->units[on_ice].y)));
+
+    // 3. Heavy tank driving through forest crushes standing tree into PROP_STUMP
+    map_init(m, 24, 16, TERRAIN_GRASS);
+    units_init(w);
+    map_set_terrain(m, 10, 8, TERRAIN_FOREST);
+    ASSERT_TRUE(map_tile_has_standing_tree(m, 10, 8));
+    int tk = units_spawn(w, m, UNIT_TANK, 0, 8.5f, 8.5f);
+    ASSERT_TRUE(tk >= 0);
+    w->units[tk].selected = true;
+    units_order_move(w, m, astar, q, 10, 8);
+    for (int t = 0; t < 240; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(m->prop_kind[8 * m->w + 10], PROP_STUMP);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -1893,6 +2109,9 @@ int main(void) {
     RUN_TEST(test_m3a_forest_props_destruction_and_los);
     RUN_TEST(test_m3a_buildings_stages_collapse_and_passability);
     RUN_TEST(test_m3a_temperature_freeze_mud_and_river);
+    RUN_TEST(test_m3a_new_unit_classes_and_ballistics);
+    RUN_TEST(test_m3a_garrison_capture_collapse_and_mixed_rmb);
+    RUN_TEST(test_m3a_weather_cold_thaw_and_prop_crush);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

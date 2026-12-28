@@ -19,7 +19,11 @@ typedef enum {
     UNIT_SOLDIER = 0,
     UNIT_TANK = 1,
     UNIT_SUPPLY = 2,
-    UNIT_KIND_COUNT = 3
+    UNIT_MG = 3,
+    UNIT_SNIPER = 4,
+    UNIT_ARTILLERY = 5,
+    UNIT_MEDIC = 6,
+    UNIT_KIND_COUNT = 7
 } unit_kind_t;
 
 typedef enum {
@@ -50,22 +54,45 @@ typedef enum {
 typedef enum {
     PARTICLE_BLOOD = 0,
     PARTICLE_SPARK = 1,
-    PARTICLE_SMOKE = 2
+    PARTICLE_SMOKE = 2,
+    PARTICLE_DEBRIS = 3,
+    PARTICLE_HEAL = 4
 } particle_kind_t;
 
 typedef enum {
     AUDIO_EVT_STEP = 0,
     AUDIO_EVT_FIRE = 1,
     AUDIO_EVT_HIT = 2,
-    AUDIO_EVT_PSYCH = 3
+    AUDIO_EVT_PSYCH = 3,
+    AUDIO_EVT_COLLAPSE = 4,
+    AUDIO_EVT_WEATHER = 5
 } audio_evt_kind_t;
+
+typedef enum {
+    WEATHER_CLEAR = 0,
+    WEATHER_RAIN = 1,
+    WEATHER_FOG = 2,
+    WEATHER_STORM = 3,
+    WEATHER_COUNT = 4
+} weather_kind_t;
+
+typedef struct {
+    uint8_t kind;             /* weather_kind_t */
+    bool auto_weather;
+    bool auto_temp;
+    uint8_t manual_temp_step; /* 0=AUTO, 1=+12C, 2=-3C, 3=-12C */
+    float weather_timer;
+    float temp_timer;
+    float lightning_flash;
+    float lightning_cd;
+} weather_state_t;
 
 typedef struct {
     float x0, y0;
     float x1, y1;
     float life;
     float max_life;
-    uint8_t kind;    /* 0=rifle, 1=cannon */
+    uint8_t kind;    /* 0=rifle, 1=cannon, 2=mg, 3=sniper, 4=artillery */
     uint8_t faction;
 } tracer_t;
 
@@ -77,7 +104,7 @@ typedef struct {
     uint8_t dir;     /* 0..7 */
     uint8_t faction;
     uint8_t terrain;
-    uint8_t subtype; /* blood_pool: 0=full, 1=tiny drip; wreck: 0=tank, 1=supply */
+    uint8_t subtype; /* blood_pool: 0=full, 1=drip; wreck: 0=tank, 1=supply, 2=arty */
 } decal_t;
 
 typedef struct {
@@ -92,8 +119,8 @@ typedef struct {
 typedef struct {
     float wx, wy;
     uint8_t kind;    /* audio_evt_kind_t */
-    uint8_t subtype; /* terrain for STEP, weapon for FIRE/HIT */
-    uint8_t flag;    /* is_vehicle for STEP, is_kill for HIT */
+    uint8_t subtype; /* terrain for STEP, weapon for FIRE/HIT, bldg for COLLAPSE, weather for WEATHER */
+    uint8_t flag;    /* is_vehicle for STEP, is_kill for HIT, thunder for WEATHER */
 } audio_event_t;
 
 typedef struct {
@@ -107,6 +134,7 @@ typedef struct {
     float suppression;
     float track_accum;
     float blood_drip_accum;
+    float heal_fx_timer;
     float post_x, post_y;
     float hp, hp_max;
     float supply, supply_max;
@@ -116,6 +144,9 @@ typedef struct {
     float cargo_ammo_accum;
     int last_step_half;
     int16_t target_id;
+    int8_t garrison_bldg;
+    int8_t enter_bldg;
+    int8_t target_bldg;
     uint16_t ammo, ammo_max;
     uint16_t cargo_ammo, cargo_ammo_max;
     uint16_t xp;
@@ -155,6 +186,8 @@ typedef struct {
     audio_event_t audio_events[UNIT_MAX_AUDIO_EVENTS];
     int audio_event_count;
 
+    weather_state_t weather;
+
     uint32_t fx_rng;
     uint64_t total_astar_queries;
     uint64_t total_astar_expansions;
@@ -167,24 +200,33 @@ typedef struct {
     float move_marker_timer;
 } unit_world_t;
 
+bool unit_is_vehicle(unit_kind_t k);
 injury_level_t unit_injury_level(const unit_t* u);
 uint8_t unit_rank_from_xp(uint16_t xp);
 float unit_radius(unit_kind_t k);
 float unit_base_speed(unit_kind_t k);
 float unit_attack_range(unit_kind_t k);
+float unit_min_attack_range(unit_kind_t k);
 float unit_supply_aura_range(unit_kind_t k);
+float unit_heal_aura_range(unit_kind_t k);
 float unit_fire_cooldown(unit_kind_t k);
 const char* unit_kind_name(unit_kind_t k);
 const char* unit_rank_name(uint8_t rank);
 const char* unit_psych_name(uint8_t psych);
+const char* units_weather_name(const unit_world_t* w, const map_t* m);
 
 void units_init(unit_world_t* w);
 int units_spawn(unit_world_t* w, const map_t* m, unit_kind_t kind, uint8_t faction, float wx, float wy);
-void units_spawn_demo_army(unit_world_t* w, const map_t* m, int count, uint32_t seed);
+void units_spawn_demo_army(unit_world_t* w, map_t* m, int count, uint32_t seed);
 
-void units_order_move(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_t* q, int gx, int gy);
-void units_order_all_cross_map(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_t* q);
-void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_t* q, float dt);
+void units_order_move(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int gx, int gy);
+void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int bldg_id);
+void units_eject_garrison_selected(unit_world_t* w, map_t* m);
+void units_order_all_cross_map(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q);
+void units_cycle_weather(unit_world_t* w);
+void units_cycle_temperature(unit_world_t* w, map_t* m);
+
+void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, float dt);
 void units_clear_audio_events(unit_world_t* w);
 
 void units_debug_fire_selected(unit_world_t* w);

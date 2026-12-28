@@ -887,6 +887,46 @@ static void test_atlas_integrity(void) {
     ASSERT_EQ_INT(a->rects[SPR_BLDG_WAREHOUSE_SHELL].pw, 56);
     ASSERT_EQ_INT(a->rects[SPR_BLDG_WAREHOUSE_SHELL].ph, 38);
 
+    // M3A++ 512x1024 atlas: anti-copy-paste terrain variants, 4 rocks, 4 trenches, 5 props, 4 new 3-stage buildings
+    ASSERT_EQ_INT(ATLAS_H, 1024);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_GRASS2].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_GRASS3].ph, 16);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_MUD1].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_MUD2].ph, 16);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_SAND1].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_SAND2].ph, 16);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_ROAD2].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_ROAD3].ph, 16);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_FOREST_FLOOR1].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_FOREST_FLOOR2].ph, 16);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_RUBBLE1].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_RUBBLE2].ph, 16);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_WATER1].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_ICE1].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_ROCK1].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_ROCK1].ph, 24);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_ROCK3].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_ROCK3].ph, 24);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_TRENCH_NS].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_TRENCH_EW].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_TRENCH_HUB].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_PROP_BUSH0].pw, 18);
+    ASSERT_EQ_INT(a->rects[SPR_PROP_BUSH1].ph, 14);
+    ASSERT_EQ_INT(a->rects[SPR_PROP_SANDBAGS].pw, 22);
+    ASSERT_EQ_INT(a->rects[SPR_PROP_CRATER0].pw, 24);
+    ASSERT_EQ_INT(a->rects[SPR_PROP_CRATER1].ph, 14);
+    ASSERT_EQ_INT(a->rects[SPR_PROP_REEDS].pw, 18);
+    ASSERT_EQ_INT(a->rects[SPR_PROP_POLE].pw, 10);
+    ASSERT_EQ_INT(a->rects[SPR_PROP_POLE].ph, 26);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_CHURCH_OK].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_CHURCH_SHELL].ph, 44);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_BARN_OK].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_BARN_SHELL].ph, 28);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_CORNER0_OK].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_CORNER1_SHELL].ph, 38);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_FACTORY_OK].pw, 56);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_FACTORY_SHELL].ph, 44);
+
     // Verify pairwise non-overlap of all sprite rectangles
     for (int i = 0; i < SPR_COUNT; i++) {
         const sprite_rect_t* ri = &a->rects[i];

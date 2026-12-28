@@ -309,7 +309,11 @@ static sprite_id_t flat_tile_sprite(const map_t* m, int tx, int ty, uint32_t* ou
     sprite_id_t sid = SPR_TILE_GRASS0;
 
     switch (t) {
-        case TERRAIN_ROAD:   sid = (var & 1u) ? SPR_TILE_ROAD1 : SPR_TILE_ROAD0; break;
+        case TERRAIN_ROAD: {
+            static const sprite_id_t k_road[4] = { SPR_TILE_ROAD0, SPR_TILE_ROAD1, SPR_TILE_ROAD2, SPR_TILE_ROAD3 };
+            sid = k_road[var & 3u];
+            break;
+        }
         case TERRAIN_DEPOT:
             for (int d = 0; d < m->depot_count; d++) {
                 if (m->depots[d].tx == tx && m->depots[d].ty == ty) {
@@ -320,23 +324,57 @@ static sprite_id_t flat_tile_sprite(const map_t* m, int tx, int ty, uint32_t* ou
             }
             sid = SPR_TILE_DEPOT;
             break;
-        case TERRAIN_GRASS:  sid = (var & 1u) ? SPR_TILE_GRASS1 : SPR_TILE_GRASS0; break;
-        case TERRAIN_SAND:   sid = SPR_TILE_SAND; break;
-        case TERRAIN_MUD:    sid = SPR_TILE_MUD; break;
+        case TERRAIN_GRASS:
+        case TERRAIN_ROCK: {
+            static const sprite_id_t k_grass[4] = { SPR_TILE_GRASS0, SPR_TILE_GRASS1, SPR_TILE_GRASS2, SPR_TILE_GRASS3 };
+            sid = k_grass[var & 3u];
+            break;
+        }
+        case TERRAIN_SAND: {
+            static const sprite_id_t k_sand[3] = { SPR_TILE_SAND, SPR_TILE_SAND1, SPR_TILE_SAND2 };
+            sid = k_sand[var % 3u];
+            break;
+        }
+        case TERRAIN_MUD: {
+            static const sprite_id_t k_mud[3] = { SPR_TILE_MUD, SPR_TILE_MUD1, SPR_TILE_MUD2 };
+            sid = k_mud[var % 3u];
+            break;
+        }
         case TERRAIN_WATER:
             if (map_is_river_frozen(m) && m->ice_broken[idx] == 0u) {
-                sid = SPR_TILE_ICE;
+                sid = (var & 1u) ? SPR_TILE_ICE1 : SPR_TILE_ICE;
                 *out_tint = abgr(240, 246, 255, 255);
                 return sid;
             }
-            sid = SPR_TILE_WATER;
+            sid = (var & 1u) ? SPR_TILE_WATER1 : SPR_TILE_WATER;
             *out_tint = abgr(225, 232, 240, 255);
             return sid;
-        case TERRAIN_ROCK:   sid = (var & 1u) ? SPR_TILE_GRASS1 : SPR_TILE_GRASS0; break;
-        case TERRAIN_FOREST: sid = SPR_TILE_FOREST_FLOOR; break;
-        case TERRAIN_RUBBLE: sid = SPR_TILE_RUBBLE; break;
-        case TERRAIN_TRENCH: sid = SPR_TILE_TRENCH; break;
-        default:             sid = SPR_TILE_GRASS0; break;
+        case TERRAIN_FOREST: {
+            static const sprite_id_t k_ff[3] = { SPR_TILE_FOREST_FLOOR, SPR_TILE_FOREST_FLOOR1, SPR_TILE_FOREST_FLOOR2 };
+            sid = k_ff[var % 3u];
+            break;
+        }
+        case TERRAIN_RUBBLE: {
+            static const sprite_id_t k_rub[3] = { SPR_TILE_RUBBLE, SPR_TILE_RUBBLE1, SPR_TILE_RUBBLE2 };
+            sid = k_rub[var % 3u];
+            break;
+        }
+        case TERRAIN_TRENCH: {
+            bool nb_n = map_in_bounds(m, tx, ty - 1) && m->terrain[(ty - 1) * m->w + tx] == TERRAIN_TRENCH;
+            bool nb_s = map_in_bounds(m, tx, ty + 1) && m->terrain[(ty + 1) * m->w + tx] == TERRAIN_TRENCH;
+            bool nb_w = map_in_bounds(m, tx - 1, ty) && m->terrain[ty * m->w + (tx - 1)] == TERRAIN_TRENCH;
+            bool nb_e = map_in_bounds(m, tx + 1, ty) && m->terrain[ty * m->w + (tx + 1)] == TERRAIN_TRENCH;
+            bool ns = nb_n || nb_s;
+            bool ew = nb_w || nb_e;
+            if (ns && ew) sid = SPR_TILE_TRENCH_HUB;
+            else if (ns)  sid = SPR_TILE_TRENCH_NS;
+            else if (ew)  sid = SPR_TILE_TRENCH_EW;
+            else          sid = SPR_TILE_TRENCH;
+            break;
+        }
+        default:
+            sid = SPR_TILE_GRASS0;
+            break;
     }
 
     *out_tint = apply_frost_tint(apply_elev_shade(tint, m->height[idx]), m->freeze_level);
@@ -348,11 +386,15 @@ static sprite_id_t building_sprite_id(const building_t* b) {
     if (st < 0) st = 0;
     if (st > 2) st = 2;
     switch ((building_kind_t)b->kind) {
-        case BLDG_HOUSE:     return (sprite_id_t)(SPR_BLDG_HOUSE0_OK + ((int)(b->variant % 3u)) * 3 + st);
-        case BLDG_COTTAGE:   return (sprite_id_t)(SPR_BLDG_COTTAGE_OK + st);
-        case BLDG_BUNKER:    return (sprite_id_t)(SPR_BLDG_BUNKER_OK + st);
-        case BLDG_CANTEEN:   return (sprite_id_t)(SPR_BLDG_CANTEEN_OK + st);
-        case BLDG_WAREHOUSE: return (sprite_id_t)(SPR_BLDG_WAREHOUSE_OK + st);
+        case BLDG_HOUSE:        return (sprite_id_t)(SPR_BLDG_HOUSE0_OK + ((int)(b->variant % 3u)) * 3 + st);
+        case BLDG_COTTAGE:      return (sprite_id_t)(SPR_BLDG_COTTAGE_OK + st);
+        case BLDG_BUNKER:       return (sprite_id_t)(SPR_BLDG_BUNKER_OK + st);
+        case BLDG_CANTEEN:      return (sprite_id_t)(SPR_BLDG_CANTEEN_OK + st);
+        case BLDG_WAREHOUSE:    return (sprite_id_t)(SPR_BLDG_WAREHOUSE_OK + st);
+        case BLDG_CHURCH:       return (sprite_id_t)(SPR_BLDG_CHURCH_OK + st);
+        case BLDG_FACTORY:      return (sprite_id_t)(SPR_BLDG_FACTORY_OK + st);
+        case BLDG_BARN:         return (sprite_id_t)(SPR_BLDG_BARN_OK + st);
+        case BLDG_CORNER_BLOCK: return (sprite_id_t)(((b->variant & 1u) ? SPR_BLDG_CORNER1_OK : SPR_BLDG_CORNER0_OK) + st);
     }
     return SPR_BLDG_HOUSE0_OK;
 }
@@ -369,6 +411,11 @@ static sprite_id_t prop_sprite_id(uint8_t prop, uint8_t var) {
         case PROP_WALL:         return SPR_PROP_WALL;
         case PROP_RUINED_WALL:  return SPR_PROP_WALL_RUINED;
         case PROP_SCRAP:        return (var & 1u) ? SPR_PROP_SCRAP1 : SPR_PROP_SCRAP0;
+        case PROP_BUSH:         return (var & 1u) ? SPR_PROP_BUSH1 : SPR_PROP_BUSH0;
+        case PROP_SANDBAGS:     return SPR_PROP_SANDBAGS;
+        case PROP_CRATER:       return (var & 1u) ? SPR_PROP_CRATER1 : SPR_PROP_CRATER0;
+        case PROP_REEDS:        return SPR_PROP_REEDS;
+        case PROP_POLE:         return SPR_PROP_POLE;
         default:                return SPR_WHITE_PX;
     }
 }
@@ -943,7 +990,7 @@ void render_frame(
                 };
             } else if (m->prop_kind[idx] != PROP_NONE && m->bldg_at[idx] < 0) {
                 uint8_t pk = m->prop_kind[idx];
-                bool flat_prop = (pk == PROP_STUMP || pk == PROP_RUINED_WALL || pk == PROP_SCRAP);
+                bool flat_prop = (pk == PROP_STUMP || pk == PROP_RUINED_WALL || pk == PROP_SCRAP || pk == PROP_CRATER);
                 if (!flat_prop && sort_count < RENDER_MAX_SORT) {
                     r->sort_items[sort_count++] = (render_sort_item_t){
                         .depth = iso_depth_key((float)tx + 0.5f, (float)ty + 0.5f) + 0.02f,
@@ -956,7 +1003,17 @@ void render_frame(
     }
     view->visible_tiles = vis_tiles;
 
-    // 2. Layer 1: Deterministic layered ground decals (tracks -> blood -> corpses -> wrecks) & flat rubble/stump/scrap props
+    // 2. Layer 1: Ground craters -> deterministic decals (tracks -> blood -> corpses -> wrecks) -> flat stump/ruined-wall/scrap props
+    for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
+        for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
+            int idx = ty * m->w + tx;
+            if (m->bldg_at[idx] < 0 && m->prop_kind[idx] == PROP_CRATER) {
+                iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)m->height[idx]);
+                sprite_id_t psid = prop_sprite_id(PROP_CRATER, m->variant[idx]);
+                push_sprite(r, atlas, psid, p.x, p.y, apply_frost_tint(abgr(240, 242, 245, 255), m->freeze_level));
+            }
+        }
+    }
     int start_idx = (w->decal_count == UNIT_MAX_DECALS) ? w->decal_head : 0;
     for (uint8_t pass_kind = 0; pass_kind <= 3u; pass_kind++) {
         for (int k = 0; k < w->decal_count; k++) {
@@ -1055,10 +1112,12 @@ void render_frame(
     for (int si = 0; si < sort_count; si++) {
         const render_sort_item_t* it = &r->sort_items[si];
         if (it->kind == 1u) {
+            static const sprite_id_t k_rock[4] = { SPR_TILE_ROCK, SPR_TILE_ROCK1, SPR_TILE_ROCK2, SPR_TILE_ROCK3 };
             int tx = it->idx % m->w;
             int ty = it->idx / m->w;
             iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)m->height[it->idx]);
-            push_sprite(r, atlas, SPR_TILE_ROCK, p.x, p.y, apply_frost_tint(abgr(236, 238, 242, 255), m->freeze_level));
+            sprite_id_t rsid = k_rock[m->variant[it->idx] & 3u];
+            push_sprite(r, atlas, rsid, p.x, p.y, apply_frost_tint(abgr(236, 238, 242, 255), m->freeze_level));
             continue;
         }
         if (it->kind == 4u) {

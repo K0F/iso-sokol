@@ -873,6 +873,16 @@ static void test_atlas_integrity(void) {
     ASSERT_EQ_INT(a->rects[SPR_BLDG_HOUSE0_OK].ph, 34);
     ASSERT_EQ_INT(a->rects[SPR_BLDG_HOUSE2_SHELL].pw, 32);
     ASSERT_EQ_INT(a->rects[SPR_BLDG_BUNKER_SHELL].pw, 32);
+
+    // M3A+ elevation cliff/embankment walls (16x14 each)
+    ASSERT_EQ_INT(a->rects[SPR_CLIFF_EARTH_L].pw, 16);
+    ASSERT_EQ_INT(a->rects[SPR_CLIFF_EARTH_L].ph, 14);
+    ASSERT_EQ_INT(a->rects[SPR_CLIFF_EARTH_R].pw, 16);
+    ASSERT_EQ_INT(a->rects[SPR_CLIFF_EARTH_R].ph, 14);
+    ASSERT_EQ_INT(a->rects[SPR_CLIFF_STONE_L].pw, 16);
+    ASSERT_EQ_INT(a->rects[SPR_CLIFF_STONE_L].ph, 14);
+    ASSERT_EQ_INT(a->rects[SPR_CLIFF_STONE_R].pw, 16);
+    ASSERT_EQ_INT(a->rects[SPR_CLIFF_STONE_R].ph, 14);
     ASSERT_EQ_INT(a->rects[SPR_BLDG_CANTEEN_OK].pw, 32);
     ASSERT_EQ_INT(a->rects[SPR_BLDG_WAREHOUSE_SHELL].pw, 56);
     ASSERT_EQ_INT(a->rects[SPR_BLDG_WAREHOUSE_SHELL].ph, 38);

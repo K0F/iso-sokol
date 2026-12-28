@@ -24,7 +24,7 @@ typedef struct {
 typedef struct {
     float depth;
     uint16_t idx;
-    uint8_t kind; /* 0=unit, 1=rock, 2=particle, 3=building, 4=prop */
+    uint8_t kind; /* 0=unit, 1=rock, 2=particle, 3=building, 4=prop, 5=tile, 6=decal */
 } render_sort_item_t;
 
 typedef struct {
@@ -35,7 +35,7 @@ typedef struct {
     bool show_hud;
     bool paused;
     bool audio_enabled;
-    int brush_mode;        /* 0=select, 1=rock, 2=road, 3=mud, 4=forest, 5=trench */
+    int brush_mode;        /* 0=select, 1=rock, 2=road, 3=mud, 4=forest, 5=trench, 6=elev */
     bool drag_active;
     float drag_x0, drag_y0, drag_x1, drag_y1;
     float anim_time;

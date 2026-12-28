@@ -1103,6 +1103,48 @@ static void draw_iso_building(
     }
 }
 
+// Milestone 3A+: shaded 16x14 left (SW) / right (SE) cliff & riverbank embankment wall sprites
+static void draw_cliff_wall(atlas_t* a, sprite_id_t id, int ox, int oy, bool is_right, bool is_stone) {
+    const int sw = 16, sh = 14;
+    register_rect(a, id, ox, oy, sw, sh, is_right ? 0.0f : 16.0f, 0.0f);
+    int side_shade = is_right ? -34 : 8;
+
+    for (int x = 0; x < sw; x++) {
+        int top_y = is_right ? (7 - (x >> 1)) : (x >> 1);
+        for (int dy = 0; dy <= 6; dy++) {
+            int y = top_y + dy;
+            if (y < 0 || y >= sh) continue;
+            uint32_t h = hash2d(x + (is_right ? 31 : 7), dy + (is_stone ? 53 : 11), 919u);
+            int n = ((int)(h % 9u)) - 4;
+            uint32_t col;
+            if (is_stone) {
+                if (dy == 0) {
+                    // Coping stone lip along river embankment / cliff edge
+                    col = shade_rgb(138, 142, 146, side_shade / 2 + n);
+                } else {
+                    int mortar = (dy == 3 || ((x + (dy > 3 ? 3 : 0)) % 6 == 0)) ? -26 : 0;
+                    int bot = (dy == 6) ? -22 : 0;
+                    col = shade_rgb(104, 108, 114, side_shade + mortar + bot + n);
+                }
+            } else {
+                if (dy == 0) {
+                    // Overhanging mossy turf lip
+                    col = shade_rgb(76, 92, 58, side_shade / 2 + n);
+                } else if (dy == 1) {
+                    // Sub-turf dark loam
+                    col = shade_rgb(82, 68, 52, side_shade + n);
+                } else {
+                    // Stratified clay / hillside earth with darkened base shadow
+                    int strata = (dy == 4) ? -12 : 0;
+                    int bot = (dy == 6) ? -24 : 0;
+                    col = shade_rgb(104, 88, 68, side_shade + strata + bot + n);
+                }
+            }
+            put_px(a, ox, oy, x, y, sw, sh, col);
+        }
+    }
+}
+
 void atlas_generate(atlas_t* a) {
     memset(a, 0, sizeof(*a));
 
@@ -1210,4 +1252,10 @@ void atlas_generate(atlas_t* a) {
         draw_iso_building(a, (sprite_id_t)(SPR_BLDG_CANTEEN_OK   + st),   2 + st * 34, 290, 32, 28, 3, 0, st);
         draw_iso_building(a, (sprite_id_t)(SPR_BLDG_WAREHOUSE_OK + st), 110 + st * 58, 290, 56, 38, 4, 0, st);
     }
+
+    // Row 13 (y=332..346): M3A+ Shaded Cliff & River Embankment Walls (16x14 each)
+    draw_cliff_wall(a, SPR_CLIFF_EARTH_L,  2, 332, false, false);
+    draw_cliff_wall(a, SPR_CLIFF_EARTH_R, 22, 332, true,  false);
+    draw_cliff_wall(a, SPR_CLIFF_STONE_L, 42, 332, false, true);
+    draw_cliff_wall(a, SPR_CLIFF_STONE_R, 62, 332, true,  true);
 }

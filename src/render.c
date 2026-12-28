@@ -19,6 +19,20 @@ static inline uint32_t abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
 }
 
+static inline uint32_t apply_elev_shade(uint32_t col, uint8_t h) {
+    static const float k_mult[4] = { 0.93f, 1.00f, 1.08f, 1.16f };
+    float mult = k_mult[(h <= MAP_MAX_HEIGHT) ? h : MAP_MAX_HEIGHT];
+    if (fabsf(mult - 1.0f) < 1e-3f) return col;
+    int r = (int)((float)(col & 0xFFu) * mult);
+    int g = (int)((float)((col >> 8) & 0xFFu) * mult);
+    int b = (int)((float)((col >> 16) & 0xFFu) * mult);
+    uint8_t a = (uint8_t)((col >> 24) & 0xFFu);
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    return abgr((uint8_t)r, (uint8_t)g, (uint8_t)b, a);
+}
+
 static inline uint32_t apply_frost_tint(uint32_t col, float freeze) {
     if (freeze <= 0.05f) return col;
     float f = freeze * 0.36f;
@@ -325,7 +339,7 @@ static sprite_id_t flat_tile_sprite(const map_t* m, int tx, int ty, uint32_t* ou
         default:             sid = SPR_TILE_GRASS0; break;
     }
 
-    *out_tint = apply_frost_tint(tint, m->freeze_level);
+    *out_tint = apply_frost_tint(apply_elev_shade(tint, m->height[idx]), m->freeze_level);
     return sid;
 }
 
@@ -359,8 +373,17 @@ static sprite_id_t prop_sprite_id(uint8_t prop, uint8_t var) {
     }
 }
 
-static inline iso_vec2_t world_to_vp(float wx, float wy, const render_view_t* v, float vp_w, float vp_h) {
-    iso_vec2_t iso = iso_world_to_screen(wx, wy);
+static inline iso_vec2_t world_to_vp_h(const map_t* m, float wx, float wy, const render_view_t* v, float vp_w, float vp_h) {
+    float eh = map_get_height_at(m, wx, wy);
+    iso_vec2_t iso = iso_world_to_screen_h(wx, wy, eh);
+    return (iso_vec2_t){
+        .x = (iso.x - v->cam_x) * v->zoom + vp_w * 0.5f,
+        .y = (iso.y - v->cam_y) * v->zoom + vp_h * 0.5f
+    };
+}
+
+static inline iso_vec2_t world_to_vp_tile(float wx, float wy, float eh, const render_view_t* v, float vp_w, float vp_h) {
+    iso_vec2_t iso = iso_world_to_screen_h(wx, wy, eh);
     return (iso_vec2_t){
         .x = (iso.x - v->cam_x) * v->zoom + vp_w * 0.5f,
         .y = (iso.y - v->cam_y) * v->zoom + vp_h * 0.5f
@@ -368,16 +391,17 @@ static inline iso_vec2_t world_to_vp(float wx, float wy, const render_view_t* v,
 }
 
 static void emit_iso_circle_lines(
+    const map_t* m,
     float wx, float wy, float radius, int segs,
     const render_view_t* view, float vp_w, float vp_h,
     uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 {
     sgl_c4b(r, g, b, a);
     float step = TWO_PI_F / (float)segs;
-    iso_vec2_t prev = world_to_vp(wx + radius, wy, view, vp_w, vp_h);
+    iso_vec2_t prev = world_to_vp_h(m, wx + radius, wy, view, vp_w, vp_h);
     for (int s = 1; s <= segs; s++) {
         float ang = (float)s * step;
-        iso_vec2_t cur = world_to_vp(wx + cosf(ang) * radius, wy + sinf(ang) * radius, view, vp_w, vp_h);
+        iso_vec2_t cur = world_to_vp_h(m, wx + cosf(ang) * radius, wy + sinf(ang) * radius, view, vp_w, vp_h);
         sgl_v2f(prev.x, prev.y);
         sgl_v2f(cur.x, cur.y);
         prev = cur;
@@ -396,15 +420,16 @@ static void draw_overlays(
     sgl_matrix_mode_modelview();
     sgl_load_identity();
 
-    // 1. Optional isometric tile grid [G]
+    // 1. Optional isometric elevated tile grid [G]
     if (view->show_grid) {
         sgl_begin_lines();
         sgl_c4b(255, 255, 255, 28);
         for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
             for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
-                iso_vec2_t p0 = world_to_vp((float)tx, (float)ty, view, vp_w, vp_h);
-                iso_vec2_t p1 = world_to_vp((float)(tx + 1), (float)ty, view, vp_w, vp_h);
-                iso_vec2_t p2 = world_to_vp((float)tx, (float)(ty + 1), view, vp_w, vp_h);
+                float eh = (float)map_get_height(m, tx, ty);
+                iso_vec2_t p0 = world_to_vp_tile((float)tx, (float)ty, eh, view, vp_w, vp_h);
+                iso_vec2_t p1 = world_to_vp_tile((float)(tx + 1), (float)ty, eh, view, vp_w, vp_h);
+                iso_vec2_t p2 = world_to_vp_tile((float)tx, (float)(ty + 1), eh, view, vp_w, vp_h);
                 sgl_v2f(p0.x, p0.y); sgl_v2f(p1.x, p1.y);
                 sgl_v2f(p0.x, p0.y); sgl_v2f(p2.x, p2.y);
             }
@@ -431,7 +456,7 @@ static void draw_overlays(
         const building_t* bl = &m->buildings[b];
         if (!bl->active || bl->kind != BLDG_CANTEEN || bl->faction != 0u) continue;
         if (building_damage_stage(bl) >= 2) continue;
-        emit_iso_circle_lines((float)bl->tx + 0.5f, (float)bl->ty + 0.5f, 5.5f, 32, view, vp_w, vp_h, 244, 186, 86, 56);
+        emit_iso_circle_lines(m, (float)bl->tx + 0.5f, (float)bl->ty + 0.5f, 5.5f, 32, view, vp_w, vp_h, 244, 186, 86, 56);
     }
 
     // Enemy line firing envelope [E]: Artillery -> Tanks -> Snipers/MGs/Soldiers
@@ -454,7 +479,7 @@ static void draw_overlays(
 
                 uint8_t ea = (u->kind == UNIT_ARTILLERY) ? 54u : ((u->kind == UNIT_TANK) ? 44u : 26u);
                 uint8_t cr = 235, cg = (u->kind == UNIT_ARTILLERY) ? 112 : 68, cb = 60;
-                emit_iso_circle_lines(u->x, u->y, range, 28, view, vp_w, vp_h, cr, cg, cb, ea);
+                emit_iso_circle_lines(m, u->x, u->y, range, 28, view, vp_w, vp_h, cr, cg, cb, ea);
                 enemy_drawn++;
             }
         }
@@ -469,21 +494,21 @@ static void draw_overlays(
         if (ar > 0.0f) {
             if (u->garrison_bldg >= 0 && uk != UNIT_ARTILLERY) ar += 1.5f;
             if (uk == UNIT_ARTILLERY) {
-                emit_iso_circle_lines(u->x, u->y, ar, 40, view, vp_w, vp_h, 255, 148, 68, sel_alpha);
-                emit_iso_circle_lines(u->x, u->y, unit_min_attack_range(uk), 24, view, vp_w, vp_h, 240, 88, 68, (uint8_t)(sel_alpha / 2));
+                emit_iso_circle_lines(m, u->x, u->y, ar, 40, view, vp_w, vp_h, 255, 148, 68, sel_alpha);
+                emit_iso_circle_lines(m, u->x, u->y, unit_min_attack_range(uk), 24, view, vp_w, vp_h, 240, 88, 68, (uint8_t)(sel_alpha / 2));
             } else if (uk == UNIT_TANK) {
-                emit_iso_circle_lines(u->x, u->y, ar, 36, view, vp_w, vp_h, 248, 206, 92, sel_alpha);
+                emit_iso_circle_lines(m, u->x, u->y, ar, 36, view, vp_w, vp_h, 248, 206, 92, sel_alpha);
             } else if (uk == UNIT_SNIPER) {
-                emit_iso_circle_lines(u->x, u->y, ar, 36, view, vp_w, vp_h, 158, 236, 250, sel_alpha);
+                emit_iso_circle_lines(m, u->x, u->y, ar, 36, view, vp_w, vp_h, 158, 236, 250, sel_alpha);
             } else if (uk == UNIT_MG) {
-                emit_iso_circle_lines(u->x, u->y, ar, 32, view, vp_w, vp_h, 212, 236, 96, sel_alpha);
+                emit_iso_circle_lines(m, u->x, u->y, ar, 32, view, vp_w, vp_h, 212, 236, 96, sel_alpha);
             } else {
-                emit_iso_circle_lines(u->x, u->y, ar, 32, view, vp_w, vp_h, 130, 242, 132, sel_alpha);
+                emit_iso_circle_lines(m, u->x, u->y, ar, 32, view, vp_w, vp_h, 130, 242, 132, sel_alpha);
             }
         } else if (uk == UNIT_SUPPLY) {
-            emit_iso_circle_lines(u->x, u->y, unit_supply_aura_range(uk), 28, view, vp_w, vp_h, 96, 224, 246, (uint8_t)(sel_alpha + 25u > 210u ? 210u : sel_alpha + 25u));
+            emit_iso_circle_lines(m, u->x, u->y, unit_supply_aura_range(uk), 28, view, vp_w, vp_h, 96, 224, 246, (uint8_t)(sel_alpha + 25u > 210u ? 210u : sel_alpha + 25u));
         } else if (uk == UNIT_MEDIC) {
-            emit_iso_circle_lines(u->x, u->y, unit_heal_aura_range(uk), 28, view, vp_w, vp_h, 118, 250, 162, (uint8_t)(sel_alpha + 25u > 210u ? 210u : sel_alpha + 25u));
+            emit_iso_circle_lines(m, u->x, u->y, unit_heal_aura_range(uk), 28, view, vp_w, vp_h, 118, 250, 162, (uint8_t)(sel_alpha + 25u > 210u ? 210u : sel_alpha + 25u));
         }
     }
     sgl_end();
@@ -510,9 +535,9 @@ static void draw_overlays(
             if (u->state == UNIT_STATE_ROUTED) sgl_c4b(255, 160, 50, alpha);
             else sgl_c4b(115, 255, 145, alpha);
 
-            iso_vec2_t prev = world_to_vp(u->x, u->y, view, vp_w, vp_h);
+            iso_vec2_t prev = world_to_vp_h(m, u->x, u->y, view, vp_w, vp_h);
             for (uint16_t k = u->wp_idx; k < u->wp_count; k++) {
-                iso_vec2_t cur = world_to_vp(u->wps[k].x, u->wps[k].y, view, vp_w, vp_h);
+                iso_vec2_t cur = world_to_vp_h(m, u->wps[k].x, u->wps[k].y, view, vp_w, vp_h);
                 sgl_v2f(prev.x, prev.y);
                 sgl_v2f(cur.x, cur.y);
                 prev = cur;
@@ -530,7 +555,7 @@ static void draw_overlays(
             if (alpha < 5u) continue;
             sgl_c4b(230, 255, 150, alpha);
             for (uint16_t k = u->wp_idx; k < u->wp_count; k++) {
-                iso_vec2_t p = world_to_vp(u->wps[k].x, u->wps[k].y, view, vp_w, vp_h);
+                iso_vec2_t p = world_to_vp_h(m, u->wps[k].x, u->wps[k].y, view, vp_w, vp_h);
                 sgl_v2f(p.x - 1.5f, p.y - 1.5f);
                 sgl_v2f(p.x + 1.5f, p.y - 1.5f);
                 sgl_v2f(p.x + 1.5f, p.y + 1.5f);
@@ -549,8 +574,8 @@ static void draw_overlays(
             if (prog < 0.0f) prog = 0.0f;
             if (prog > 1.0f) prog = 1.0f;
 
-            iso_vec2_t p0 = world_to_vp(tr->x0, tr->y0, view, vp_w, vp_h);
-            iso_vec2_t p1 = world_to_vp(tr->x1, tr->y1, view, vp_w, vp_h);
+            iso_vec2_t p0 = world_to_vp_h(m, tr->x0, tr->y0, view, vp_w, vp_h);
+            iso_vec2_t p1 = world_to_vp_h(m, tr->x1, tr->y1, view, vp_w, vp_h);
             p0.y -= 3.5f * view->zoom;
             p1.y -= 3.0f * view->zoom;
 
@@ -714,9 +739,9 @@ static void emit_hud_batch(
     const map_t* m, const unit_world_t* w, const path_queue_t* q,
     const atlas_t* atlas, const render_view_t* view, float vp_w, float vp_h)
 {
-    static const char* k_brush[6] = { "SELECT", "ROCK", "ROAD", "MUD", "FOREST", "TRENCH" };
+    static const char* k_brush[7] = { "SELECT", "ROCK", "ROAD", "MUD", "FOREST", "TRENCH", "ELEV" };
     static const char* k_pmode[3] = { "FADE", "ALWAYS", "OFF" };
-    int bm = (view->brush_mode >= 0 && view->brush_mode < 6) ? view->brush_mode : 0;
+    int bm = (view->brush_mode >= 0 && view->brush_mode < 7) ? view->brush_mode : 0;
     int pm = (view->path_mode >= 0 && view->path_mode < 3) ? view->path_mode : 0;
 
     int sel_count = 0, first_sel = -1;
@@ -775,7 +800,7 @@ static void emit_hud_batch(
             "CAM:WASD/MMB/Wheel  SEL:LMB/Drag/DblClick/Bldg  RMB:Move/Garrison/AttackBldg  K:EjectBldg  ARMY:1-4  ASSAULT:T",
             abgr(164, 182, 178, 255));
         push_semplice_text(r, atlas, 8.0f, 39.0f,
-            "ENV: O:Weather Z:Temp   BRUSH: B:Rock R:Road M:Mud L:Forest N:Trench   E:EnemyRng P:Paths G:Grid U:OSC H:HUD SPC/Q",
+            "ENV: O:Weather Z:Temp   BRUSH: B:Rock R:Road M:Mud L:Forest N:Trench Y:Elev   E:Rng P:Path G:Grid U:OSC H:HUD SPC/Q",
             abgr(150, 168, 166, 255));
     }
 
@@ -802,11 +827,12 @@ static void emit_hud_batch(
             if (u->garrison_bldg >= 0) snprintf(gbuf, sizeof(gbuf), "  [GARRISON #%d]", (int)u->garrison_bldg);
 
             snprintf(buf, sizeof(buf),
-                "[%s #%d]  RANK:%s (XP:%u)  STATE:%s  PSYCH:%s (SUPP:%.0f%%)  RNG:%.1f%s",
+                "[%s #%d]  RANK:%s (XP:%u)  STATE:%s  PSYCH:%s (SUPP:%.0f%%)  RNG:%.1f  H:%u%s",
                 unit_kind_name((unit_kind_t)u->kind), first_sel,
                 unit_rank_name(u->rank), (unsigned)u->xp,
                 k_st[u->state < 3 ? u->state : 0],
-                unit_psych_name(u->psych_state), u->suppression, rng, gbuf);
+                unit_psych_name(u->psych_state), u->suppression, rng,
+                (unsigned)map_get_height(m, (int)floorf(u->x), (int)floorf(u->y)), gbuf);
             push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(248, 232, 164, 255));
 
             snprintf(buf, sizeof(buf),
@@ -862,82 +888,69 @@ void render_frame(
 
     r->inst_count = 0;
 
-    // 1. Frustum-culled flat terrain batch + collect elevated rock & destructible tree/wall/scrap props
+    // 1. Collect all visible tiles, decals, props, rocks, buildings, units, particles into unified tile-bucket depth sort
     iso_tile_bounds_t bounds = iso_visible_tile_bounds(
-        view->cam_x, view->cam_y, view->zoom, vp_w, vp_h, m->w, m->h, 3);
+        view->cam_x, view->cam_y, view->zoom, vp_w, vp_h, m->w, m->h, 6);
 
     int sort_count = 0;
     int vis_tiles = 0;
     for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
         for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
             int idx = ty * m->w + tx;
-            uint32_t tint = 0;
-            sprite_id_t sid = flat_tile_sprite(m, tx, ty, &tint);
-            iso_vec2_t p = iso_world_to_screen((float)tx + 0.5f, (float)ty + 0.5f);
-            push_sprite(r, atlas, sid, p.x, p.y, tint);
+            float base_d = (float)(tx + ty);
+            if (sort_count < RENDER_MAX_SORT) {
+                r->sort_items[sort_count++] = (render_sort_item_t){
+                    .depth = base_d + 0.00f,
+                    .idx = (uint16_t)idx,
+                    .kind = 5u
+                };
+            }
             vis_tiles++;
 
             if ((terrain_t)m->terrain[idx] == TERRAIN_ROCK && sort_count < RENDER_MAX_SORT) {
                 r->sort_items[sort_count++] = (render_sort_item_t){
-                    .depth = iso_depth_key((float)tx + 0.5f, (float)ty + 0.5f),
+                    .depth = base_d + 0.60f,
                     .idx = (uint16_t)idx,
                     .kind = 1u
                 };
             } else if (m->prop_kind[idx] != PROP_NONE && m->bldg_at[idx] < 0 && sort_count < RENDER_MAX_SORT) {
+                uint8_t pk = m->prop_kind[idx];
+                bool flat_prop = (pk == PROP_STUMP || pk == PROP_RUINED_WALL || pk == PROP_SCRAP);
                 r->sort_items[sort_count++] = (render_sort_item_t){
-                    .depth = iso_depth_key((float)tx + 0.5f, (float)ty + 0.5f) + 0.02f,
+                    .depth = base_d + (flat_prop ? 0.25f : 0.62f),
                     .idx = (uint16_t)idx,
                     .kind = 4u
                 };
             }
         }
     }
-    const int terrain_end = r->inst_count;
     view->visible_tiles = vis_tiles;
 
-    // 2. Ground decals batch (tracks, expanding blood pools, 4-frame corpses, charred wrecks)
+    // 2. Collect visible ground decals (tracks, blood pools, corpses, wrecks) at tile_depth + 0.15
     int start_idx = (w->decal_count == UNIT_MAX_DECALS) ? w->decal_head : 0;
-    for (int k = 0; k < w->decal_count; k++) {
+    for (int k = 0; k < w->decal_count && sort_count < RENDER_MAX_SORT; k++) {
         int di = (start_idx + k) % UNIT_MAX_DECALS;
         const decal_t* d = &w->decals[di];
         int tx = (int)floorf(d->x);
         int ty = (int)floorf(d->y);
         if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
-
-        iso_vec2_t p = iso_world_to_screen(d->x, d->y);
-        if (d->kind == DECAL_TRACK) {
-            sprite_id_t sid = (sprite_id_t)(SPR_TRACK_BASE + (d->dir & 7u));
-            push_sprite(r, atlas, sid, p.x, p.y, track_terrain_tint(d->terrain, d->subtype));
-        } else if (d->kind == DECAL_BLOOD_POOL) {
-            sprite_id_t sid = SPR_BLOOD_POOL0;
-            if (d->subtype == 0u) {
-                if (d->age >= 0.95f) sid = SPR_BLOOD_POOL2;
-                else if (d->age >= 0.42f) sid = SPR_BLOOD_POOL1;
-            }
-            push_sprite(r, atlas, sid, p.x, p.y + 1.0f, abgr(255, 255, 255, 235));
-        } else if (d->kind == DECAL_CORPSE) {
-            int frame = 3;
-            if (d->age < 0.11f) frame = 0;
-            else if (d->age < 0.22f) frame = 1;
-            else if (d->age < 0.34f) frame = 2;
-            sprite_id_t sid = (sprite_id_t)(SPR_CORPSE_ANIM0 + frame);
-            push_sprite(r, atlas, sid, p.x, p.y, faction_rgb_tint(d->faction, true, 255));
-        } else if (d->kind == DECAL_WRECK) {
-            sprite_id_t sid = (d->subtype == 0u) ? SPR_WRECK_TANK
-                            : ((d->subtype == 2u) ? SPR_WRECK_ARTY : SPR_WRECK_SUPPLY);
-            push_sprite(r, atlas, sid, p.x, p.y, abgr(255, 255, 255, 255));
-        }
+        r->sort_items[sort_count++] = (render_sort_item_t){
+            .depth = (float)(tx + ty) + 0.15f,
+            .idx = (uint16_t)di,
+            .kind = 6u
+        };
     }
-    const int decal_end = r->inst_count;
 
-    // 3. Shadows, selection rings, active move marker & collect buildings/units/particles for depth sort
+    // 3. Collect visible buildings, living units & particles
     for (int b = 0; b < m->building_count && sort_count < RENDER_MAX_SORT; b++) {
         const building_t* bl = &m->buildings[b];
         if (!bl->active) continue;
         if (bl->tx + bl->w < bounds.min_tx || bl->tx > bounds.max_tx ||
             bl->ty + bl->h < bounds.min_ty || bl->ty > bounds.max_ty) continue;
+        int front_x = bl->tx + (int)bl->w - 1;
+        int front_y = bl->ty + (int)bl->h - 1;
         r->sort_items[sort_count++] = (render_sort_item_t){
-            .depth = iso_depth_key((float)bl->tx + (float)bl->w * 0.5f, (float)bl->ty + (float)bl->h * 0.5f) + 0.04f,
+            .depth = (float)(front_x + front_y) + 0.82f,
             .idx = (uint16_t)b,
             .kind = 3u
         };
@@ -952,16 +965,14 @@ void render_frame(
         if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
 
         vis_units++;
-        iso_vec2_t p = iso_world_to_screen(u->x, u->y);
-        bool small = !unit_is_vehicle((unit_kind_t)u->kind);
-        push_sprite(r, atlas, small ? SPR_SHADOW_SMALL : SPR_SHADOW_LARGE, p.x, p.y + 1.0f, abgr(255, 255, 255, 255));
-        if (u->selected) {
-            push_sprite(r, atlas, small ? SPR_SELECT_SMALL : SPR_SELECT_LARGE, p.x, p.y, abgr(255, 255, 255, 255));
-        }
-
         if (sort_count < RENDER_MAX_SORT) {
+            float fx = u->x - (float)tx;
+            float fy = u->y - (float)ty;
+            float frac = 0.5f * (fx + fy);
+            if (frac < 0.0f) frac = 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
             r->sort_items[sort_count++] = (render_sort_item_t){
-                .depth = iso_depth_key(u->x, u->y),
+                .depth = (float)(tx + ty) + 0.35f + 0.46f * frac,
                 .idx = (uint16_t)i,
                 .kind = 0u
             };
@@ -974,43 +985,104 @@ void render_frame(
         int ty = (int)floorf(pt->y);
         if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
         r->sort_items[sort_count++] = (render_sort_item_t){
-            .depth = iso_depth_key(pt->x, pt->y) + 0.08f,
+            .depth = (float)(tx + ty) + 0.88f,
             .idx = (uint16_t)i,
             .kind = 2u
         };
     }
-
-    if (w->move_marker_timer > 0.0f) {
-        iso_vec2_t mp = iso_world_to_screen(w->move_marker_x, w->move_marker_y);
-        uint8_t alpha = (uint8_t)(255.0f * (w->move_marker_timer / 0.85f));
-        push_sprite(r, atlas, SPR_MOVE_MARKER, mp.x, mp.y, abgr(255, 255, 255, alpha));
-    }
-    const int shadow_end = r->inst_count;
     view->visible_units = vis_units;
 
-    // 4. Depth-sorted entities (living units, rocks, trees/props/scrap, 3-stage buildings, particles)
+    // 4. Unified back-to-front tile-bucket depth sort (hills properly occlude rear units & decals)
     shell_sort_items(r->sort_items, sort_count);
 
     for (int si = 0; si < sort_count; si++) {
         const render_sort_item_t* it = &r->sort_items[si];
+        if (it->kind == 5u) {
+            int tx = it->idx % m->w;
+            int ty = it->idx / m->w;
+            uint8_t h = m->height[it->idx];
+            terrain_t t = (terrain_t)m->terrain[it->idx];
+
+            // Emit shaded SE/SW cliff & embankment walls down to front neighbor elevations
+            if (h > 0u) {
+                uint8_t h_sw = map_in_bounds(m, tx, ty + 1) ? m->height[(ty + 1) * m->w + tx] : 0u;
+                uint8_t h_se = map_in_bounds(m, tx + 1, ty) ? m->height[ty * m->w + (tx + 1)] : 0u;
+                uint32_t wall_tint = apply_frost_tint(abgr(240, 242, 246, 255), m->freeze_level * 0.72f);
+
+                if (h_sw < h) {
+                    terrain_t nb_t = map_in_bounds(m, tx, ty + 1) ? (terrain_t)m->terrain[(ty + 1) * m->w + tx] : TERRAIN_GRASS;
+                    bool stone = (t == TERRAIN_ROAD || t == TERRAIN_DEPOT || t == TERRAIN_RUBBLE || t == TERRAIN_ROCK ||
+                                  nb_t == TERRAIN_WATER || (int)h - (int)h_sw >= 2);
+                    sprite_id_t wsid = stone ? SPR_CLIFF_STONE_L : SPR_CLIFF_EARTH_L;
+                    for (int lvl = (int)h_sw + 1; lvl <= (int)h; lvl++) {
+                        iso_vec2_t wp = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)lvl);
+                        push_sprite(r, atlas, wsid, wp.x, wp.y, wall_tint);
+                    }
+                }
+                if (h_se < h) {
+                    terrain_t nb_t = map_in_bounds(m, tx + 1, ty) ? (terrain_t)m->terrain[ty * m->w + (tx + 1)] : TERRAIN_GRASS;
+                    bool stone = (t == TERRAIN_ROAD || t == TERRAIN_DEPOT || t == TERRAIN_RUBBLE || t == TERRAIN_ROCK ||
+                                  nb_t == TERRAIN_WATER || (int)h - (int)h_se >= 2);
+                    sprite_id_t wsid = stone ? SPR_CLIFF_STONE_R : SPR_CLIFF_EARTH_R;
+                    for (int lvl = (int)h_se + 1; lvl <= (int)h; lvl++) {
+                        iso_vec2_t wp = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)lvl);
+                        push_sprite(r, atlas, wsid, wp.x, wp.y, wall_tint);
+                    }
+                }
+            }
+
+            uint32_t tint = 0;
+            sprite_id_t sid = flat_tile_sprite(m, tx, ty, &tint);
+            iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)h);
+            push_sprite(r, atlas, sid, p.x, p.y, tint);
+            continue;
+        }
+        if (it->kind == 6u) {
+            const decal_t* d = &w->decals[it->idx];
+            iso_vec2_t p = iso_world_to_screen_h(d->x, d->y, map_get_height_at(m, d->x, d->y));
+            if (d->kind == DECAL_TRACK) {
+                sprite_id_t sid = (sprite_id_t)(SPR_TRACK_BASE + (d->dir & 7u));
+                push_sprite(r, atlas, sid, p.x, p.y, track_terrain_tint(d->terrain, d->subtype));
+            } else if (d->kind == DECAL_BLOOD_POOL) {
+                sprite_id_t sid = SPR_BLOOD_POOL0;
+                if (d->subtype == 0u) {
+                    if (d->age >= 0.95f) sid = SPR_BLOOD_POOL2;
+                    else if (d->age >= 0.42f) sid = SPR_BLOOD_POOL1;
+                }
+                push_sprite(r, atlas, sid, p.x, p.y + 1.0f, abgr(255, 255, 255, 235));
+            } else if (d->kind == DECAL_CORPSE) {
+                int frame = 3;
+                if (d->age < 0.11f) frame = 0;
+                else if (d->age < 0.22f) frame = 1;
+                else if (d->age < 0.34f) frame = 2;
+                sprite_id_t sid = (sprite_id_t)(SPR_CORPSE_ANIM0 + frame);
+                push_sprite(r, atlas, sid, p.x, p.y, faction_rgb_tint(d->faction, true, 255));
+            } else if (d->kind == DECAL_WRECK) {
+                sprite_id_t sid = (d->subtype == 0u) ? SPR_WRECK_TANK
+                                : ((d->subtype == 2u) ? SPR_WRECK_ARTY : SPR_WRECK_SUPPLY);
+                push_sprite(r, atlas, sid, p.x, p.y, abgr(255, 255, 255, 255));
+            }
+            continue;
+        }
         if (it->kind == 1u) {
             int tx = it->idx % m->w;
             int ty = it->idx / m->w;
-            iso_vec2_t p = iso_world_to_screen((float)tx + 0.5f, (float)ty + 0.5f);
+            iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)m->height[it->idx]);
             push_sprite(r, atlas, SPR_TILE_ROCK, p.x, p.y, apply_frost_tint(abgr(236, 238, 242, 255), m->freeze_level));
             continue;
         }
         if (it->kind == 4u) {
             int tx = it->idx % m->w;
             int ty = it->idx / m->w;
-            iso_vec2_t p = iso_world_to_screen((float)tx + 0.5f, (float)ty + 0.5f);
+            iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)m->height[it->idx]);
             sprite_id_t psid = prop_sprite_id(m->prop_kind[it->idx], m->variant[it->idx]);
             push_sprite(r, atlas, psid, p.x, p.y, apply_frost_tint(abgr(240, 242, 245, 255), m->freeze_level));
             continue;
         }
         if (it->kind == 3u) {
             const building_t* bl = &m->buildings[it->idx];
-            iso_vec2_t p = iso_world_to_screen((float)bl->tx + (float)bl->w * 0.5f, (float)bl->ty + (float)bl->h * 0.5f);
+            float bh = (float)map_get_height(m, bl->tx, bl->ty);
+            iso_vec2_t p = iso_world_to_screen_h((float)bl->tx + (float)bl->w * 0.5f, (float)bl->ty + (float)bl->h * 0.5f, bh);
             sprite_id_t bsid = building_sprite_id(bl);
             uint32_t btint = apply_frost_tint(abgr(244, 244, 246, 255), m->freeze_level * 0.65f);
             push_sprite(r, atlas, bsid, p.x, p.y, btint);
@@ -1038,7 +1110,7 @@ void render_frame(
         }
         if (it->kind == 2u) {
             const particle_t* pt = &w->particles[it->idx];
-            iso_vec2_t p = iso_world_to_screen(pt->x, pt->y);
+            iso_vec2_t p = iso_world_to_screen_h(pt->x, pt->y, map_get_height_at(m, pt->x, pt->y));
             float life_frac = pt->life / (pt->max_life > 1e-4f ? pt->max_life : 0.5f);
             if (life_frac < 0.0f) life_frac = 0.0f;
             if (life_frac > 1.0f) life_frac = 1.0f;
@@ -1052,10 +1124,16 @@ void render_frame(
         }
 
         const unit_t* u = &w->units[it->idx];
-        iso_vec2_t p = iso_world_to_screen(u->x, u->y);
+        iso_vec2_t p = iso_world_to_screen_h(u->x, u->y, map_get_height_at(m, u->x, u->y));
         injury_level_t inj = unit_injury_level(u);
         uint32_t tint = faction_rgb_tint(u->faction, u->supply <= 0.0f, 255);
         bool is_veh = unit_is_vehicle((unit_kind_t)u->kind);
+
+        // Emit unit ground shadow & selection bracket immediately underneath unit at its exact elevation
+        push_sprite(r, atlas, is_veh ? SPR_SHADOW_LARGE : SPR_SHADOW_SMALL, p.x, p.y + 1.0f, abgr(255, 255, 255, 255));
+        if (u->selected) {
+            push_sprite(r, atlas, is_veh ? SPR_SELECT_LARGE : SPR_SELECT_SMALL, p.x, p.y, abgr(255, 255, 255, 255));
+        }
 
         sprite_id_t sid;
         float top_y;
@@ -1117,6 +1195,13 @@ void render_frame(
             }
         }
     }
+
+    if (w->move_marker_timer > 0.0f) {
+        iso_vec2_t mp = iso_world_to_screen_h(w->move_marker_x, w->move_marker_y,
+                                              map_get_height_at(m, w->move_marker_x, w->move_marker_y));
+        uint8_t alpha = (uint8_t)(255.0f * (w->move_marker_timer / 0.85f));
+        push_sprite(r, atlas, SPR_MOVE_MARKER, mp.x, mp.y, abgr(255, 255, 255, alpha));
+    }
     const int world_end = r->inst_count;
 
     // 5. Screen-space HUD batch (native 1:1 Semplice Regular 8px + dark translucent strips)
@@ -1158,21 +1243,9 @@ void render_frame(
             .cam_zoom = view->zoom
         };
         sg_apply_uniforms(UB_sprite_vs_params, &SG_RANGE(world_vs));
-
-        const int ranges[4][2] = {
-            { 0, terrain_end },
-            { terrain_end, decal_end - terrain_end },
-            { decal_end, shadow_end - decal_end },
-            { shadow_end, world_end - shadow_end }
-        };
-        for (int b = 0; b < 4; b++) {
-            int offset_elems = ranges[b][0];
-            int count = ranges[b][1];
-            if (count <= 0) continue;
-            bind.vertex_buffer_offsets[1] = offset_elems * (int)sizeof(sprite_instance_t);
-            sg_apply_bindings(&bind);
-            sg_draw(0, 6, count);
-        }
+        bind.vertex_buffer_offsets[1] = 0;
+        sg_apply_bindings(&bind);
+        sg_draw(0, 6, world_end);
     }
 
     // Draw vector overlays (ranges, fading paths, parabolic artillery, rain/snow/fog/lightning)

@@ -110,6 +110,12 @@ typedef enum {
     SPR_BLDG_WAREHOUSE_DMG,
     SPR_BLDG_WAREHOUSE_SHELL,
 
+    /* Milestone 3A+: stepped elevation shaded cliff / embankment walls (16x14 each) */
+    SPR_CLIFF_EARTH_L,
+    SPR_CLIFF_EARTH_R,
+    SPR_CLIFF_STONE_L,
+    SPR_CLIFF_STONE_R,
+
     SPR_COUNT
 } sprite_id_t;
 

@@ -233,6 +233,7 @@ typedef struct {
     float ai_recon_timer;
 
     uint8_t fog[2][MAP_MAX_CELLS];
+    uint8_t fog_best_vr[2][MAP_MAX_CELLS];
     int fog_w;
     int fog_h;
     bool fog_enabled;

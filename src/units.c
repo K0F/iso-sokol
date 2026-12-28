@@ -728,10 +728,9 @@ void units_update_fog(unit_world_t* w, const map_t* m) {
         fog_stamp_disk(w, m, f, ux, uy, unit_vision_range((unit_kind_t)u->kind));
     }
 
-    // Pass 2: ground units with per-tile dedup (skip redundant identical-tile observers with <= radius)
-    uint8_t best_vr[2][MAP_MAX_CELLS];
-    memset(best_vr[0], 0, (size_t)n_cells);
-    memset(best_vr[1], 0, (size_t)n_cells);
+    // Pass 2: ground units with per-tile dedup using world scratch buffer (zero stack pressure)
+    memset(w->fog_best_vr[0], 0, (size_t)n_cells);
+    memset(w->fog_best_vr[1], 0, (size_t)n_cells);
 
     for (int i = 0; i < MAX_UNITS; i++) {
         const unit_t* u = &w->units[i];
@@ -750,8 +749,8 @@ void units_update_fog(unit_world_t* w, const map_t* m) {
         if (u->garrison_bldg >= 0) vr += 2.0f;
         uint8_t vr_q = (uint8_t)((vr > 30.0f) ? 60 : (int)ceilf(vr * 2.0f));
         int u_idx = uy * m->w + ux;
-        if (u->garrison_bldg < 0 && best_vr[f][u_idx] >= vr_q) continue;
-        if (u->garrison_bldg < 0) best_vr[f][u_idx] = vr_q;
+        if (u->garrison_bldg < 0 && w->fog_best_vr[f][u_idx] >= vr_q) continue;
+        if (u->garrison_bldg < 0) w->fog_best_vr[f][u_idx] = vr_q;
 
         int r = (int)ceilf(vr);
         float vr2 = vr * vr;
@@ -1619,16 +1618,16 @@ static void kill_unit(
         push_audio_event_ex(w, vx, vy, AUDIO_EVT_HIT, 1u, 1u, 250u);
     }
 
-    // Psychological fallout: witnessing ally death drops nearby friendly morale (halved in cover)
+    // Psychological fallout: witnessing ally death drops nearby friendly morale (halved in cover/armor; air drones unaffected)
     for (int j = 0; j < MAX_UNITS; j++) {
         unit_t* o = &w->units[j];
-        if (!o->active) continue;
+        if (!o->active || unit_is_air((unit_kind_t)o->kind)) continue;
         float dx = o->x - vx;
         float dy = o->y - vy;
         float d2 = dx * dx + dy * dy;
         if (o->faction == vf && d2 <= 4.5f * 4.5f) {
             float shock = 8.0f * (1.0f - 0.15f * (float)o->rank);
-            if (o->kind == UNIT_TANK) shock *= 0.5f;
+            if (unit_is_armored((unit_kind_t)o->kind)) shock *= 0.5f;
             bool o_in_cov = (o->garrison_bldg >= 0) ||
                 (m && map_tile_cover_supp(m, (int)floorf(o->x), (int)floorf(o->y), unit_is_vehicle((unit_kind_t)o->kind)) <= 0.65f);
             if (o_in_cov) shock *= 0.5f;
@@ -1637,7 +1636,7 @@ static void kill_unit(
                 if (k == j) continue;
                 const unit_t* s = &w->units[k];
                 if (!s->active || s->faction != vf || s->state == UNIT_STATE_ROUTED) continue;
-                if (s->kind != UNIT_TANK && s->rank < 2u) continue;
+                if (!unit_is_armored((unit_kind_t)s->kind) && s->rank < 2u) continue;
                 float sdx = s->x - o->x;
                 float sdy = s->y - o->y;
                 if (sdx * sdx + sdy * sdy <= 4.5f * 4.5f) {
@@ -1816,7 +1815,7 @@ static void blast_props_and_ice(unit_world_t* w, map_t* m, path_queue_t* q, floa
         cracked_ice = (m->generation != g0);
         for (int j = 0; j < MAX_UNITS; j++) {
             unit_t* u = &w->units[j];
-            if (!u->active || u->garrison_bldg >= 0) continue;
+            if (!u->active || u->garrison_bldg >= 0 || unit_is_air((unit_kind_t)u->kind)) continue;
             int utx = (int)floorf(u->x), uty = (int)floorf(u->y);
             if (!map_in_bounds(m, utx, uty)) continue;
             int idx = uty * m->w + utx;
@@ -1957,7 +1956,7 @@ static void process_path_queue(unit_world_t* w, const map_t* m, astar_ctx_t* ast
         if (req.unit_id >= MAX_UNITS) continue;
 
         unit_t* u = &w->units[req.unit_id];
-        if (!u->active || u->garrison_bldg >= 0) continue;
+        if (!u->active || u->garrison_bldg >= 0 || unit_is_air((unit_kind_t)u->kind)) continue;
         u->path_pending = false;
 
         int sx = (int)floorf(u->x);
@@ -2146,10 +2145,10 @@ static void update_weather_and_temp(unit_world_t* w, map_t* m, float dt) {
 
     bool river_flipped = map_update_temperature(m, target_temp, dt);
     if (river_flipped && !map_is_river_frozen(m)) {
-        // Thaw safety: push any unit standing on liquid river safely onto nearest passable shore!
+        // Thaw safety: push any ground unit standing on liquid river safely onto nearest passable shore!
         for (int i = 0; i < MAX_UNITS; i++) {
             unit_t* u = &w->units[i];
-            if (!u->active || u->garrison_bldg >= 0) continue;
+            if (!u->active || u->garrison_bldg >= 0 || unit_is_air((unit_kind_t)u->kind)) continue;
             int tx = (int)floorf(u->x), ty = (int)floorf(u->y);
             if (map_get_terrain(m, tx, ty) == TERRAIN_WATER) {
                 int px = tx, py = ty;
@@ -2435,7 +2434,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                         float sdx = e->x - spu->x, sdy = e->y - spu->y;
                         float sd2 = sdx * sdx + sdy * sdy;
                         if (spu->kind == UNIT_DRONE && sd2 <= 225.0f) { sp_hit = true; break; }
-                        if (spu->kind == UNIT_SCOUT && sd2 <= 72.25f &&
+                        if (spu->kind == UNIT_SCOUT && sd2 <= 169.0f &&
                             astar_los_clear_ex(m, spu->x, spu->y, e->x, e->y, spu->garrison_bldg, e->garrison_bldg)) {
                             sp_hit = true;
                             break;
@@ -2493,6 +2492,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     int j = fac_ids[enemy_f][ei];
                     const unit_t* e = &w->units[j];
                     if (!e->active) continue;
+                    if (unit_is_air((unit_kind_t)e->kind) && (uk == UNIT_GRENADIER || uk == UNIT_AT)) continue;
                     if (w->fog_enabled && units_tile_fog(w, uf_c, (int)floorf(e->x), (int)floorf(e->y)) != FOG_VISIBLE) continue;
                     float ex = e->x - u->x, ey = e->y - u->y;
                     float d2 = ex * ex + ey * ey;
@@ -2550,7 +2550,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             else if (uk == UNIT_MG && sp >= 0.35f) cd *= 2.0f;
             else if (sp >= 0.6f) cd *= 1.4f;
             if (shooter_t == TERRAIN_TRENCH && u->garrison_bldg < 0) cd *= 0.88f; /* stable parapet */
-        } else if (uk == UNIT_TANK && shooter_t == TERRAIN_FOREST && map_tile_has_standing_tree(m, utx, uty)) {
+        } else if (unit_is_armored(uk) && shooter_t == TERRAIN_FOREST && map_tile_has_standing_tree(m, utx, uty)) {
             cd *= 1.35f; /* restricted turret swing in dense standing woods */
         }
         u->fire_cd = cd;
@@ -2639,15 +2639,16 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     }
                 } else {
                     uint8_t pk = m->prop_kind[iidx];
+                    bool stray_heavy = (wkind == 1u || wkind == 4u || wkind == 6u || wkind == 8u || wkind == 9u);
                     if ((pk >= PROP_BIRCH && pk <= PROP_WALL) ||
                         pk == PROP_BUSH || pk == PROP_SANDBAGS || pk == PROP_REEDS || pk == PROP_POLE) {
-                        if (map_damage_prop(m, itx, ity, (wkind == 1u || wkind == 4u) ? 50 : 20)) {
+                        if (map_damage_prop(m, itx, ity, stray_heavy ? 50 : 20)) {
                             spawn_debris_burst(w, imp_x, imp_y, 5,
                                                pk <= PROP_FENCE || pk == PROP_BUSH || pk == PROP_REEDS || pk == PROP_POLE);
                             push_audio_event(w, imp_x, imp_y, AUDIO_EVT_IMPACT, 1u, 0u);
                         }
                     } else {
-                        spawn_debris_burst(w, imp_x, imp_y, (wkind == 1u || wkind == 4u) ? 5 : 2, false);
+                        spawn_debris_burst(w, imp_x, imp_y, stray_heavy ? 5 : 2, false);
                         push_audio_event(w, imp_x, imp_y, AUDIO_EVT_IMPACT, 0u, 0u);
                     }
                 }
@@ -2957,8 +2958,8 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             }
         }
 
-        // Idle supply truck auto-dispatches to low-ammo / low-supply teammates (<= 14 tiles)
-        if (uk == UNIT_SUPPLY && u->state == UNIT_STATE_IDLE && u->garrison_bldg < 0 &&
+        // Idle unselected supply truck auto-dispatches to low-ammo / low-supply teammates (<= 14 tiles)
+        if (uk == UNIT_SUPPLY && !u->selected && u->state == UNIT_STATE_IDLE && u->garrison_bldg < 0 &&
             (u->cargo_ammo > 10u || u->cargo_supply > 25.0f) && !u->path_pending && u->cover_seek_cd <= 0.0f) {
             int best_n = -1;
             float best_score_s = 1e9f;
@@ -2990,15 +2991,19 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 u->goal_ty = (int16_t)gy;
                 u->goal_ox = 0.5f;
                 u->goal_oy = 0.5f;
+                u->wp_count = 0;
+                u->wp_idx = 0;
+                u->path_truncated = false;
+                u->stuck_timer = 0.0f;
                 u->state = UNIT_STATE_MOVING;
                 u->path_pending = true;
                 path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, false, true);
             }
         }
 
-        // Idle medic auto-rush to nearby wounded friendly infantry (<= 10.0 tiles, prioritizing heavily wounded)
-        if (uk == UNIT_MEDIC && u->state == UNIT_STATE_IDLE && u->garrison_bldg < 0 &&
-            u->cargo_supply > 5.0f && !u->path_pending) {
+        // Idle unselected medic auto-rush to nearby wounded friendly infantry (<= 10.0 tiles, throttled via cover_seek_cd)
+        if (uk == UNIT_MEDIC && !u->selected && u->state == UNIT_STATE_IDLE && u->garrison_bldg < 0 &&
+            u->cargo_supply > 5.0f && !u->path_pending && u->cover_seek_cd <= 0.0f) {
             int best_w = -1;
             float best_ws = 1e9f;
             for (int fi = 0; fi < fac_cnt[uf]; fi++) {
@@ -3019,12 +3024,17 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 }
             }
             if (best_w >= 0) {
+                u->cover_seek_cd = 2.0f;
                 int gx = (int)floorf(w->units[best_w].x);
                 int gy = (int)floorf(w->units[best_w].y);
                 u->goal_tx = (int16_t)gx;
                 u->goal_ty = (int16_t)gy;
                 u->goal_ox = 0.5f;
                 u->goal_oy = 0.5f;
+                u->wp_count = 0;
+                u->wp_idx = 0;
+                u->path_truncated = false;
+                u->stuck_timer = 0.0f;
                 u->state = UNIT_STATE_MOVING;
                 u->path_pending = true;
                 path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, false, false);
@@ -3141,114 +3151,121 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                          cur_t == TERRAIN_FOREST || cur_t == TERRAIN_RUBBLE || cur_t == TERRAIN_TRENCH ||
                          tile_cov_s <= 0.60f;
 
-        // Psychology: suppression decay (incl. buddy calm), morale, canteen/medic/cover/cold/storm & STEADY/PINNED/ROUTED
-        float buddy_calm = (float)nearby_healthy_allies * 1.5f;
-        if (buddy_calm > 6.0f) buddy_calm = 6.0f;
-        float supp_decay = 8.0f + 1.5f * (float)u->rank + buddy_calm + ((near_friendly_tank || near_veteran) ? 3.0f : 0.0f);
-        if (in_cover) supp_decay += 6.0f;
-        if (near_canteen) supp_decay += 10.0f;
-        if (being_healed) supp_decay += 12.0f;
-        u->suppression -= supp_decay * dt;
-        if (u->suppression < 0.0f) u->suppression = 0.0f;
-
+        // Psychology: unmanned air drones stay permanently STEADY and never route into ground A*
         injury_level_t inj = unit_injury_level(u);
-        float ally_bonus = (float)nearby_healthy_allies * 0.5f;
-        if (ally_bonus > 3.0f) ally_bonus = 3.0f;
-        float morale_rate = 1.2f + 0.4f * (float)u->rank;
-        if (in_cover) morale_rate += 0.9f;
-        if (near_friendly_depot) morale_rate += 6.0f;
-        if (near_canteen) morale_rate += 8.0f;
-        if (being_healed) morale_rate += 1.5f;
-        if (u->supply > 0.0f) {
-            morale_rate += ally_bonus;
-            if (near_friendly_tank || near_veteran) morale_rate += 1.8f;
-        } else {
-            morale_rate -= 2.0f;
-        }
-        if (inj == INJURY_HEAVY) morale_rate -= 2.5f;
-        if (u->suppression >= 40.0f) morale_rate -= in_cover ? 0.5f : 1.5f;
-
-        // Storm & sub-zero freezing exposure morale drain
-        if (w->weather.kind == WEATHER_STORM && !sheltered) {
-            morale_rate -= 0.8f;
-        }
-        if (m->temperature_c < 0.0f && !sheltered) {
-            float cold_drag = (m->temperature_c <= -10.0f) ? 1.2f : 0.5f;
-            if (half_warm) cold_drag *= 0.5f;
-            morale_rate -= cold_drag;
-        }
-
-        bool isolated_under_fire = (u->suppression > 15.0f && !in_cover && nearby_healthy_allies == 0 && !near_friendly_tank && !near_veteran);
-        if (isolated_under_fire) {
-            if (morale_rate < 0.0f) morale_rate *= 1.5f;
-            else morale_rate -= 1.5f;
-        } else if (morale_rate < 0.0f && (near_friendly_tank || near_veteran) && u->suppression > 0.0f) {
-            morale_rate *= 0.75f;
-        }
-
-        if (morale_rate < 0.0f) {
-            morale_rate *= (1.0f - 0.12f * (float)u->rank);
-        }
-        u->morale += morale_rate * dt;
-        if (u->morale < 0.0f) u->morale = 0.0f;
-        if (u->morale > 100.0f) u->morale = 100.0f;
-
-        float rout_thresh = in_cover ? 10.5f : 15.0f;
-        if (u->morale < rout_thresh && u->state != UNIT_STATE_ROUTED) {
-            if (u->garrison_bldg >= 0) eject_unit_from_garrison(w, m, i);
-            u->enter_bldg = -1;
-            u->target_bldg = -1;
-            u->state = UNIT_STATE_ROUTED;
-            u->psych_state = PSYCH_ROUTED;
-            u->wp_count = 0;
-            u->wp_idx = 0;
-            u->path_pending = false;
-            u->path_truncated = false;
-            path_queue_cancel_unit(q, (uint16_t)i);
-            push_audio_event(w, u->x, u->y, AUDIO_EVT_PSYCH, 0u, 0u);
-            int dtx = tx, dty = ty;
-            if (map_find_nearest_depot(m, u->x, u->y, u->faction, &dtx, &dty)) {
-                u->goal_tx = (int16_t)dtx;
-                u->goal_ty = (int16_t)dty;
-                u->goal_ox = 0.5f;
-                u->goal_oy = 0.5f;
-                u->path_pending = true;
-                path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, true, is_veh);
-            }
-        } else if (u->state == UNIT_STATE_ROUTED && u->morale >= 40.0f) {
-            u->state = UNIT_STATE_IDLE;
+        if (is_air) {
+            u->morale = 100.0f;
+            u->suppression = 0.0f;
             u->psych_state = PSYCH_STEADY;
-            u->wp_count = 0;
-            u->wp_idx = 0;
-            u->path_pending = false;
-            u->path_truncated = false;
-            path_queue_cancel_unit(q, (uint16_t)i);
-
-            if (u->has_post && u->faction == 1u) {
-                int ptx = (int)floorf(u->post_x);
-                int pty = (int)floorf(u->post_y);
-                u->goal_tx = (int16_t)ptx;
-                u->goal_ty = (int16_t)pty;
-                u->goal_ox = u->post_x - (float)ptx;
-                u->goal_oy = u->post_y - (float)pty;
-                u->state = UNIT_STATE_MOVING;
-                u->path_pending = true;
-                path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, u->goal_ox, u->goal_oy, false, is_veh);
-            }
-        }
-
-        uint8_t prev_psych = u->psych_state;
-        if (u->state == UNIT_STATE_ROUTED) {
-            u->psych_state = PSYCH_ROUTED;
-        } else if (!is_veh && (u->suppression >= 40.0f || u->morale < 42.0f)) {
-            u->psych_state = PSYCH_PINNED;
-        } else if (is_veh && u->suppression >= 75.0f) {
-            u->psych_state = PSYCH_PINNED;
+            if (u->state == UNIT_STATE_ROUTED) u->state = UNIT_STATE_IDLE;
         } else {
-            u->psych_state = PSYCH_STEADY;
-        }
-        if (prev_psych != PSYCH_PINNED && u->psych_state == PSYCH_PINNED) {
-            push_audio_event(w, u->x, u->y, AUDIO_EVT_PSYCH, 1u, 0u);
+            float buddy_calm = (float)nearby_healthy_allies * 1.5f;
+            if (buddy_calm > 6.0f) buddy_calm = 6.0f;
+            float supp_decay = 8.0f + 1.5f * (float)u->rank + buddy_calm + ((near_friendly_tank || near_veteran) ? 3.0f : 0.0f);
+            if (in_cover) supp_decay += 6.0f;
+            if (near_canteen) supp_decay += 10.0f;
+            if (being_healed) supp_decay += 12.0f;
+            u->suppression -= supp_decay * dt;
+            if (u->suppression < 0.0f) u->suppression = 0.0f;
+
+            float ally_bonus = (float)nearby_healthy_allies * 0.5f;
+            if (ally_bonus > 3.0f) ally_bonus = 3.0f;
+            float morale_rate = 1.2f + 0.4f * (float)u->rank;
+            if (in_cover) morale_rate += 0.9f;
+            if (near_friendly_depot) morale_rate += 6.0f;
+            if (near_canteen) morale_rate += 8.0f;
+            if (being_healed) morale_rate += 1.5f;
+            if (u->supply > 0.0f) {
+                morale_rate += ally_bonus;
+                if (near_friendly_tank || near_veteran) morale_rate += 1.8f;
+            } else {
+                morale_rate -= 2.0f;
+            }
+            if (inj == INJURY_HEAVY) morale_rate -= 2.5f;
+            if (u->suppression >= 40.0f) morale_rate -= in_cover ? 0.5f : 1.5f;
+
+            // Storm & sub-zero freezing exposure morale drain
+            if (w->weather.kind == WEATHER_STORM && !sheltered) {
+                morale_rate -= 0.8f;
+            }
+            if (m->temperature_c < 0.0f && !sheltered) {
+                float cold_drag = (m->temperature_c <= -10.0f) ? 1.2f : 0.5f;
+                if (half_warm) cold_drag *= 0.5f;
+                morale_rate -= cold_drag;
+            }
+
+            bool isolated_under_fire = (u->suppression > 15.0f && !in_cover && nearby_healthy_allies == 0 && !near_friendly_tank && !near_veteran);
+            if (isolated_under_fire) {
+                if (morale_rate < 0.0f) morale_rate *= 1.5f;
+                else morale_rate -= 1.5f;
+            } else if (morale_rate < 0.0f && (near_friendly_tank || near_veteran) && u->suppression > 0.0f) {
+                morale_rate *= 0.75f;
+            }
+
+            if (morale_rate < 0.0f) {
+                morale_rate *= (1.0f - 0.12f * (float)u->rank);
+            }
+            u->morale += morale_rate * dt;
+            if (u->morale < 0.0f) u->morale = 0.0f;
+            if (u->morale > 100.0f) u->morale = 100.0f;
+
+            float rout_thresh = in_cover ? 10.5f : 15.0f;
+            if (u->morale < rout_thresh && u->state != UNIT_STATE_ROUTED) {
+                if (u->garrison_bldg >= 0) eject_unit_from_garrison(w, m, i);
+                u->enter_bldg = -1;
+                u->target_bldg = -1;
+                u->state = UNIT_STATE_ROUTED;
+                u->psych_state = PSYCH_ROUTED;
+                u->wp_count = 0;
+                u->wp_idx = 0;
+                u->path_pending = false;
+                u->path_truncated = false;
+                path_queue_cancel_unit(q, (uint16_t)i);
+                push_audio_event(w, u->x, u->y, AUDIO_EVT_PSYCH, 0u, 0u);
+                int dtx = tx, dty = ty;
+                if (map_find_nearest_depot(m, u->x, u->y, u->faction, &dtx, &dty)) {
+                    u->goal_tx = (int16_t)dtx;
+                    u->goal_ty = (int16_t)dty;
+                    u->goal_ox = 0.5f;
+                    u->goal_oy = 0.5f;
+                    u->path_pending = true;
+                    path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, true, is_veh);
+                }
+            } else if (u->state == UNIT_STATE_ROUTED && u->morale >= 40.0f) {
+                u->state = UNIT_STATE_IDLE;
+                u->psych_state = PSYCH_STEADY;
+                u->wp_count = 0;
+                u->wp_idx = 0;
+                u->path_pending = false;
+                u->path_truncated = false;
+                path_queue_cancel_unit(q, (uint16_t)i);
+
+                if (u->has_post && u->faction == 1u) {
+                    int ptx = (int)floorf(u->post_x);
+                    int pty = (int)floorf(u->post_y);
+                    u->goal_tx = (int16_t)ptx;
+                    u->goal_ty = (int16_t)pty;
+                    u->goal_ox = u->post_x - (float)ptx;
+                    u->goal_oy = u->post_y - (float)pty;
+                    u->state = UNIT_STATE_MOVING;
+                    u->path_pending = true;
+                    path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, u->goal_ox, u->goal_oy, false, is_veh);
+                }
+            }
+
+            uint8_t prev_psych = u->psych_state;
+            if (u->state == UNIT_STATE_ROUTED) {
+                u->psych_state = PSYCH_ROUTED;
+            } else if (!is_veh && (u->suppression >= 40.0f || u->morale < 42.0f)) {
+                u->psych_state = PSYCH_PINNED;
+            } else if (is_veh && u->suppression >= 75.0f) {
+                u->psych_state = PSYCH_PINNED;
+            } else {
+                u->psych_state = PSYCH_STEADY;
+            }
+            if (prev_psych != PSYCH_PINNED && u->psych_state == PSYCH_PINNED) {
+                push_audio_event(w, u->x, u->y, AUDIO_EVT_PSYCH, 1u, 0u);
+            }
         }
 
         // Garrisoned units stay stationed inside their building
@@ -3262,14 +3279,14 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         if (!is_veh && !is_air && u->state == UNIT_STATE_IDLE && !u->path_pending &&
             u->enter_bldg < 0 && u->target_bldg < 0 && u->cover_seek_cd <= 0.0f) {
             bool did_auto = false;
-            if (u->hp < u->hp_max * 0.35f && (u->suppression >= 10.0f || w->ai_enabled) && medic_cnt[uf] > 0) {
+            if (!u->selected && u->hp < u->hp_max * 0.35f && (u->suppression >= 10.0f || w->ai_enabled) && medic_cnt[uf] > 0) {
                 int best_m = -1;
                 float best_md2 = 100.0f;
                 for (int mi = 0; mi < medic_cnt[uf]; mi++) {
                     int mid = medics[uf][mi];
                     if (mid == i) continue;
                     const unit_t* med = &w->units[mid];
-                    if (!med->active || med->cargo_supply < 10.0f) continue;
+                    if (!med->active || med->garrison_bldg >= 0 || med->cargo_supply < 10.0f) continue;
                     float dx = med->x - u->x, dy = med->y - u->y;
                     float d2 = dx * dx + dy * dy;
                     if (d2 > 5.3f && d2 < best_md2) {
@@ -3283,6 +3300,10 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     u->goal_ty = (int16_t)floorf(w->units[best_m].y);
                     u->goal_ox = 0.5f;
                     u->goal_oy = 0.5f;
+                    u->wp_count = 0;
+                    u->wp_idx = 0;
+                    u->path_truncated = false;
+                    u->stuck_timer = 0.0f;
                     u->state = UNIT_STATE_MOVING;
                     u->path_pending = true;
                     path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, false, false);
@@ -3291,7 +3312,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             }
 
             bool want_pos = (u->suppression >= 16.0f && tile_cov_d > 0.78f) ||
-                            (w->ai_enabled && u->target_id >= 0 && tile_cov_d > 0.85f);
+                            (w->ai_enabled && !u->selected && u->target_id >= 0 && tile_cov_d > 0.85f);
             if (!did_auto && want_pos) {
                 u->cover_seek_cd = 1.5f;
                 int cur_h = (int)map_get_height(m, tx, ty);
@@ -3379,9 +3400,10 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             }
         }
 
-        // Autonomous damaged armor pullback & drone evasive jink (keeps units alive when idle under fire)
-        if (w->ai_enabled && unit_is_armored(uk) && u->state == UNIT_STATE_IDLE && !u->path_pending &&
-            u->hp < u->hp_max * 0.35f && u->target_id >= 0 && u->cover_seek_cd <= 0.0f) {
+        // Autonomous damaged armor pullback & drone evasive jink (respects player selection & direct air flight)
+        if (w->ai_enabled && !u->selected && unit_is_armored(uk) && u->state == UNIT_STATE_IDLE &&
+            !u->path_pending && u->target_bldg < 0 && u->hp < u->hp_max * 0.35f &&
+            u->target_id >= 0 && u->target_id < MAX_UNITS && u->cover_seek_cd <= 0.0f) {
             const unit_t* th = &w->units[u->target_id];
             if (th->active) {
                 float dx = u->x - th->x, dy = u->y - th->y;
@@ -3396,6 +3418,10 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                         u->goal_ty = (int16_t)py;
                         u->goal_ox = 0.5f;
                         u->goal_oy = 0.5f;
+                        u->wp_count = 0;
+                        u->wp_idx = 0;
+                        u->path_truncated = false;
+                        u->stuck_timer = 0.0f;
                         u->state = UNIT_STATE_MOVING;
                         u->path_pending = true;
                         path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, false, true);
@@ -3408,19 +3434,23 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             u->cover_seek_cd = 2.5f;
             float jx = u->x + ((u->faction == 0u) ? -3.0f : 3.0f);
             float jy = u->y + ((rng_float(&w->fx_rng) < 0.5f) ? -3.5f : 3.5f);
+            if (jx < 0.5f) jx = 0.5f;
+            if (jy < 0.5f) jy = 0.5f;
+            if (jx > (float)m->w - 0.5f) jx = (float)m->w - 0.5f;
+            if (jy > (float)m->h - 0.5f) jy = (float)m->h - 0.5f;
             int px = (int)floorf(jx), py = (int)floorf(jy);
-            if (astar_find_nearest_passable(m, px, py, 6, &px, &py) &&
-                astar_segment_clear(m, u->x, u->y, (float)px + 0.5f, (float)py + 0.5f)) {
-                u->goal_tx = (int16_t)px;
-                u->goal_ty = (int16_t)py;
-                u->goal_ox = 0.5f;
-                u->goal_oy = 0.5f;
-                u->state = UNIT_STATE_MOVING;
-                u->wp_count = 1;
-                u->wp_idx = 0;
-                u->wps[0].x = (float)px + 0.5f;
-                u->wps[0].y = (float)py + 0.5f;
+            if (!map_is_passable(m, px, py)) {
+                (void)astar_find_nearest_passable(m, px, py, 6, &px, &py);
             }
+            u->goal_tx = (int16_t)px;
+            u->goal_ty = (int16_t)py;
+            u->goal_ox = 0.5f;
+            u->goal_oy = 0.5f;
+            u->state = UNIT_STATE_MOVING;
+            u->wp_count = 1;
+            u->wp_idx = 0;
+            u->wps[0].x = (float)px + 0.5f;
+            u->wps[0].y = (float)py + 0.5f;
         }
 
         // Effective movement speed (flying drones bypass terrain/slope/wet ground; scouts & snipers excel in woods/mud)

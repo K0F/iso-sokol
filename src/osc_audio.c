@@ -375,6 +375,14 @@ void osc_audio_emit_events(
             continue;
         }
 
+        if (w->fog_enabled) {
+            bool is_friendly_air = ((audio_evt_kind_t)e->kind == AUDIO_EVT_AIR && e->subtype == 0u);
+            if (!is_friendly_air &&
+                units_tile_fog(w, 0u, (int)floorf(e->wx), (int)floorf(e->wy)) != FOG_VISIBLE) {
+                continue;
+            }
+        }
+
         float pan = 0.0f, amp = 0.0f;
         if (!spatialize(e->wx, e->wy, cam_x, cam_y, zoom, vp_w, vp_h, &pan, &amp)) continue;
         amp = osc_audio_scale_amp(amp, e->intensity);

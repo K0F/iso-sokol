@@ -658,15 +658,17 @@ static void draw_overlays(
         sgl_begin_lines();
         for (int i = 0; i < w->tracer_count; i++) {
             const tracer_t* tr = &w->tracers[i];
+            bool hide_origin = false;
             if (w->fog_enabled && tr->faction != 0u) {
-                if (units_tile_fog(w, 0u, (int)floorf(tr->x0), (int)floorf(tr->y0)) != FOG_VISIBLE &&
-                    units_tile_fog(w, 0u, (int)floorf(tr->x1), (int)floorf(tr->y1)) != FOG_VISIBLE) {
-                    continue;
-                }
+                bool vis0 = (units_tile_fog(w, 0u, (int)floorf(tr->x0), (int)floorf(tr->y0)) == FOG_VISIBLE);
+                bool vis1 = (units_tile_fog(w, 0u, (int)floorf(tr->x1), (int)floorf(tr->y1)) == FOG_VISIBLE);
+                if (!vis0 && !vis1) continue;
+                if (!vis0) hide_origin = true;
             }
             float prog = 1.0f - (tr->life / (tr->max_life > 1e-4f ? tr->max_life : 0.1f));
             if (prog < 0.0f) prog = 0.0f;
             if (prog > 1.0f) prog = 1.0f;
+            if (hide_origin && prog < 0.65f) continue;
 
             iso_vec2_t p0 = world_to_vp_h(m, tr->x0, tr->y0, view, vp_w, vp_h);
             iso_vec2_t p1 = world_to_vp_h(m, tr->x1, tr->y1, view, vp_w, vp_h);
@@ -680,7 +682,9 @@ static void draw_overlays(
                 float d_w = hypotf(tr->x1 - tr->x0, tr->y1 - tr->y0);
                 float arc_h = is_gren ? ((10.0f + d_w * 2.2f) * view->zoom)
                             : ((is_heavy ? 38.0f : 28.0f) + d_w * (is_heavy ? 3.8f : 3.2f)) * view->zoom;
-                float t0 = prog - (is_gren ? 0.42f : 0.35f); if (t0 < 0.0f) t0 = 0.0f;
+                float t0 = prog - (is_gren ? 0.42f : 0.35f);
+                if (t0 < 0.0f) t0 = 0.0f;
+                if (hide_origin && t0 < 0.65f) t0 = 0.65f;
                 float t1 = prog;
                 const int segs = is_gren ? 6 : 8;
                 uint8_t a = (uint8_t)(240.0f * (1.0f - prog * 0.4f));
@@ -710,6 +714,7 @@ static void draw_overlays(
 
             float tail_t = prog - ((tr->kind == 1u || tr->kind == 6u || tr->kind == 8u) ? 0.58f : 0.45f);
             if (tail_t < 0.0f) tail_t = 0.0f;
+            if (hide_origin && tail_t < 0.65f) tail_t = 0.65f;
             float head_t = prog + 0.25f;
             if (head_t > 1.0f) head_t = 1.0f;
 
@@ -720,9 +725,11 @@ static void draw_overlays(
 
             uint8_t a = (uint8_t)(245.0f * (1.0f - prog * 0.65f));
             if (tr->kind == 6u) {
-                // Bazooka AT rocket: white smoke trail + hot orange warhead flame
-                sgl_c4b(215, 218, 222, (uint8_t)(a * 3 / 4));
-                sgl_v2f(p0.x, p0.y); sgl_v2f(ax, ay);
+                // Bazooka AT rocket: white smoke trail (clipped if fired from fog) + hot orange warhead flame
+                if (!hide_origin) {
+                    sgl_c4b(215, 218, 222, (uint8_t)(a * 3 / 4));
+                    sgl_v2f(p0.x, p0.y); sgl_v2f(ax, ay);
+                }
                 sgl_c4b(255, 146, 56, a);
                 sgl_v2f(ax, ay); sgl_v2f(bx, by);
                 sgl_v2f(ax, ay + 1.0f); sgl_v2f(bx, by + 1.0f);
@@ -1425,6 +1432,10 @@ void render_frame(
             }
         }
         if (as->warning_timer <= 0.0f) {
+            if (as->faction != 0u && w->fog_enabled &&
+                units_tile_fog(w, 0u, (int)floorf(as->x), (int)floorf(as->y)) != FOG_VISIBLE) {
+                continue;
+            }
             float gx = (as->x < 0.0f) ? 0.0f : ((as->x >= (float)m->w) ? (float)m->w - 0.1f : as->x);
             float gy = (as->y < 0.0f) ? 0.0f : ((as->y >= (float)m->h) ? (float)m->h - 0.1f : as->y);
             float gh = map_get_height_at(m, gx, gy);

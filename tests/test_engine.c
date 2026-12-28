@@ -3441,6 +3441,143 @@ static void test_m3b1_audio_weapons_and_air(void) {
     osc_audio_shutdown(&audio);
     free(w);
 }
+
+static void test_m3b1_fix_drone_fow_audio_scout_armor_autonomy(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // Fix #3: fog_best_vr lives inside unit_world_t (not 128KB on stack)
+    ASSERT_EQ_INT((int)sizeof(w->fog_best_vr), 2 * MAP_MAX_CELLS);
+
+    // Fix #1: Flying UNIT_DRONE immune to ice-crack, river thaw teleport, panic/routing, and A* queueing
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 6; y <= 24; y++) {
+        for (int x = 14; x <= 18; x++) map_set_terrain(m, x, y, TERRAIN_WATER);
+    }
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->weather.auto_temp = false;
+    w->weather.manual_temp_step = 3u;
+    m->temperature_c = -12.0f;
+    m->freeze_level = 1.0f;
+
+    int dr = units_spawn(w, m, UNIT_DRONE, 0u, 16.5f, 15.5f);
+    int e_art = units_spawn(w, m, UNIT_ARTILLERY, 1u, 25.5f, 15.5f);
+    int b_bait = units_spawn(w, m, UNIT_SOLDIER, 0u, 16.5f, 16.5f);
+    ASSERT_TRUE(dr >= 0 && e_art >= 0 && b_bait >= 0);
+    w->units[b_bait].ammo = 0u;
+    w->units[e_art].fire_cd = 0.0f;
+    // Artillery shell cracks frozen river right under hovering drone
+    for (int t = 0; t < 15 && w->total_shots_fired == 0u; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->total_shots_fired > 0u);
+    ASSERT_NEAR(w->units[dr].hp, w->units[dr].hp_max, 1e-3);
+    ASSERT_NEAR(w->units[dr].x, 16.5f, 0.25f);
+
+    // Thaw river beneath hovering drone -> drone stays in place above water & unharmed
+    w->weather.manual_temp_step = 1u;
+    m->temperature_c = 12.0f;
+    m->freeze_level = 0.88f;
+    ASSERT_TRUE(map_is_river_frozen(m));
+    for (int t = 0; t < 300 && map_is_river_frozen(m); t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!map_is_river_frozen(m));
+    ASSERT_NEAR(w->units[dr].x, 16.5f, 0.25f);
+    ASSERT_NEAR(w->units[dr].hp, w->units[dr].hp_max, 1e-3);
+
+    // Unmanned drone never panics / routes into ground A* even under extreme suppression
+    w->units[dr].selected = true;
+    units_debug_suppress_selected(w, -100.0f);
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[dr].psych_state, PSYCH_STEADY);
+    ASSERT_TRUE(w->units[dr].state != UNIT_STATE_ROUTED);
+    ASSERT_TRUE(!w->units[dr].path_pending);
+
+    // Suppressed UNIT_AT must NOT blind-fire rockets at flying drone
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int at_s = units_spawn(w, m, UNIT_AT, 0u, 10.5f, 10.5f);
+    int e_dr = units_spawn(w, m, UNIT_DRONE, 1u, 19.5f, 10.5f); /* beyond AT range 6.5, within +3.0 suppressive scan */
+    ASSERT_TRUE(at_s >= 0 && e_dr >= 0);
+    w->units[at_s].suppression = 55.0f;
+    w->units[at_s].stray_shot_cd = 0.0f;
+    for (int t = 0; t < 20; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT((int)w->total_shots_fired, 0);
+
+    // Fix #2: FOW audio gating blocks unseen enemy events while allowing visible + friendly CAS
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    units_init(w);
+    w->fog_enabled = true;
+    int f_vis = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 16.5f);
+    ASSERT_TRUE(f_vis >= 0);
+    units_update_fog(w, m);
+    w->fog[0][16 * m->w + 20] = FOG_EXPLORED; /* explored tile for friendly CAS call */
+    osc_audio_t oa;
+    osc_audio_init(&oa, "127.0.0.1", 57131u, false);
+    oa.enabled = true;
+    iso_vec2_t cam = iso_world_to_screen(16.0f, 16.0f);
+    w->audio_event_count = 0;
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 28.5f, 16.5f, AUDIO_EVT_FIRE, 0u, 0u, 128u }; /* UNEXPLORED: blocked */
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 28.5f, 16.5f, AUDIO_EVT_AIR,  1u, 0u, 200u }; /* enemy CAS in UNEXPLORED: blocked */
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 16.5f, AUDIO_EVT_FIRE, 1u, 0u, 128u }; /* VISIBLE: allowed */
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 20.5f, 16.5f, AUDIO_EVT_AIR,  0u, 0u, 200u }; /* friendly CAS on EXPLORED: allowed */
+    osc_audio_emit_events(&oa, w, cam.x, cam.y, 1.5f, 1280.0f, 720.0f, 5.0);
+    ASSERT_EQ_INT((int)oa.packets_sent, 2);
+    osc_audio_shutdown(&oa);
+
+    // Fix #4: UNIT_SCOUT spots at full 13.0 vision range (e.g. d=11.0 > old 8.5) for friendly Sniper
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int snp = units_spawn(w, m, UNIT_SNIPER, 0u, 6.5f, 16.5f);
+    int sct = units_spawn(w, m, UNIT_SCOUT,  0u, 7.0f, 16.5f); /* d to enemy = 11.0 (in 8.5..13.0!) */
+    int e_t = units_spawn(w, m, UNIT_SOLDIER, 1u, 18.0f, 16.5f); /* d from sniper = 11.5 > 10.5 base */
+    ASSERT_TRUE(snp >= 0 && sct >= 0 && e_t >= 0);
+    w->units[sct].ammo = 0u;
+    w->units[e_t].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[e_t].hp < 100.0f);
+
+    // Fix #5: UNIT_HEAVY_TANK receives 0.5x death shock & gives 0.55x support reduction like UNIT_TANK
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int ht = units_spawn(w, m, UNIT_HEAVY_TANK, 0u, 10.5f, 10.5f);
+    int ally_w = units_spawn(w, m, UNIT_SOLDIER, 0u, 12.0f, 10.5f);
+    int victim = units_spawn(w, m, UNIT_SOLDIER, 0u, 11.5f, 11.0f);
+    ASSERT_TRUE(ht >= 0 && ally_w >= 0 && victim >= 0);
+    w->units[ht].morale = 80.0f;
+    w->units[ally_w].morale = 80.0f;
+    w->units[victim].selected = true;
+    units_debug_wound_selected(w, q, 200.0f);
+    ASSERT_TRUE(w->units[ht].morale >= 75.5f);    /* 0.5x shock (<= 4.0 loss), not 8.0! */
+    ASSERT_TRUE(w->units[ally_w].morale >= 75.0f); /* supported by HTANK (0.55x => 4.4 loss), not 8.0! */
+
+    // Fix #6: Unreachable auto-medic throttles A* via cooldown & selected supply truck obeys player
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 0; y < 32; y++) map_set_terrain(m, 14, y, TERRAIN_WATER);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int med = units_spawn(w, m, UNIT_MEDIC, 0u, 12.5f, 16.5f);
+    int wnd = units_spawn(w, m, UNIT_SOLDIER, 0u, 16.5f, 16.5f); /* d=4.0 across impassable river */
+    int trk = units_spawn(w, m, UNIT_SUPPLY, 0u, 6.5f, 10.5f);
+    int dry = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 10.5f);
+    ASSERT_TRUE(med >= 0 && wnd >= 0 && trk >= 0 && dry >= 0);
+    w->units[wnd].hp = 30.0f;
+    w->units[dry].ammo = 1u;
+    w->units[trk].selected = true; /* player-selected supply truck must NOT wander off autonomously */
+    for (int t = 0; t < 60; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->total_astar_queries <= 2u); /* cooldown prevented 60 Hz unreachable A* churn! */
+    ASSERT_EQ_INT(w->units[trk].state, UNIT_STATE_IDLE);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -3567,6 +3704,7 @@ int main(void) {
     RUN_TEST(test_m3b1_combined_arms_and_recon_drone);
     RUN_TEST(test_m3b1_fog_of_war_pov_ai_and_airstrikes);
     RUN_TEST(test_m3b1_audio_weapons_and_air);
+    RUN_TEST(test_m3b1_fix_drone_fow_audio_scout_armor_autonomy);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

@@ -134,8 +134,48 @@ static void pulse_selected_path_fade(unit_t* u) {
     }
 }
 
+static sprite_id_t main_building_sprite_id(const building_t* b) {
+    int st = building_damage_stage(b);
+    if (st < 0) st = 0;
+    if (st > 2) st = 2;
+    switch ((building_kind_t)b->kind) {
+        case BLDG_HOUSE:     return (sprite_id_t)(SPR_BLDG_HOUSE0_OK + ((int)(b->variant % 3u)) * 3 + st);
+        case BLDG_COTTAGE:   return (sprite_id_t)(SPR_BLDG_COTTAGE_OK + st);
+        case BLDG_BUNKER:    return (sprite_id_t)(SPR_BLDG_BUNKER_OK + st);
+        case BLDG_CANTEEN:   return (sprite_id_t)(SPR_BLDG_CANTEEN_OK + st);
+        case BLDG_WAREHOUSE: return (sprite_id_t)(SPR_BLDG_WAREHOUSE_OK + st);
+    }
+    return SPR_BLDG_HOUSE0_OK;
+}
+
 static int pick_building_at_screen(float sx, float sy) {
     iso_vec2_t iso = screen_to_iso(sx, sy);
+
+    // 1. Exact sprite bounding-box hit test (front-most depth wins; respects actual bunker vs house height!)
+    int best_bid = -1;
+    float best_depth = -1e30f;
+    for (int b = 0; b < g_app->map.building_count; b++) {
+        const building_t* bl = &g_app->map.buildings[b];
+        if (!bl->active) continue;
+        float cx = (float)bl->tx + (float)bl->w * 0.5f;
+        float cy = (float)bl->ty + (float)bl->h * 0.5f;
+        iso_vec2_t p = iso_world_to_screen(cx, cy);
+        const sprite_rect_t* sr = &g_app->atlas.rects[main_building_sprite_id(bl)];
+        float x0 = p.x - sr->pivot_x;
+        float y0 = p.y - sr->pivot_y;
+        float x1 = x0 + sr->w;
+        float y1 = y0 + sr->h;
+        if (iso.x >= x0 && iso.x <= x1 && iso.y >= y0 && iso.y <= y1) {
+            float d = iso_depth_key(cx, cy);
+            if (d > best_depth) {
+                best_depth = d;
+                best_bid = b;
+            }
+        }
+    }
+    if (best_bid >= 0) return best_bid;
+
+    // 2. Fallback: direct ground footprint tile check
     iso_vec2_t wp = iso_screen_to_world(iso.x, iso.y);
     int tx = (int)floorf(wp.x);
     int ty = (int)floorf(wp.y);
@@ -143,19 +183,6 @@ static int pick_building_at_screen(float sx, float sy) {
         int bid = (int)g_app->map.bldg_at[ty * g_app->map.w + tx];
         if (bid >= 0 && bid < g_app->map.building_count && g_app->map.buildings[bid].active) {
             return bid;
-        }
-    }
-    // Tall Vinohrady facades extend upward in screen space: check tile footprint below click
-    static const float k_y_probes[2] = { 10.0f, 20.0f };
-    for (int k = 0; k < 2; k++) {
-        iso_vec2_t wp2 = iso_screen_to_world(iso.x, iso.y + k_y_probes[k]);
-        int tx2 = (int)floorf(wp2.x);
-        int ty2 = (int)floorf(wp2.y);
-        if (map_in_bounds(&g_app->map, tx2, ty2)) {
-            int bid = (int)g_app->map.bldg_at[ty2 * g_app->map.w + tx2];
-            if (bid >= 0 && bid < g_app->map.building_count && g_app->map.buildings[bid].active) {
-                return bid;
-            }
         }
     }
     return -1;

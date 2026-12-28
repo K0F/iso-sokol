@@ -1,12 +1,15 @@
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "iso.h"
 #include "map.h"
@@ -2074,6 +2077,210 @@ static void test_m3a_osc_new_events_and_no_test_spawn(void) {
     osc_audio_shutdown(&audio);
     free(w);
 }
+
+static void test_m3a_fix_bldg_friendly_fire_and_capture(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // 1. Mixed infantry + tank RMB on EMPTY enemy bunker: infantry enters, tank must NOT target it
+    int bid = map_add_building(m, 14, 10, BLDG_BUNKER, 1u, 0u);
+    ASSERT_TRUE(bid >= 0);
+    int sol = units_spawn(w, m, UNIT_SOLDIER, 0u, 12.5f, 10.5f);
+    int tnk = units_spawn(w, m, UNIT_TANK, 0u, 10.5f, 10.5f);
+    ASSERT_TRUE(sol >= 0 && tnk >= 0);
+    w->units[sol].selected = true;
+    w->units[tnk].selected = true;
+
+    units_order_building_interact(w, m, astar, q, bid);
+    ASSERT_EQ_INT(w->units[sol].enter_bldg, bid);
+    ASSERT_EQ_INT(w->units[tnk].target_bldg, -1);
+
+    // 2. Separate allied tank already targeting empty enemy bunker stops firing once friendly infantry captures it
+    int tnk2 = units_spawn(w, m, UNIT_TANK, 0u, 8.5f, 10.5f);
+    ASSERT_TRUE(tnk2 >= 0);
+    w->units[tnk2].target_bldg = (int8_t)bid;
+    w->units[tnk2].fire_cd = 1.5f;
+
+    // Tick until soldier enters and captures bunker
+    for (int t = 0; t < 120 && w->units[sol].garrison_bldg != bid; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_EQ_INT(w->units[sol].garrison_bldg, bid);
+    ASSERT_EQ_INT(m->buildings[bid].faction, 0);
+    ASSERT_EQ_INT(w->units[tnk2].target_bldg, -1);
+
+    // Even if target_bldg is forced on a friendly building, step 4a must cancel it and deal zero damage
+    float hp_before = m->buildings[bid].hp;
+    w->units[tnk2].target_bldg = (int8_t)bid;
+    w->units[tnk2].fire_cd = 0.0f;
+    for (int t = 0; t < 60; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_EQ_INT(w->units[tnk2].target_bldg, -1);
+    ASSERT_TRUE(fabsf(m->buildings[bid].hp - hp_before) < 1e-3f);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_m3a_fix_arty_ice_crack_min_range_and_splash(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->weather.auto_temp = false;
+    w->weather.manual_temp_step = 3u;
+    m->temperature_c = -12.0f;
+    m->freeze_level = 1.0f;
+
+    // 1. Artillery shell on frozen river must crack multiple adjacent ice tiles (r ~ 1.25)
+    for (int y = 8; y <= 14; y++) {
+        for (int x = 16; x <= 20; x++) {
+            map_set_terrain(m, x, y, TERRAIN_WATER);
+        }
+    }
+    int arty = units_spawn(w, m, UNIT_ARTILLERY, 0u, 8.5f, 11.5f);
+    int esol = units_spawn(w, m, UNIT_SOLDIER, 1u, 18.5f, 11.5f);
+    ASSERT_TRUE(arty >= 0 && esol >= 0);
+    w->units[arty].fire_cd = 0.0f;
+    for (int t = 0; t < 20 && w->total_shots_fired == 0u; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_TRUE(w->total_shots_fired > 0u);
+    int broken = 0;
+    for (int y = 9; y <= 13; y++) {
+        for (int x = 16; x <= 20; x++) {
+            if (m->ice_broken[y * m->w + x]) broken++;
+        }
+    }
+    ASSERT_TRUE(broken >= 4);
+
+    // 2. Friendly heavy splash beside a friendly-occupied building must NOT damage the friendly building
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->weather.auto_temp = false;
+    w->weather.manual_temp_step = 1u;
+    m->temperature_c = 12.0f;
+    m->freeze_level = 0.0f;
+    int fhouse = map_add_building(m, 15, 15, BLDG_HOUSE, 0u, 0u);
+    int fsol = units_spawn(w, m, UNIT_SOLDIER, 0u, 14.5f, 15.5f);
+    w->units[fsol].selected = true;
+    units_order_building_interact(w, m, astar, q, fhouse);
+    for (int t = 0; t < 60 && w->units[fsol].garrison_bldg != fhouse; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_EQ_INT(w->units[fsol].garrison_bldg, fhouse);
+    w->units[fsol].ammo = 0u; /* only tank fires */
+    int ftank = units_spawn(w, m, UNIT_TANK, 0u, 10.5f, 17.0f);
+    int esol2 = units_spawn(w, m, UNIT_SOLDIER, 1u, 15.5f, 17.0f);
+    ASSERT_TRUE(ftank >= 0 && esol2 >= 0);
+    w->units[esol2].ammo = 0u; /* enemy must not shoot our house */
+    w->units[ftank].fire_cd = 0.0f;
+    float house_hp0 = m->buildings[fhouse].hp;
+    for (int t = 0; t < 30 && w->total_shots_fired == 0u; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_TRUE(w->total_shots_fired > 0u);
+    ASSERT_TRUE(fabsf(m->buildings[fhouse].hp - house_hp0) < 1e-3f);
+
+    // 3. Artillery inside min_range (< 4.0) given RMB on enemy bunker retreats to firing range
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int ebnk = map_add_building(m, 16, 16, BLDG_BUNKER, 1u, 0u);
+    int a2 = units_spawn(w, m, UNIT_ARTILLERY, 0u, 14.5f, 16.5f);
+    ASSERT_TRUE(ebnk >= 0 && a2 >= 0);
+    w->units[a2].selected = true;
+    units_order_building_interact(w, m, astar, q, ebnk);
+    ASSERT_TRUE(w->units[a2].state == UNIT_STATE_MOVING || w->units[a2].path_pending);
+    for (int t = 0; t < 240; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+    float adist = hypotf(w->units[a2].x - 16.5f, w->units[a2].y - 16.5f);
+    ASSERT_TRUE(adist >= 3.9f);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_m3a_fix_target_bldg_cancels_pending_path(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    int ebnk = map_add_building(m, 18, 12, BLDG_BUNKER, 1u, 0u);
+    ASSERT_TRUE(ebnk >= 0);
+    // Fill path queue with 70 priority requests ahead of tank so tank stays pending past step 1 (>64 budget)
+    for (int d = 0; d < 70; d++) {
+        int du = units_spawn(w, m, UNIT_SOLDIER, 0u, 2.5f + (float)(d % 8) * 0.6f, 2.5f + (float)(d / 8) * 0.6f);
+        ASSERT_TRUE(du >= 0);
+        w->units[du].path_pending = true;
+        path_queue_enqueue_ex(q, (uint16_t)du, 28, 28, 0.5f, 0.5f, true, false);
+    }
+    int tnk = units_spawn(w, m, UNIT_TANK, 0u, 13.5f, 12.5f);
+    ASSERT_TRUE(tnk >= 0);
+    w->units[tnk].target_bldg = (int8_t)ebnk;
+    w->units[tnk].state = UNIT_STATE_MOVING;
+    w->units[tnk].path_pending = true;
+    path_queue_enqueue_ex(q, (uint16_t)tnk, 17, 12, 0.5f, 0.5f, false, true);
+
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[tnk].state, UNIT_STATE_IDLE);
+    ASSERT_TRUE(!w->units[tnk].path_pending);
+    ASSERT_EQ_INT(q->unit_slot[tnk], -1);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_m3a_fix_osc_shutdown_process_group(void) {
+    // Leader dies immediately while grandchild stays alive in same process group (scsynth pattern)
+    pid_t pid = fork();
+    ASSERT_TRUE(pid >= 0);
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        pid_t gc = fork();
+        if (gc == 0) {
+            signal(SIGTERM, SIG_IGN);
+            sleep(15);
+            _exit(0);
+        }
+        _exit(0);
+    }
+    (void)setpgid(pid, pid);
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L }; /* 80ms: leader exits, grandchild alive */
+    nanosleep(&ts, NULL);
+    ASSERT_TRUE(kill(-pid, 0) == 0);
+
+    osc_audio_t audio;
+    osc_audio_init(&audio, "127.0.0.1", 57128, false);
+    audio.sc_pid = (int)pid;
+    osc_audio_shutdown(&audio);
+
+    struct timespec ts2 = { .tv_sec = 0, .tv_nsec = 40000000L };
+    nanosleep(&ts2, NULL);
+    int alive = (kill(-pid, 0) == 0);
+    if (alive) {
+        (void)kill(-pid, SIGKILL);
+        nanosleep(&ts2, NULL);
+    }
+    ASSERT_TRUE(!alive);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -2184,6 +2391,10 @@ int main(void) {
     RUN_TEST(test_m3a_garrison_capture_collapse_and_mixed_rmb);
     RUN_TEST(test_m3a_weather_cold_thaw_and_prop_crush);
     RUN_TEST(test_m3a_osc_new_events_and_no_test_spawn);
+    RUN_TEST(test_m3a_fix_bldg_friendly_fire_and_capture);
+    RUN_TEST(test_m3a_fix_arty_ice_crack_min_range_and_splash);
+    RUN_TEST(test_m3a_fix_target_bldg_cancels_pending_path);
+    RUN_TEST(test_m3a_fix_osc_shutdown_process_group);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

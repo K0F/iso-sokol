@@ -556,6 +556,12 @@ static bool try_enter_garrison(unit_world_t* w, map_t* m, path_queue_t* q, int u
     b->occupant_faction = u->faction;
     b->faction = u->faction; /* captures empty enemy/neutral building */
     b->occupant_count++;
+    for (int k = 0; k < MAX_UNITS; k++) {
+        if (w->units[k].active && w->units[k].faction == u->faction &&
+            w->units[k].target_bldg == (int8_t)bid) {
+            w->units[k].target_bldg = -1;
+        }
+    }
     return true;
 }
 
@@ -838,8 +844,9 @@ void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar
             u->enter_bldg = (int8_t)bldg_id;
             u->target_bldg = -1;
             move_ids[move_n++] = (uint16_t)i;
-        } else if (is_veh && has_inf && can_inf_enter && !hostile_bldg) {
-            // Mixed infantry+vehicle safety: accompanying tanks move beside house without blowing it up!
+        } else if (is_veh && has_inf && can_inf_enter &&
+                   (b->occupant_count == 0u || b->occupant_faction == 0u)) {
+            // Mixed infantry+vehicle safety: accompanying tanks move beside enterable building without blowing it up!
             u->enter_bldg = -1;
             u->target_bldg = -1;
             move_ids[move_n++] = (uint16_t)i;
@@ -848,11 +855,28 @@ void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar
             u->target_bldg = (int8_t)bldg_id;
             u->enter_bldg = -1;
             float r = unit_attack_range((unit_kind_t)u->kind);
+            float min_r = unit_min_attack_range((unit_kind_t)u->kind);
             float dx = bcx - u->x, dy = bcy - u->y;
             float d = sqrtf(dx * dx + dy * dy);
-            bool need_approach = (d > r) || (u->kind != UNIT_ARTILLERY && !astar_los_clear_ex(m, u->x, u->y, bcx, bcy, u->garrison_bldg, bldg_id));
-            if (need_approach) {
-                move_ids[move_n++] = (uint16_t)i;
+            if (min_r > 0.0f && d < min_r) {
+                float inv = (d > 1e-3f) ? (1.0f / d) : 1.0f;
+                float rdx = (d > 1e-3f) ? (-dx * inv) : -1.0f;
+                float rdy = (d > 1e-3f) ? (-dy * inv) : 0.0f;
+                float want = min_r + 1.5f;
+                int rx = (int)floorf(bcx + rdx * want);
+                int ry = (int)floorf(bcy + rdy * want);
+                if (rx < 1) rx = 1;
+                if (rx >= m->w - 1) rx = m->w - 2;
+                if (ry < 1) ry = 1;
+                if (ry >= m->h - 1) ry = m->h - 2;
+                uint16_t single_id = (uint16_t)i;
+                order_group_to_tile(w, m, astar, q, &single_id, 1, rx, ry, true, false);
+                u->target_bldg = (int8_t)bldg_id;
+            } else {
+                bool need_approach = (d > r) || (u->kind != UNIT_ARTILLERY && !astar_los_clear_ex(m, u->x, u->y, bcx, bcy, u->garrison_bldg, bldg_id));
+                if (need_approach) {
+                    move_ids[move_n++] = (uint16_t)i;
+                }
             }
         } else {
             u->enter_bldg = -1;
@@ -1221,7 +1245,7 @@ static void blast_props_and_ice(unit_world_t* w, map_t* m, path_queue_t* q, floa
 
     // 2. Crack frozen river ice under heavy shells and push/injure units on cracked tiles
     if (map_is_river_frozen(m)) {
-        map_break_ice(m, cx, cy, (radius > 2.8f) ? 1.25f : 0.55f);
+        map_break_ice(m, cx, cy, (radius >= 2.0f) ? 1.25f : 0.55f);
         for (int j = 0; j < MAX_UNITS; j++) {
             unit_t* u = &w->units[j];
             if (!u->active || u->garrison_bldg >= 0) continue;
@@ -1634,21 +1658,27 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         int fire_bldg = -1;
         float best_d2 = range2 + 1.0f;
 
-        // 4a. Explicit target_bldg priority when in range & LOS
+        // 4a. Explicit target_bldg priority when in range & LOS (never fire on friendly-owned/occupied building)
         if (u->target_bldg >= 0 && u->target_bldg < m->building_count && m->buildings[u->target_bldg].active) {
             const building_t* tb = &m->buildings[u->target_bldg];
-            float bcx = (float)tb->tx + (float)tb->w * 0.5f;
-            float bcy = (float)tb->ty + (float)tb->h * 0.5f;
-            float dx = bcx - u->x, dy = bcy - u->y;
-            float d2 = dx * dx + dy * dy;
-            if (d2 >= min_r2 && d2 <= range2) {
-                if (is_indirect || astar_los_clear_ex(m, u->x, u->y, bcx, bcy, u->garrison_bldg, u->target_bldg)) {
-                    fire_bldg = u->target_bldg;
-                    // Stop approaching once in firing range of explicit building target
-                    if (u->state == UNIT_STATE_MOVING) {
-                        u->state = UNIT_STATE_IDLE;
-                        u->wp_count = 0;
-                        u->wp_idx = 0;
+            if (tb->faction == u->faction || (tb->occupant_count > 0u && tb->occupant_faction == u->faction)) {
+                u->target_bldg = -1;
+            } else {
+                float bcx = (float)tb->tx + (float)tb->w * 0.5f;
+                float bcy = (float)tb->ty + (float)tb->h * 0.5f;
+                float dx = bcx - u->x, dy = bcy - u->y;
+                float d2 = dx * dx + dy * dy;
+                if (d2 >= min_r2 && d2 <= range2) {
+                    if (is_indirect || astar_los_clear_ex(m, u->x, u->y, bcx, bcy, u->garrison_bldg, u->target_bldg)) {
+                        fire_bldg = u->target_bldg;
+                        // Stop approaching once in firing range of explicit building target & cancel queued path
+                        if (u->state == UNIT_STATE_MOVING || u->path_pending) {
+                            u->state = UNIT_STATE_IDLE;
+                            u->wp_count = 0;
+                            u->wp_idx = 0;
+                            u->path_pending = false;
+                            path_queue_cancel_unit(q, (uint16_t)i);
+                        }
                     }
                 }
             }
@@ -1821,11 +1851,13 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 }
             }
 
-            // Collateral splash to nearby buildings (0.55x, skipping direct_hit_bldg)
+            // Collateral splash to nearby non-friendly buildings (0.55x, consistent with outdoor no-friendly-fire splash)
             for (int b = 0; b < m->building_count; b++) {
                 if (b == direct_hit_bldg || !m->buildings[b].active) continue;
-                float bcx = (float)m->buildings[b].tx + (float)m->buildings[b].w * 0.5f;
-                float bcy = (float)m->buildings[b].ty + (float)m->buildings[b].h * 0.5f;
+                const building_t* sb = &m->buildings[b];
+                if (sb->faction == u->faction || (sb->occupant_count > 0u && sb->occupant_faction == u->faction)) continue;
+                float bcx = (float)sb->tx + (float)sb->w * 0.5f;
+                float bcy = (float)sb->ty + (float)sb->h * 0.5f;
                 float bdx = bcx - tx_pos, bdy = bcy - ty_pos;
                 if (bdx * bdx + bdy * bdy <= sr2) {
                     apply_building_hit(w, m, q, b, i, uk, dmg_inf, dmg_veh, supp_hit, mor_hit, 0.55f, -1, bdx, bdy);

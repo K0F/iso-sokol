@@ -215,12 +215,23 @@ bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path) {
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)a->port);
 
+    const char* rt_dir = getenv("XDG_RUNTIME_DIR");
+    if (!rt_dir || rt_dir[0] == '\0' || access(rt_dir, W_OK) != 0) {
+        rt_dir = "/tmp";
+    }
+    char cfg_dir[256];
+    char log_path[256];
+    unsigned uid = (unsigned)getuid();
+    int ppid = (int)getpid();
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/iso_sokol_sc_cfg_%u_%d", rt_dir, uid, ppid);
+    snprintf(log_path, sizeof(log_path), "%s/iso_sokol_sc_%u_%d.log", rt_dir, uid, ppid);
+    (void)mkdir(cfg_dir, 0700);
+
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
         (void)setpgid(0, 0);
-        (void)mkdir("/tmp/iso_sokol_sc_cfg", 0755);
-        setenv("XDG_CONFIG_HOME", "/tmp/iso_sokol_sc_cfg", 1);
+        setenv("XDG_CONFIG_HOME", cfg_dir, 1);
         setenv("SC_JACK_DEFAULT_OUTPUTS", "system", 1);
         setenv("SC_JACK_DEFAULT_INPUTS", "", 1);
         setenv("PIPEWIRE_LATENCY", "1024/48000", 1);
@@ -228,7 +239,7 @@ bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path) {
 
         int devnull = open("/dev/null", O_RDONLY);
         if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
-        int logfd = open("/tmp/iso_sokol_sc.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int logfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (logfd >= 0) {
             dup2(logfd, STDOUT_FILENO);
             dup2(logfd, STDERR_FILENO);
@@ -263,18 +274,26 @@ void osc_audio_shutdown(osc_audio_t* a) {
         pid_t pg = (pid_t)a->sc_pid;
         (void)kill(-pg, SIGTERM);
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000000L }; /* 10 ms */
-        bool exited = false;
+        bool leader_reaped = false;
         for (int tries = 0; tries < 25; tries++) {
-            int st = 0;
-            if (waitpid(pg, &st, WNOHANG) != 0) {
-                exited = true;
+            if (!leader_reaped) {
+                int st = 0;
+                pid_t wr = waitpid(pg, &st, WNOHANG);
+                if (wr == pg || (wr < 0 && errno == ECHILD)) {
+                    leader_reaped = true;
+                }
+            }
+            if (leader_reaped && kill(-pg, 0) != 0 && errno == ESRCH) {
                 break;
             }
             nanosleep(&ts, NULL);
         }
-        if (!exited) {
+        if (kill(-pg, 0) == 0) {
             (void)kill(-pg, SIGKILL);
-            (void)waitpid(pg, NULL, 0);
+        }
+        if (!leader_reaped) {
+            int st = 0;
+            while (waitpid(pg, &st, 0) < 0 && errno == EINTR) {}
         }
         a->sc_pid = -1;
     }

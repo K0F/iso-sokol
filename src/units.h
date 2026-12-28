@@ -65,7 +65,10 @@ typedef enum {
     AUDIO_EVT_HIT = 2,
     AUDIO_EVT_PSYCH = 3,
     AUDIO_EVT_COLLAPSE = 4,
-    AUDIO_EVT_WEATHER = 5
+    AUDIO_EVT_WEATHER = 5,
+    AUDIO_EVT_RELOAD = 6,
+    AUDIO_EVT_IMPACT = 7,
+    AUDIO_EVT_ACTION = 8
 } audio_evt_kind_t;
 
 typedef enum {
@@ -136,6 +139,8 @@ typedef struct {
     float blood_drip_accum;
     float heal_fx_timer;
     float cover_seek_cd;
+    float recoil;
+    float stray_shot_cd;
     float post_x, post_y;
     float hp, hp_max;
     float supply, supply_max;
@@ -150,6 +155,9 @@ typedef struct {
     int8_t target_bldg;
     uint16_t ammo, ammo_max;
     uint16_t cargo_ammo, cargo_ammo_max;
+    uint16_t reload_base_ms;
+    uint16_t frags;
+    uint16_t shots_fired;
     uint16_t xp;
     uint8_t rank;
     uint8_t kind;
@@ -162,6 +170,7 @@ typedef struct {
     bool path_pending;
     bool path_truncated;
     bool has_post;
+    bool reload_sound_armed;
     uint32_t map_gen_seen;
     int16_t goal_tx, goal_ty;
     float goal_ox, goal_oy;
@@ -213,6 +222,9 @@ float unit_min_attack_range(unit_kind_t k);
 float unit_supply_aura_range(unit_kind_t k);
 float unit_heal_aura_range(unit_kind_t k);
 float unit_fire_cooldown(unit_kind_t k);
+uint16_t unit_effective_reload_ms(const unit_t* u);
+float unit_damage_mult(const unit_t* u);
+float unit_precision(const unit_t* u);
 const char* unit_kind_name(unit_kind_t k);
 const char* unit_rank_name(uint8_t rank);
 const char* unit_psych_name(uint8_t psych);

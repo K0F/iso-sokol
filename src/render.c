@@ -824,8 +824,9 @@ static void emit_hud_batch(
 
     char buf[256];
     snprintf(buf, sizeof(buf),
-        "ISO-SOKOL  %dx%d  FPS:%4.0f (%.1fms)  Z:%.1fx  UNITS:%d  SEL:%d  SHOTS:%llu  KIA:%llu  WTH:%s  TMP:%+.0fC%s%s",
+        "ISO-SOKOL  %dx%d  FPS:%4.0f (%.1fms)  Z:%.1fx  SPD:%d%%  UNITS:%d  SEL:%d  SHOTS:%llu  KIA:%llu  WTH:%s  TMP:%+.0fC%s%s",
         m->w, m->h, view->fps, view->frame_ms, view->zoom,
+        (int)lroundf((view->sim_speed > 0.0f ? view->sim_speed : 1.0f) * 100.0f),
         w->active_count, sel_count,
         (unsigned long long)w->total_shots_fired,
         (unsigned long long)w->total_casualties,
@@ -883,10 +884,13 @@ static void emit_hud_batch(
             push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(248, 232, 164, 255));
 
             snprintf(buf, sizeof(buf),
-                "HP:%3.0f/%3.0f (%s)   AMMO:%u/%u   SUPPLY:%3.0f/%3.0f   MORALE:%3.0f/100",
+                "HP:%3.0f/%3.0f (%s)  AMMO:%u/%u  SUP:%3.0f  MOR:%3.0f  FRAGS:%u  REL:%ums  ACC:%.0f%%  PWR:%.2fx",
                 u->hp, u->hp_max, k_inj[inj],
                 (unsigned)u->ammo, (unsigned)u->ammo_max,
-                u->supply, u->supply_max, u->morale);
+                u->supply, u->morale, (unsigned)u->frags,
+                (unsigned)unit_effective_reload_ms(u),
+                unit_precision(u) * 100.0f,
+                unit_damage_mult(u));
             push_semplice_text(r, atlas, 8.0f, by + 18.0f, buf, abgr(214, 230, 220, 255));
 
             if (u->kind == UNIT_SUPPLY) {

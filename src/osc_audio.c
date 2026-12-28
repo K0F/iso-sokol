@@ -117,8 +117,13 @@ void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enable
     for (int i = 0; i < 5; i++) a->last_fire_t[i] = -10.0;
     a->last_gore_t = -10.0;
     a->last_wreck_t = -10.0;
+    a->last_bldg_hit_t = -10.0;
     a->last_psych_t = -10.0;
     a->last_collapse_t = -10.0;
+    a->last_reload_t = -10.0;
+    a->last_impact_t = -10.0;
+    a->last_blast_t = -10.0;
+    a->last_action_t = -10.0;
     a->last_weather_sent_kind = -1;
     a->last_weather_sent_int = -1.0f;
 
@@ -380,7 +385,10 @@ void osc_audio_emit_events(
             }
 
             case AUDIO_EVT_HIT:
-                if (e->subtype != 0u) {
+                if (e->subtype == 2u) {
+                    if (now_sec - a->last_bldg_hit_t < 0.055) continue;
+                    a->last_bldg_hit_t = now_sec;
+                } else if (e->subtype != 0u) {
                     if (now_sec - a->last_wreck_t < 0.065) continue;
                     a->last_wreck_t = now_sec;
                 } else {
@@ -391,15 +399,38 @@ void osc_audio_emit_events(
                 break;
 
             case AUDIO_EVT_PSYCH:
-                if (now_sec - a->last_psych_t < 0.45) continue;
+                if (now_sec - a->last_psych_t < (e->subtype == 2u ? 0.14 : 0.35)) continue;
                 a->last_psych_t = now_sec;
-                len = osc_encode_iff(pkt, sizeof(pkt), "/iso/psych", (int32_t)e->subtype, pan, amp);
+                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/psych", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
                 break;
 
             case AUDIO_EVT_COLLAPSE:
                 if (now_sec - a->last_collapse_t < 0.15) continue;
                 a->last_collapse_t = now_sec;
                 len = osc_encode_iff(pkt, sizeof(pkt), "/iso/collapse", (int32_t)e->subtype, pan, amp);
+                break;
+
+            case AUDIO_EVT_RELOAD:
+                if (now_sec - a->last_reload_t < 0.042) continue;
+                a->last_reload_t = now_sec;
+                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/reload", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                break;
+
+            case AUDIO_EVT_IMPACT:
+                if (e->subtype == 2u) {
+                    if (now_sec - a->last_blast_t < 0.065) continue;
+                    a->last_blast_t = now_sec;
+                } else {
+                    if (now_sec - a->last_impact_t < 0.038) continue;
+                    a->last_impact_t = now_sec;
+                }
+                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/impact", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                break;
+
+            case AUDIO_EVT_ACTION:
+                if (now_sec - a->last_action_t < 0.095) continue;
+                a->last_action_t = now_sec;
+                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/action", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
                 break;
 
             case AUDIO_EVT_WEATHER:

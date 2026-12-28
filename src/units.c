@@ -112,6 +112,44 @@ float unit_fire_cooldown(unit_kind_t k) {
     }
 }
 
+uint16_t unit_effective_reload_ms(const unit_t* u) {
+    if (!u) return 0u;
+    uint16_t base = u->reload_base_ms;
+    if (base == 0u) base = (uint16_t)lroundf(unit_fire_cooldown((unit_kind_t)u->kind) * 1000.0f);
+    if (base == 0u) return 0u;
+    uint16_t fc = (u->frags > 12u) ? 12u : u->frags;
+    float mult = 1.0f - 0.0085f * sqrtf((float)u->xp) - 0.015f * (float)fc;
+    if (mult < 0.58f) mult = 0.58f;
+    int ms = (int)lroundf((float)base * mult);
+    if (ms < 120) ms = 120;
+    return (uint16_t)ms;
+}
+
+float unit_damage_mult(const unit_t* u) {
+    if (!u) return 1.0f;
+    uint16_t fc = (u->frags > 12u) ? 12u : u->frags;
+    float m = 1.0f + 0.014f * sqrtf((float)u->xp) + 0.045f * (float)fc;
+    return (m > 2.05f) ? 2.05f : m;
+}
+
+float unit_precision(const unit_t* u) {
+    if (!u) return 0.60f;
+    float base = 0.64f;
+    switch ((unit_kind_t)u->kind) {
+        case UNIT_SNIPER:    base = 0.88f; break;
+        case UNIT_TANK:      base = 0.72f; break;
+        case UNIT_SOLDIER:   base = 0.64f; break;
+        case UNIT_MG:        base = 0.50f; break;
+        case UNIT_ARTILLERY: base = 0.44f; break;
+        default:             base = 0.60f; break;
+    }
+    uint16_t fc = (u->frags > 10u) ? 10u : u->frags;
+    float p = base + 0.011f * sqrtf((float)u->xp) + 0.022f * (float)fc;
+    if (p < 0.25f) p = 0.25f;
+    if (p > 0.98f) p = 0.98f;
+    return p;
+}
+
 static float unit_dmg_inf(unit_kind_t k) {
     switch (k) {
         case UNIT_SOLDIER:   return 14.0f;
@@ -267,8 +305,11 @@ static float wrap_angle(float a) {
 static int audio_event_priority(audio_evt_kind_t kind, uint8_t subtype, uint8_t flag) {
     switch (kind) {
         case AUDIO_EVT_STEP:     return flag ? 1 : 0;
+        case AUDIO_EVT_RELOAD:   return 2;
+        case AUDIO_EVT_ACTION:   return 2;
+        case AUDIO_EVT_IMPACT:   return (subtype == 2u) ? 3 : 2;
         case AUDIO_EVT_FIRE:     return (subtype == 1u || subtype == 4u) ? 3 : 2;
-        case AUDIO_EVT_HIT:      return (flag || subtype == 1u) ? 3 : 2;
+        case AUDIO_EVT_HIT:      return (flag == 1u || subtype == 1u) ? 3 : 2;
         case AUDIO_EVT_PSYCH:    return 3;
         case AUDIO_EVT_COLLAPSE: return 4;
         case AUDIO_EVT_WEATHER:  return 4;
@@ -477,6 +518,15 @@ int units_spawn(unit_world_t* w, const map_t* m, unit_kind_t kind, uint8_t facti
     u->goal_ox = 0.5f;
     u->goal_oy = 0.5f;
 
+    int base_ms = (int)lroundf(unit_fire_cooldown(kind) * 1000.0f);
+    if (base_ms > 0) {
+        int span = (int)lroundf((float)base_ms * 0.04f);
+        if (span < 8) span = 8;
+        int off = (int)(lcg_next(&w->fx_rng) % (uint32_t)(2 * span + 1)) - span;
+        u->reload_base_ms = (uint16_t)(base_ms + off);
+    }
+    u->stray_shot_cd = 0.6f + rng_float(&w->fx_rng) * 1.4f;
+
     switch (kind) {
         case UNIT_SOLDIER:
             u->hp = u->hp_max = 100.0f;
@@ -558,6 +608,7 @@ static bool try_enter_garrison(unit_world_t* w, map_t* m, path_queue_t* q, int u
     b->occupant_faction = u->faction;
     b->faction = u->faction; /* captures empty enemy/neutral building */
     b->occupant_count++;
+    push_audio_event(w, u->x, u->y, AUDIO_EVT_ACTION, 0u, 0u);
     for (int k = 0; k < MAX_UNITS; k++) {
         if (w->units[k].active && w->units[k].faction == u->faction &&
             w->units[k].target_bldg == (int8_t)bid) {
@@ -682,6 +733,9 @@ void units_spawn_demo_army(unit_world_t* w, map_t* m, int count, uint32_t seed) 
             w->units[id].rank = unit_rank_from_xp(w->units[id].xp);
             w->units[id].theta = 0.46f;
             w->units[id].facing = angle_to_facing(0.46f, unit_is_vehicle(kind) ? 16 : 8);
+            if (unit_fire_cooldown(kind) > 0.0f) {
+                w->units[id].fire_cd = (float)(lcg_next(&rng) % 240u) * 0.001f;
+            }
         }
     }
 
@@ -737,6 +791,9 @@ void units_spawn_demo_army(unit_world_t* w, map_t* m, int count, uint32_t seed) 
             if (rv < 12u) u->xp = 150u;
             else if (rv < 16u) u->xp = 360u;
             u->rank = unit_rank_from_xp(u->xp);
+            if (unit_fire_cooldown(kind) > 0.0f) {
+                u->fire_cd = (float)(lcg_next(&rng) % 240u) * 0.001f;
+            }
 
             // Garrison 1-2 defenders into each eastern concrete bunker!
             if ((kind == UNIT_MG || kind == UNIT_SOLDIER) && bunker_slots < 12) {
@@ -1144,10 +1201,14 @@ static void kill_unit(
 
     if (killer_id >= 0 && killer_id < MAX_UNITS && w->units[killer_id].active) {
         unit_t* k = &w->units[killer_id];
-        if (k->xp < 60000u) k->xp = (uint16_t)(k->xp + 40u);
+        uint8_t prev_rank = k->rank;
+        if (k->frags < 60000u) k->frags++;
+        uint16_t xp_gain = v_veh ? 110u : 60u;
+        if (k->xp < (uint16_t)(60000u - xp_gain)) k->xp = (uint16_t)(k->xp + xp_gain);
         k->rank = unit_rank_from_xp(k->xp);
         k->morale += 8.0f;
         if (k->morale > 100.0f) k->morale = 100.0f;
+        push_audio_event(w, k->x, k->y, AUDIO_EVT_PSYCH, 2u, (k->rank > prev_rank) ? 1u : 0u);
     }
 }
 
@@ -1251,9 +1312,9 @@ static void apply_building_hit(
                 }
             }
         }
-        push_audio_event(w, bcx, bcy, AUDIO_EVT_HIT, 1u, 0u);
+        push_audio_event(w, bcx, bcy, AUDIO_EVT_HIT, 2u, 0u);
     } else {
-        push_audio_event(w, bcx, bcy, AUDIO_EVT_HIT, 1u, 0u);
+        push_audio_event(w, bcx, bcy, AUDIO_EVT_HIT, 2u, 0u);
     }
 }
 
@@ -1262,6 +1323,7 @@ static void blast_props_and_ice(unit_world_t* w, map_t* m, path_queue_t* q, floa
     int cy = (int)floorf(iy);
     int r = (int)ceilf(radius);
     float r2 = radius * radius;
+    bool hit_prop = false;
 
     // 1. Blast destructible trees/alleys/walls within radius
     for (int dy = -r; dy <= r; dy++) {
@@ -1271,6 +1333,7 @@ static void blast_props_and_ice(unit_world_t* w, map_t* m, path_queue_t* q, floa
             if (!map_in_bounds(m, tx, ty)) continue;
             uint8_t prev_p = m->prop_kind[ty * m->w + tx];
             if (map_damage_prop(m, tx, ty, prop_dmg)) {
+                hit_prop = true;
                 spawn_debris_burst(w, (float)tx + 0.5f, (float)ty + 0.5f, 6,
                                    prev_p <= PROP_FENCE || prev_p == PROP_BUSH || prev_p == PROP_REEDS || prev_p == PROP_POLE);
             }
@@ -1283,8 +1346,11 @@ static void blast_props_and_ice(unit_world_t* w, map_t* m, path_queue_t* q, floa
     }
 
     // 2. Crack frozen river ice under heavy shells and push/injure units on cracked tiles
+    bool cracked_ice = false;
     if (map_is_river_frozen(m)) {
+        uint32_t g0 = m->generation;
         map_break_ice(m, cx, cy, (radius >= 2.0f) ? 1.25f : 0.55f);
+        cracked_ice = (m->generation != g0);
         for (int j = 0; j < MAX_UNITS; j++) {
             unit_t* u = &w->units[j];
             if (!u->active || u->garrison_bldg >= 0) continue;
@@ -1306,6 +1372,10 @@ static void blast_props_and_ice(unit_world_t* w, map_t* m, path_queue_t* q, floa
             }
         }
     }
+    if (hit_prop) {
+        push_audio_event(w, ix, iy, AUDIO_EVT_IMPACT, 1u, 0u);
+    }
+    push_audio_event(w, ix, iy, AUDIO_EVT_IMPACT, 2u, cracked_ice ? 1u : 0u);
 }
 
 static void process_path_queue(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_t* q) {
@@ -1547,6 +1617,11 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         if (u->fire_cd > 0.0f) {
             u->fire_cd -= dt;
             if (u->fire_cd < 0.0f) u->fire_cd = 0.0f;
+            if (u->reload_sound_armed && u->fire_cd <= 0.16f) {
+                u->reload_sound_armed = false;
+                push_audio_event(w, u->x, u->y, AUDIO_EVT_RELOAD,
+                                 unit_weapon_kind((unit_kind_t)u->kind), (u->ammo == 0u) ? 1u : 0u);
+            }
         }
         if (u->path_fade > 0.0f) {
             u->path_fade -= dt / UNIT_PATH_FADE_SEC;
@@ -1558,6 +1633,14 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         }
 
         // Validate target_bldg / enter_bldg
+        if (u->recoil > 0.0f) {
+            u->recoil -= 0.35f * dt;
+            if (u->recoil < 0.0f) u->recoil = 0.0f;
+        }
+        if (u->stray_shot_cd > 0.0f) {
+            u->stray_shot_cd -= dt;
+            if (u->stray_shot_cd < 0.0f) u->stray_shot_cd = 0.0f;
+        }
         if (u->target_bldg >= 0 && (u->target_bldg >= m->building_count || !m->buildings[u->target_bldg].active)) {
             u->target_bldg = -1;
         }
@@ -1768,10 +1851,40 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         }
 
         u->target_id = (int16_t)best_e;
-        if (best_e < 0 && fire_bldg < 0) continue;
-
-        float tx_pos, ty_pos;
-        if (fire_bldg >= 0) {
+        bool random_suppressive = false;
+        float tx_pos = 0.0f, ty_pos = 0.0f;
+        if (best_e < 0 && fire_bldg < 0) {
+            // Random suppressive blind-fire when pinned/suppressed in an active firefight
+            if (!is_indirect && uk != UNIT_SNIPER && u->suppression >= 20.0f &&
+                u->ammo > 1u && u->stray_shot_cd <= 0.0f && fac_cnt[enemy_f] > 0) {
+                int near_e = -1;
+                float nd2_best = (eff_range + 3.0f) * (eff_range + 3.0f);
+                for (int ei = 0; ei < fac_cnt[enemy_f]; ei++) {
+                    int j = fac_ids[enemy_f][ei];
+                    const unit_t* e = &w->units[j];
+                    if (!e->active) continue;
+                    float ex = e->x - u->x, ey = e->y - u->y;
+                    float d2 = ex * ex + ey * ey;
+                    if (d2 >= min_r2 && d2 < nd2_best) {
+                        nd2_best = d2;
+                        near_e = j;
+                    }
+                }
+                if (near_e >= 0) {
+                    random_suppressive = true;
+                    u->stray_shot_cd = 0.85f + rng_float(&w->fx_rng) * 1.45f;
+                    float ex = w->units[near_e].x, ey = w->units[near_e].y;
+                    float frac = 0.55f + rng_float(&w->fx_rng) * 0.50f;
+                    tx_pos = u->x + (ex - u->x) * frac + (rng_float(&w->fx_rng) - 0.5f) * 3.6f;
+                    ty_pos = u->y + (ey - u->y) * frac + (rng_float(&w->fx_rng) - 0.5f) * 3.6f;
+                    if (tx_pos < 0.25f) tx_pos = 0.25f;
+                    if (ty_pos < 0.25f) ty_pos = 0.25f;
+                    if (tx_pos > (float)m->w - 0.25f) tx_pos = (float)m->w - 0.25f;
+                    if (ty_pos > (float)m->h - 0.25f) ty_pos = (float)m->h - 0.25f;
+                }
+            }
+            if (!random_suppressive) continue;
+        } else if (fire_bldg >= 0) {
             const building_t* bl = &m->buildings[fire_bldg];
             tx_pos = (float)bl->tx + (float)bl->w * 0.5f;
             ty_pos = (float)bl->ty + (float)bl->h * 0.5f;
@@ -1782,19 +1895,25 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
 
         float dx = tx_pos - u->x;
         float dy = ty_pos - u->y;
+        float dist = sqrtf(dx * dx + dy * dy);
         float iso_dx = (dx - dy) * ISO_HALF_W;
         float iso_dy = (dx + dy) * ISO_HALF_H;
         u->theta = atan2f(iso_dy, iso_dx);
         u->facing = angle_to_facing(u->theta, unit_is_vehicle(uk) ? 16 : 8);
 
-        // Consume ammo & compute realistic terrain/stance weapon cooldown
+        // Consume ammo & compute unique millisecond reload time + recoil
         u->ammo--;
         w->total_shots_fired++;
-        float cd = unit_fire_cooldown(uk) * (1.0f - 0.06f * (float)u->rank);
         float sp = sqrtf(u->vx * u->vx + u->vy * u->vy);
         int utx = (int)floorf(u->x), uty = (int)floorf(u->y);
         terrain_t shooter_t = map_get_terrain(m, utx, uty);
 
+        float cd = (float)unit_effective_reload_ms(u) * 0.001f;
+        if (u->shots_fired > 0u) {
+            int jit_ms = (int)(lcg_next(&w->fx_rng) % 91u) - 45;
+            cd += (float)jit_ms * 0.001f;
+            if (cd < 0.12f) cd = 0.12f;
+        }
         if (!unit_is_vehicle(uk)) {
             if (u->psych_state == PSYCH_PINNED) cd *= 1.7f;
             else if (uk == UNIT_MG && sp >= 0.35f) cd *= 2.0f;
@@ -1804,21 +1923,52 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             cd *= 1.35f; /* restricted turret swing in dense standing woods */
         }
         u->fire_cd = cd;
+        u->reload_sound_armed = true;
+
+        bool first_aimed = (!random_suppressive && u->shots_fired == 0u && u->suppression < 15.0f && sp < 0.35f);
+        u->shots_fired++;
+        float rec_inc = (uk == UNIT_MG) ? 0.45f : ((uk == UNIT_SNIPER) ? 0.22f : 0.32f);
+        u->recoil += rec_inc;
+        if (u->recoil > 1.0f) u->recoil = 1.0f;
 
         uint8_t wkind = unit_weapon_kind(uk);
+        float prec = unit_precision(u);
+        float range_pen = 0.22f * (dist / (eff_range > 0.1f ? eff_range : 1.0f));
+        float stance_pen = (u->psych_state == PSYCH_PINNED ? 0.18f : 0.0f) +
+                           (sp >= 0.45f ? 0.14f : 0.0f) + u->recoil * 0.22f;
+        float cov_aim = (u->garrison_bldg >= 0 ? 0.08f : 0.0f) + (shooter_t == TERRAIN_TRENCH ? 0.07f : 0.0f);
+        float hit_prob = prec - range_pen - stance_pen + cov_aim;
+        if (hit_prob < 0.18f) hit_prob = 0.18f;
+        if (hit_prob > 0.98f) hit_prob = 0.98f;
+
+        bool stray_shot = random_suppressive || (!first_aimed && rng_float(&w->fx_rng) > hit_prob);
+        float imp_x = tx_pos, imp_y = ty_pos;
+        if (stray_shot && !random_suppressive) {
+            float spread = (1.18f - prec) * (is_indirect ? 3.2f : ((uk == UNIT_MG) ? 2.6f : 2.1f));
+            if (spread < 0.35f) spread = 0.35f;
+            float ang = rng_float(&w->fx_rng) * TWO_PI_F;
+            float rad = (0.35f + rng_float(&w->fx_rng) * 0.65f) * spread;
+            imp_x = tx_pos + cosf(ang) * rad;
+            imp_y = ty_pos + sinf(ang) * rad;
+            if (imp_x < 0.25f) imp_x = 0.25f;
+            if (imp_y < 0.25f) imp_y = 0.25f;
+            if (imp_x > (float)m->w - 0.25f) imp_x = (float)m->w - 0.25f;
+            if (imp_y > (float)m->h - 0.25f) imp_y = (float)m->h - 0.25f;
+        }
+
         float tlife = (wkind == 4u) ? 0.58f : ((wkind == 1u) ? 0.26f : ((wkind == 3u) ? 0.20f : 0.14f));
         push_tracer(w, (tracer_t){
             .x0 = u->x, .y0 = u->y,
-            .x1 = tx_pos, .y1 = ty_pos,
+            .x1 = imp_x, .y1 = imp_y,
             .life = tlife, .max_life = tlife,
             .kind = wkind, .faction = u->faction
         });
         push_audio_event(w, u->x, u->y, AUDIO_EVT_FIRE, wkind, 0u);
 
-        float r_bonus = 1.0f + 0.08f * (float)u->rank;
+        float r_bonus = unit_damage_mult(u);
         float elev_mult = 1.0f;
         if (!is_indirect) {
-            int target_h = (int)map_get_height(m, (int)floorf(tx_pos), (int)floorf(ty_pos));
+            int target_h = (int)map_get_height(m, (int)floorf(imp_x), (int)floorf(imp_y));
             int dh_fire = shooter_h - target_h;
             if (dh_fire < -2) dh_fire = -2;
             if (dh_fire >  2) dh_fire =  2;
@@ -1830,7 +1980,71 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         float mor_hit = unit_morale_hit(uk);
 
         int direct_hit_bldg = -1;
-        if (fire_bldg >= 0) {
+        if (stray_shot) {
+            // Stray / random shot collateral impact: bystanders, nearby buildings, props, dirt/sparks & near-miss suppression
+            int itx = (int)floorf(imp_x), ity = (int)floorf(imp_y);
+            if (map_in_bounds(m, itx, ity)) {
+                int iidx = ity * m->w + itx;
+                int bid = m->bldg_at[iidx];
+                if (bid >= 0 && bid < m->building_count && m->buildings[bid].active) {
+                    const building_t* sb = &m->buildings[bid];
+                    if (sb->faction != u->faction && !(sb->occupant_count > 0u && sb->occupant_faction == u->faction)) {
+                        direct_hit_bldg = bid;
+                        apply_building_hit(w, m, q, bid, i, uk, dmg_inf, dmg_veh, supp_hit, mor_hit, 0.65f, -1, dx, dy);
+                    }
+                } else {
+                    uint8_t pk = m->prop_kind[iidx];
+                    if ((pk >= PROP_BIRCH && pk <= PROP_WALL) ||
+                        pk == PROP_BUSH || pk == PROP_SANDBAGS || pk == PROP_REEDS || pk == PROP_POLE) {
+                        if (map_damage_prop(m, itx, ity, (wkind == 1u || wkind == 4u) ? 50 : 20)) {
+                            spawn_debris_burst(w, imp_x, imp_y, 5,
+                                               pk <= PROP_FENCE || pk == PROP_BUSH || pk == PROP_REEDS || pk == PROP_POLE);
+                            push_audio_event(w, imp_x, imp_y, AUDIO_EVT_IMPACT, 1u, 0u);
+                        }
+                    } else {
+                        spawn_debris_burst(w, imp_x, imp_y, (wkind == 1u || wkind == 4u) ? 5 : 2, false);
+                        push_audio_event(w, imp_x, imp_y, AUDIO_EVT_IMPACT, 0u, 0u);
+                    }
+                }
+            }
+            for (int ei = 0; ei < fac_cnt[enemy_f]; ei++) {
+                int k = fac_ids[enemy_f][ei];
+                unit_t* near_e = &w->units[k];
+                if (!near_e->active || near_e->garrison_bldg >= 0) continue;
+                float sdx = near_e->x - imp_x, sdy = near_e->y - imp_y;
+                float sd2 = sdx * sdx + sdy * sdy;
+                if (sd2 <= 0.70f * 0.70f) {
+                    bool nv = unit_is_vehicle((unit_kind_t)near_e->kind);
+                    int ntx = (int)floorf(near_e->x), nty = (int)floorf(near_e->y);
+                    float cdmg = map_tile_cover_dmg(m, ntx, nty, nv, is_indirect);
+                    float cs = map_tile_cover_supp(m, ntx, nty, nv);
+                    float sd = (nv ? dmg_veh : dmg_inf) * 0.85f * cdmg;
+                    bool bounce = (near_e->kind == UNIT_TANK && !unit_is_vehicle(uk));
+                    if (bounce) sd *= 0.15f;
+                    if (!nv && near_e->psych_state == PSYCH_PINNED) sd *= 0.72f;
+                    near_e->hp -= sd;
+                    near_e->suppression += supp_hit * 0.75f * cs;
+                    near_e->morale -= mor_hit * 0.75f * cs;
+                    if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
+                    if (near_e->morale < 0.0f) near_e->morale = 0.0f;
+                    if (near_e->hp <= 0.0f) {
+                        kill_unit(w, m, q, k, i, dx, dy);
+                    } else if (!nv) {
+                        spawn_blood_burst(w, near_e->x, near_e->y, dx, dy, 4, 0.8f);
+                        push_audio_event(w, near_e->x, near_e->y, AUDIO_EVT_HIT, 0u, 0u);
+                    } else {
+                        spawn_armor_burst(w, near_e->x, near_e->y, 4, 1);
+                        push_audio_event(w, near_e->x, near_e->y, AUDIO_EVT_HIT, 1u, bounce ? 2u : 0u);
+                    }
+                } else if (sd2 <= 1.65f * 1.65f) {
+                    bool nv = unit_is_vehicle((unit_kind_t)near_e->kind);
+                    int ntx = (int)floorf(near_e->x), nty = (int)floorf(near_e->y);
+                    float cs = map_tile_cover_supp(m, ntx, nty, nv);
+                    near_e->suppression += supp_hit * 0.40f * cs;
+                    if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
+                }
+            }
+        } else if (fire_bldg >= 0) {
             direct_hit_bldg = fire_bldg;
             apply_building_hit(w, m, q, fire_bldg, i, uk, dmg_inf, dmg_veh, supp_hit, mor_hit, 1.0f, -1, dx, dy);
         } else {
@@ -1849,7 +2063,8 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     eff_dmg *= 0.72f; /* hitting the dirt / prone cover */
                 }
                 // Realistic armor bounce: small arms barely scratch heavy tank armor
-                if (tgt->kind == UNIT_TANK && !unit_is_vehicle(uk)) {
+                bool armor_bounce = (tgt->kind == UNIT_TANK && !unit_is_vehicle(uk));
+                if (armor_bounce) {
                     eff_dmg *= 0.15f;
                 }
                 float eff_mor = mor_hit * (1.0f - 0.12f * (float)tgt->rank) * cov_s;
@@ -1868,38 +2083,41 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     push_audio_event(w, tgt->x, tgt->y, AUDIO_EVT_HIT, 0u, 0u);
                 } else {
                     spawn_armor_burst(w, tgt->x, tgt->y, 5, 2);
-                    push_audio_event(w, tgt->x, tgt->y, AUDIO_EVT_HIT, 1u, 0u);
+                    push_audio_event(w, tgt->x, tgt->y, AUDIO_EVT_HIT, 1u, armor_bounce ? 2u : 0u);
                 }
             }
         }
 
-        if (u->xp < 60000u) u->xp = (uint16_t)(u->xp + 12u);
+        if (!random_suppressive && u->xp < 60000u) u->xp = (uint16_t)(u->xp + (stray_shot ? 4u : 12u));
         u->rank = unit_rank_from_xp(u->xp);
 
-        // Heavy shell splash (TANK r=2.5, ARTILLERY r=3.2): enemy splash, nearby buildings, props & ice cracking
+        // Heavy shell collateral blast (TANK r=2.5, ARTILLERY r=3.2): enemy blast dmg, nearby buildings, props, craters & ice
         if (wkind == 1u || wkind == 4u) {
             float sr = (wkind == 4u) ? 3.2f : 2.5f;
             float sr2 = sr * sr;
             float sp_supp = (wkind == 4u) ? 40.0f : 25.0f;
-            float sp_dmg  = (wkind == 4u) ? 35.0f : 0.0f;
+            float sp_dmg  = (wkind == 4u) ? 42.0f : 24.0f;
             float sp_mor  = (wkind == 4u) ? 10.0f : 5.0f;
 
             for (int ei = 0; ei < fac_cnt[enemy_f]; ei++) {
                 int k = fac_ids[enemy_f][ei];
-                if (k == best_e) continue;
+                if (!stray_shot && k == best_e) continue;
                 unit_t* near_e = &w->units[k];
                 if (!near_e->active || near_e->garrison_bldg >= 0) continue;
-                float sdx = near_e->x - tx_pos;
-                float sdy = near_e->y - ty_pos;
-                if (sdx * sdx + sdy * sdy <= sr2) {
+                float sdx = near_e->x - imp_x;
+                float sdy = near_e->y - imp_y;
+                float sd2 = sdx * sdx + sdy * sdy;
+                if (sd2 <= sr2) {
                     bool nv = unit_is_vehicle((unit_kind_t)near_e->kind);
                     int ntx = (int)floorf(near_e->x), nty = (int)floorf(near_e->y);
                     float cs = map_tile_cover_supp(m, ntx, nty, nv);
                     float cdmg = map_tile_cover_dmg(m, ntx, nty, nv, is_indirect);
-                    near_e->suppression += sp_supp * cs;
-                    near_e->morale -= sp_mor * cs;
+                    float fall = 1.0f - 0.55f * (sqrtf(sd2) / sr);
+                    if (fall < 0.35f) fall = 0.35f;
+                    near_e->suppression += sp_supp * cs * fall;
+                    near_e->morale -= sp_mor * cs * fall;
                     if (sp_dmg > 0.0f) {
-                        float sd = sp_dmg * cdmg;
+                        float sd = sp_dmg * r_bonus * cdmg * fall;
                         if (!nv && near_e->psych_state == PSYCH_PINNED) sd *= 0.72f;
                         near_e->hp -= sd;
                     }
@@ -1918,13 +2136,13 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 if (sb->faction == u->faction || (sb->occupant_count > 0u && sb->occupant_faction == u->faction)) continue;
                 float bcx = (float)sb->tx + (float)sb->w * 0.5f;
                 float bcy = (float)sb->ty + (float)sb->h * 0.5f;
-                float bdx = bcx - tx_pos, bdy = bcy - ty_pos;
+                float bdx = bcx - imp_x, bdy = bcy - imp_y;
                 if (bdx * bdx + bdy * bdy <= sr2) {
                     apply_building_hit(w, m, q, b, i, uk, dmg_inf, dmg_veh, supp_hit, mor_hit, 0.55f, -1, bdx, bdy);
                 }
             }
 
-            blast_props_and_ice(w, m, q, tx_pos, ty_pos, (wkind == 4u) ? 2.4f : 1.2f, (wkind == 4u) ? 65 : 35, i);
+            blast_props_and_ice(w, m, q, imp_x, imp_y, (wkind == 4u) ? 2.4f : 1.2f, (wkind == 4u) ? 65 : 35, i);
         }
     }
 
@@ -2039,6 +2257,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                         u->ammo_accum -= (float)want;
                         u->ammo = (uint16_t)(u->ammo + want);
                         o->cargo_ammo = (uint16_t)(o->cargo_ammo - want);
+                        if (want > 0u) push_audio_event(w, u->x, u->y, AUDIO_EVT_ACTION, 2u, 0u);
                     }
                 }
             }
@@ -2065,6 +2284,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     med->cargo_supply -= heal;
                     if (u->heal_fx_timer <= 0.0f) {
                         u->heal_fx_timer = 0.45f;
+                        push_audio_event(w, u->x, u->y, AUDIO_EVT_ACTION, 1u, 0u);
                         push_particle(w, (particle_t){
                             .x = u->x, .y = u->y, .z = 0.35f,
                             .vx = 0.0f, .vy = 0.0f, .vz = 0.7f,
@@ -2311,6 +2531,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             }
         }
 
+        uint8_t prev_psych = u->psych_state;
         if (u->state == UNIT_STATE_ROUTED) {
             u->psych_state = PSYCH_ROUTED;
         } else if (!is_veh && (u->suppression >= 40.0f || u->morale < 42.0f)) {
@@ -2319,6 +2540,9 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             u->psych_state = PSYCH_PINNED;
         } else {
             u->psych_state = PSYCH_STEADY;
+        }
+        if (prev_psych != PSYCH_PINNED && u->psych_state == PSYCH_PINNED) {
+            push_audio_event(w, u->x, u->y, AUDIO_EVT_PSYCH, 1u, 0u);
         }
 
         // Garrisoned units stay stationed inside their building
@@ -2337,10 +2561,11 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             int best_tx = -1, best_ty = -1;
             int best_bid = -1;
 
-            // Check nearby enterable buildings (r <= 2.5 tiles)
+            // Check nearby friendly or neutral enterable buildings (r <= 2.5 tiles; never auto-capture enemy buildings)
             for (int b = 0; b < m->building_count; b++) {
                 const building_t* bl = &m->buildings[b];
                 if (!bl->active) continue;
+                if (bl->faction != u->faction && bl->faction != (uint8_t)DEPOT_FACTION_NEUTRAL) continue;
                 if (bl->occupant_count >= bl->capacity) continue;
                 if (bl->occupant_count > 0u && bl->occupant_faction != u->faction) continue;
                 float bcx = (float)bl->tx + (float)bl->w * 0.5f;
@@ -2395,6 +2620,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 u->path_pending = false;
                 u->path_truncated = false;
                 u->path_fade = 0.6f;
+                push_audio_event(w, u->x, u->y, AUDIO_EVT_ACTION, 3u, 0u);
             } else if (best_tx >= 0) {
                 u->goal_tx = (int16_t)best_tx;
                 u->goal_ty = (int16_t)best_ty;
@@ -2408,6 +2634,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 u->path_pending = false;
                 u->path_truncated = false;
                 u->path_fade = 0.6f;
+                push_audio_event(w, u->x, u->y, AUDIO_EVT_ACTION, 3u, 0u);
             }
         }
 

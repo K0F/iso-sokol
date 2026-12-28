@@ -20,8 +20,13 @@ typedef struct {
     double last_fire_t[5];
     double last_gore_t;
     double last_wreck_t;
+    double last_bldg_hit_t;
     double last_psych_t;
     double last_collapse_t;
+    double last_reload_t;
+    double last_impact_t;
+    double last_blast_t;
+    double last_action_t;
     int last_weather_sent_kind;
     float last_weather_sent_int;
     uint64_t packets_sent;

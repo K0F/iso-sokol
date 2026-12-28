@@ -140,11 +140,15 @@ static sprite_id_t main_building_sprite_id(const building_t* b) {
     if (st < 0) st = 0;
     if (st > 2) st = 2;
     switch ((building_kind_t)b->kind) {
-        case BLDG_HOUSE:     return (sprite_id_t)(SPR_BLDG_HOUSE0_OK + ((int)(b->variant % 3u)) * 3 + st);
-        case BLDG_COTTAGE:   return (sprite_id_t)(SPR_BLDG_COTTAGE_OK + st);
-        case BLDG_BUNKER:    return (sprite_id_t)(SPR_BLDG_BUNKER_OK + st);
-        case BLDG_CANTEEN:   return (sprite_id_t)(SPR_BLDG_CANTEEN_OK + st);
-        case BLDG_WAREHOUSE: return (sprite_id_t)(SPR_BLDG_WAREHOUSE_OK + st);
+        case BLDG_HOUSE:        return (sprite_id_t)(SPR_BLDG_HOUSE0_OK + ((int)(b->variant % 3u)) * 3 + st);
+        case BLDG_COTTAGE:      return (sprite_id_t)(SPR_BLDG_COTTAGE_OK + st);
+        case BLDG_BUNKER:       return (sprite_id_t)(SPR_BLDG_BUNKER_OK + st);
+        case BLDG_CANTEEN:      return (sprite_id_t)(SPR_BLDG_CANTEEN_OK + st);
+        case BLDG_WAREHOUSE:    return (sprite_id_t)(SPR_BLDG_WAREHOUSE_OK + st);
+        case BLDG_CHURCH:       return (sprite_id_t)(SPR_BLDG_CHURCH_OK + st);
+        case BLDG_FACTORY:      return (sprite_id_t)(SPR_BLDG_FACTORY_OK + st);
+        case BLDG_BARN:         return (sprite_id_t)(SPR_BLDG_BARN_OK + st);
+        case BLDG_CORNER_BLOCK: return (sprite_id_t)(((b->variant & 1u) ? SPR_BLDG_CORNER1_OK : SPR_BLDG_CORNER0_OK) + st);
     }
     return SPR_BLDG_HOUSE0_OK;
 }
@@ -394,7 +398,8 @@ static void init(void) {
         .show_hud = true,
         .paused = false,
         .audio_enabled = (g_app->audio.enabled && g_app->audio.sock_fd >= 0),
-        .brush_mode = 0
+        .brush_mode = 0,
+        .sim_speed = 0.66f
     };
 
     // Select a mixed starter vanguard near the central bridge
@@ -441,7 +446,8 @@ static void frame(void) {
     if (g_app->keys[SAPP_KEYCODE_D] || g_app->keys[SAPP_KEYCODE_RIGHT]) g_app->view.cam_x += pan_speed;
 
     if (!g_app->view.paused) {
-        g_app->sim_accum += frame_sec;
+        double scaled_dt = frame_sec * (double)g_app->view.sim_speed;
+        g_app->sim_accum += scaled_dt;
         if (g_app->sim_accum > 0.1) g_app->sim_accum = 0.1;
         int substeps = 0;
         while (g_app->sim_accum >= (double)UNIT_FIXED_DT && substeps < 4) {
@@ -449,11 +455,11 @@ static void frame(void) {
             g_app->sim_accum -= (double)UNIT_FIXED_DT;
             substeps++;
         }
+        g_app->view.anim_time += (float)scaled_dt;
     }
 
     // Drain & spatialize SuperCollider OSC audio events once per frame
     double now_sec = stm_sec(stm_since(g_app->start_tick));
-    g_app->view.anim_time = (float)now_sec;
     osc_audio_emit_events(
         &g_app->audio, &g_app->world,
         g_app->view.cam_x, g_app->view.cam_y, g_app->view.zoom,
@@ -590,6 +596,17 @@ static void event(const sapp_event* ev) {
                     break;
                 case SAPP_KEYCODE_SPACE:
                     g_app->view.paused = !g_app->view.paused;
+                    break;
+                case SAPP_KEYCODE_LEFT_BRACKET:
+                    g_app->view.sim_speed -= 0.10f;
+                    if (g_app->view.sim_speed < 0.25f) g_app->view.sim_speed = 0.25f;
+                    break;
+                case SAPP_KEYCODE_RIGHT_BRACKET:
+                    g_app->view.sim_speed += 0.10f;
+                    if (g_app->view.sim_speed > 2.00f) g_app->view.sim_speed = 2.00f;
+                    break;
+                case SAPP_KEYCODE_0:
+                    g_app->view.sim_speed = 0.66f;
                     break;
                 case SAPP_KEYCODE_Q:
                     sapp_request_quit();

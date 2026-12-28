@@ -2785,6 +2785,212 @@ static void test_m3app_less_panic_prone_and_inplace_cover(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_m3app_ms_reload_frag_xp_and_collateral_shots(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. Unique per-unit millisecond reload times: 16 soldiers get varied ms reload_base_ms (>= 8 distinct)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    uint16_t seen_ms[16];
+    int distinct = 0;
+    for (int i = 0; i < 16; i++) {
+        int id = units_spawn(w, m, UNIT_SOLDIER, 0u, 4.5f + (float)(i % 4), 4.5f + (float)(i / 4));
+        ASSERT_TRUE(id >= 0);
+        uint16_t rms = w->units[id].reload_base_ms;
+        ASSERT_TRUE(rms >= 700u && rms <= 800u);
+        bool dup = false;
+        for (int j = 0; j < distinct; j++) {
+            if (seen_ms[j] == rms) { dup = true; break; }
+        }
+        if (!dup) seen_ms[distinct++] = rms;
+    }
+    ASSERT_TRUE(distinct >= 8);
+
+    // 2. Each frag grants XP (+60 inf / +110 veh) and immediately increases damage, precision & reload speed
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int killer = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 10.5f);
+    int victim = units_spawn(w, m, UNIT_SOLDIER, 1u, 13.5f, 10.5f);
+    ASSERT_TRUE(killer >= 0 && victim >= 0);
+    w->units[victim].ammo = 0u;
+    w->units[victim].hp = 5.0f;
+    float pwr0 = unit_damage_mult(&w->units[killer]);
+    float acc0 = unit_precision(&w->units[killer]);
+    uint16_t rel0 = unit_effective_reload_ms(&w->units[killer]);
+    for (int t = 0; t < 10 && w->units[victim].active; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[victim].active);
+    ASSERT_EQ_INT(w->units[killer].frags, 1);
+    ASSERT_TRUE(w->units[killer].xp >= 60u);
+    ASSERT_TRUE(unit_damage_mult(&w->units[killer]) > pwr0 + 0.10f);
+    ASSERT_TRUE(unit_precision(&w->units[killer]) > acc0 + 0.05f);
+    ASSERT_TRUE(unit_effective_reload_ms(&w->units[killer]) < rel0);
+
+    // Veteran (high XP + frags) deals strictly more direct damage per shot than 0-XP rookie
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int rookie = units_spawn(w, m, UNIT_SOLDIER, 0u, 8.5f, 8.5f);
+    int vet    = units_spawn(w, m, UNIT_SOLDIER, 0u, 8.5f, 16.5f);
+    int tg_r   = units_spawn(w, m, UNIT_SOLDIER, 1u, 11.5f, 8.5f);
+    int tg_v   = units_spawn(w, m, UNIT_SOLDIER, 1u, 11.5f, 16.5f);
+    ASSERT_TRUE(rookie >= 0 && vet >= 0 && tg_r >= 0 && tg_v >= 0);
+    w->units[tg_r].ammo = 0u; w->units[tg_v].ammo = 0u;
+    w->units[vet].xp = 400u; w->units[vet].frags = 5u; w->units[vet].rank = unit_rank_from_xp(400u);
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    float d_rookie = w->units[tg_r].hp_max - w->units[tg_r].hp;
+    float d_vet    = w->units[tg_v].hp_max - w->units[tg_v].hp;
+    ASSERT_TRUE(d_rookie > 0.0f && d_vet > d_rookie * 1.35f);
+
+    // 3. Collateral damage: tank HE shell splashes adjacent enemy bystander + damages neutral building + shreds props
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int nbldg = map_add_building(m, 16, 11, BLDG_HOUSE, DEPOT_FACTION_NEUTRAL, 0u);
+    m->prop_kind[9 * m->w + 16] = PROP_SANDBAGS;
+    m->prop_hp[9 * m->w + 16] = 25u;
+    int tk = units_spawn(w, m, UNIT_TANK, 0u, 10.5f, 10.5f);
+    int e_main = units_spawn(w, m, UNIT_SOLDIER, 1u, 16.5f, 10.5f);
+    int e_col  = units_spawn(w, m, UNIT_SOLDIER, 1u, 17.6f, 10.5f);
+    ASSERT_TRUE(tk >= 0 && e_main >= 0 && e_col >= 0);
+    w->units[e_main].ammo = 0u; w->units[e_col].ammo = 0u;
+    float nb_hp0 = m->buildings[nbldg].hp;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[e_col].hp < w->units[e_col].hp_max);  /* collateral blast wounded bystander! */
+    ASSERT_TRUE(m->buildings[nbldg].hp < nb_hp0);              /* collateral blast damaged neutral house! */
+    ASSERT_EQ_INT(m->prop_kind[9 * m->w + 16], PROP_NONE);     /* collateral blast shredded sandbags! */
+
+    // 4. Random / stray suppressive shots: suppressed MG behind wooden fence sprays wild rounds,
+    //    consuming ammo, scattering tracers & shredding nearby collateral props even without direct LOS
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_set_terrain(m, 13, 10, TERRAIN_ROCK); /* blocks direct LOS */
+    for (int y = 8; y <= 12; y++) {
+        m->prop_kind[y * m->w + 15] = PROP_FENCE;
+        m->prop_hp[y * m->w + 15] = 15u;
+    }
+    int mg = units_spawn(w, m, UNIT_MG, 0u, 10.5f, 10.5f);
+    int e_hid = units_spawn(w, m, UNIT_SOLDIER, 1u, 16.5f, 10.5f);
+    w->units[e_hid].ammo = 0u;
+    w->units[mg].suppression = 55.0f;
+    w->units[mg].stray_shot_cd = 0.0f;
+    uint16_t mg_ammo0 = w->units[mg].ammo;
+    for (int t = 0; t < 180; t++) {
+        w->units[mg].suppression = 55.0f;
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_TRUE(w->units[mg].ammo < mg_ammo0); /* fired random suppressive shots! */
+    ASSERT_TRUE(w->total_shots_fired >= 1u);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_m3app_full_fight_sonification_events(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. Firing -> reload sound event (AUDIO_EVT_RELOAD), flesh hit, frag psych chime, HE blast impact, prop shatter
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    m->prop_kind[10 * m->w + 15] = PROP_FENCE;
+    m->prop_hp[10 * m->w + 15] = 20u;
+    int tk = units_spawn(w, m, UNIT_TANK, 0u, 10.5f, 10.5f);
+    int s1 = units_spawn(w, m, UNIT_SOLDIER, 0u, 12.5f, 10.5f);
+    int e1 = units_spawn(w, m, UNIT_SOLDIER, 1u, 15.5f, 10.5f);
+    ASSERT_TRUE(tk >= 0 && s1 >= 0 && e1 >= 0);
+    w->units[e1].ammo = 0u;
+    w->units[s1].ammo = 1u; /* will trigger empty-mag dry click on reload! */
+    w->units[e1].hp = 68.0f; /* survives tk's 58 dmg so s1 gets its killing shot with last bullet */
+
+    bool saw_fire = false, saw_reload = false, saw_reload_empty = false;
+    bool saw_impact = false, saw_frag_psych = false, saw_hit = false;
+    for (int t = 0; t < 160; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        for (int i = 0; i < w->audio_event_count; i++) {
+            const audio_event_t* ev = &w->audio_events[i];
+            if (ev->kind == AUDIO_EVT_FIRE) saw_fire = true;
+            if (ev->kind == AUDIO_EVT_RELOAD) {
+                saw_reload = true;
+                if (ev->flag == 1u) saw_reload_empty = true;
+            }
+            if (ev->kind == AUDIO_EVT_IMPACT) saw_impact = true;
+            if (ev->kind == AUDIO_EVT_HIT) saw_hit = true;
+            if (ev->kind == AUDIO_EVT_PSYCH && ev->subtype == 2u) saw_frag_psych = true;
+        }
+        units_clear_audio_events(w);
+    }
+    ASSERT_TRUE(saw_fire);
+    ASSERT_TRUE(saw_reload);
+    ASSERT_TRUE(saw_reload_empty);
+    ASSERT_TRUE(saw_impact);
+    ASSERT_TRUE(saw_hit);
+    ASSERT_TRUE(saw_frag_psych);
+
+    // 2. Tactical action & psych events: pinned drop, cover scramble, garrison enter, medic heal, building hit
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_create_crater(m, 12, 10);
+    int bldg = map_add_building(m, 20, 10, BLDG_HOUSE, 0u, 0u);
+    int s_cov = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 10.5f);
+    int s_gar = units_spawn(w, m, UNIT_SOLDIER, 0u, 19.2f, 10.5f);
+    int med   = units_spawn(w, m, UNIT_MEDIC,   0u,  6.5f, 16.5f);
+    int wnd   = units_spawn(w, m, UNIT_SOLDIER, 0u,  7.5f, 16.5f);
+    ASSERT_TRUE(bldg >= 0 && s_cov >= 0 && s_gar >= 0 && med >= 0 && wnd >= 0);
+    w->units[s_cov].suppression = 55.0f;
+    w->units[wnd].hp = 50.0f;
+    w->units[s_gar].selected = true;
+    units_order_building_interact(w, m, astar, q, bldg);
+    w->units[s_gar].selected = false;
+
+    bool saw_pinned = false, saw_cover_act = false, saw_garrison_act = false, saw_heal_act = false;
+    for (int t = 0; t < 40; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        for (int i = 0; i < w->audio_event_count; i++) {
+            const audio_event_t* ev = &w->audio_events[i];
+            if (ev->kind == AUDIO_EVT_PSYCH && ev->subtype == 1u) saw_pinned = true;
+            if (ev->kind == AUDIO_EVT_ACTION && ev->subtype == 0u) saw_garrison_act = true;
+            if (ev->kind == AUDIO_EVT_ACTION && ev->subtype == 1u) saw_heal_act = true;
+            if (ev->kind == AUDIO_EVT_ACTION && ev->subtype == 3u) saw_cover_act = true;
+        }
+        units_clear_audio_events(w);
+    }
+    ASSERT_TRUE(saw_pinned);
+    ASSERT_TRUE(saw_cover_act);
+    ASSERT_TRUE(saw_garrison_act);
+    ASSERT_TRUE(saw_heal_act);
+
+    // 3. OSC audio emitter transmits packets for RELOAD, IMPACT & ACTION events without dropping
+    osc_audio_t oa;
+    osc_audio_init(&oa, "127.0.0.1", 57120u, false);
+    oa.enabled = true; /* dry-run packet counter without sending on real socket */
+    w->audio_event_count = 0;
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_RELOAD, 0u, 0u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_IMPACT, 2u, 0u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_ACTION, 0u, 0u };
+    iso_vec2_t cam = iso_world_to_screen(10.5f, 10.5f);
+    osc_audio_emit_events(&oa, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 1.0);
+    ASSERT_EQ_INT((int)oa.packets_sent, 3);
+    osc_audio_shutdown(&oa);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -2905,6 +3111,8 @@ int main(void) {
     RUN_TEST(test_m3ap_fix_map_init_continuity_los_and_bldg_range);
     RUN_TEST(test_m3app_new_buildings_props_and_debris_cover);
     RUN_TEST(test_m3app_less_panic_prone_and_inplace_cover);
+    RUN_TEST(test_m3app_ms_reload_frag_xp_and_collateral_shots);
+    RUN_TEST(test_m3app_full_fight_sonification_events);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

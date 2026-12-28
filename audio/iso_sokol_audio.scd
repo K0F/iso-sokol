@@ -3,8 +3,11 @@
 // Listens on UDP OSC port (default 57120) for:
 //   /iso/step     [int terrain, float pan, float amp, int isVehicle]
 //   /iso/fire     [int kind (0=rifle, 1=cannon, 2=mg, 3=sniper, 4=arty), float pan, float amp]
-//   /iso/hit      [int kind (0=flesh/gore, 1=armor/wreck), float pan, float amp, int isKill]
-//   /iso/psych    [int kind (0=routed), float pan, float amp]
+//   /iso/reload   [int wkind (0..4), float pan, float amp, int isEmpty]
+//   /iso/hit      [int kind (0=flesh/gore, 1=armor/wreck, 2=masonry), float pan, float amp, int flag (0=hit,1=kill,2=bounce)]
+//   /iso/impact   [int kind (0=ricochet/dirt, 1=prop shatter, 2=HE crater blast), float pan, float amp, int iceCrack]
+//   /iso/psych    [int kind (0=routed, 1=pinned, 2=frag/rankup), float pan, float amp, int flag]
+//   /iso/action   [int kind (0=garrison, 1=heal, 2=resupply, 3=cover scramble), float pan, float amp, int flag]
 //   /iso/collapse [int bldgKind, float pan, float amp]
 //   /iso/weather  [int weatherKind (0=clear, 1=rain, 2=fog, 3=storm), float intensity, int thunder]
 
@@ -144,14 +147,71 @@ s.waitForBoot({
         Out.ar(out, Pan2.ar(sig, pan));
     }).add;
 
-    // Armor hit clang / tank wreck explosion
-    SynthDef(\iso_wreck, { |out=0, pan=0, amp=0.45, isKill=0|
-        var dur = Select.kr(isKill > 0, [0.16, 0.85]);
+    // Armor hit clang / bounce ricochet ping / tank wreck explosion (flag: 0=pen, 1=kill, 2=bounce)
+    SynthDef(\iso_wreck, { |out=0, pan=0, amp=0.45, flag=0|
+        var idx = flag.clip(0, 2);
+        var dur = Select.kr(idx, [0.18, 0.88, 0.24]);
         var env = EnvGen.kr(Env.perc(0.002, dur, 1, -3), doneAction: 2);
-        var clang = Mix.fill(3, { Ringz.ar(Impulse.ar(0), Rand(520, 1850), 0.12) }) * 0.18;
-        var boom = LPF.ar(BrownNoise.ar(1.2) + WhiteNoise.ar(0.6), XLine.kr(2400, 140, dur)) * (0.4 + (isKill * 0.9));
-        var sub = SinOsc.ar(XLine.kr(110, 28, dur * 0.7)) * isKill * 0.8;
-        var sig = (clang + boom + sub).tanh * env * amp * 0.52;
+        var isKill = Select.kr(idx, [0, 1, 0]);
+        var isBounce = Select.kr(idx, [0, 0, 1]);
+        var clang = Mix.fill(3, { Ringz.ar(Impulse.ar(0), Rand(540, 1850), 0.12) }) * 0.20;
+        var ping = SinOsc.ar(XLine.kr(Rand(2400, 3400), Rand(1100, 1650), 0.20)) * isBounce * 0.42;
+        var boom = LPF.ar(BrownNoise.ar(1.2) + WhiteNoise.ar(0.6), XLine.kr(2400, 140, dur)) * (0.35 + (isKill * 0.95));
+        var sub = SinOsc.ar(XLine.kr(110, 28, dur * 0.7)) * isKill * 0.85;
+        var sig = (clang + ping + boom + sub).tanh * env * amp * 0.52;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Building brick/masonry/timber wall impact
+    SynthDef(\iso_bldg_hit, { |out=0, pan=0, amp=0.35|
+        var env = EnvGen.kr(Env.perc(0.002, 0.19, 1, -4), doneAction: 2);
+        var thud = SinOsc.ar(XLine.kr(Rand(160, 220), 62, 0.07)) * 0.65;
+        var brick = BPF.ar(Dust2.ar(65) + PinkNoise.ar(0.8), Rand(850, 1750), 0.42) * 1.1;
+        var sig = (thud + brick).tanh * env * amp * 0.34;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Mechanical weapon reloading: rifle bolt clack, tank breech clang, MG belt ratchet, sniper bolt, arty breech, dry-click
+    SynthDef(\iso_reload, { |out=0, wkind=0, pan=0, amp=0.30, isEmpty=0|
+        var wk = wkind.clip(0, 4);
+        var emp = isEmpty.clip(0, 1);
+        var dur = Select.kr(wk, [0.11, 0.28, 0.14, 0.15, 0.34]);
+        var baseF = Select.kr(wk, [1850, 460, 1380, 2150, 380]) * Rand(0.92, 1.08);
+        var env = EnvGen.kr(Env.perc(0.001, dur, 1, -4), doneAction: 2);
+        var c1 = Ringz.ar(Impulse.ar(0), baseF, 0.032) * 0.55;
+        var c2 = Ringz.ar(DelayN.ar(Impulse.ar(0), 0.12, Select.kr(wk, [0.042, 0.11, 0.055, 0.062, 0.13])), baseF * 1.28, 0.045) * (1 - emp) * 0.65;
+        var slide = BPF.ar(WhiteNoise.ar(0.6), baseF * 1.4, 0.25) * EnvGen.kr(Env.perc(0.005, dur * 0.65));
+        var dry = HPF.ar(Impulse.ar(0), 2200) * emp * 0.9;
+        var sig = (c1 + c2 + slide + dry).tanh * env * amp * 0.28;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Stray bullet ricochet / near-miss dirt kickup
+    SynthDef(\iso_ricochet, { |out=0, pan=0, amp=0.28|
+        var env = EnvGen.kr(Env.perc(0.001, 0.16, 1, -5), doneAction: 2);
+        var whiz = SinOsc.ar(XLine.kr(Rand(1800, 3400), Rand(520, 980), 0.14)) * 0.38;
+        var dirt = BPF.ar(WhiteNoise.ar(0.9), Rand(900, 1800), 0.5) * EnvGen.kr(Env.perc(0.001, 0.045));
+        var sig = (whiz + dirt).tanh * env * amp * 0.26;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Collateral prop destruction (splintering trees, fences, sandbags, walls)
+    SynthDef(\iso_debris_hit, { |out=0, pan=0, amp=0.34|
+        var env = EnvGen.kr(Env.perc(0.002, 0.22, 1, -4), doneAction: 2);
+        var snap = BPF.ar(WhiteNoise.ar(1.2), Rand(950, 2100), 0.35) * EnvGen.kr(Env.perc(0.001, 0.065));
+        var crunch = BPF.ar(Dust2.ar(55) + PinkNoise.ar(0.7), Rand(420, 1100), 0.5) * env;
+        var sig = (snap + crunch).tanh * env * amp * 0.34;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Heavy HE shell crater detonation + optional glacial river ice fracture
+    SynthDef(\iso_blast, { |out=0, pan=0, amp=0.52, iceCrack=0|
+        var ic = iceCrack.clip(0, 1);
+        var env = EnvGen.kr(Env.perc(0.003, 0.68, 1, -3), doneAction: 2);
+        var sub = SinOsc.ar(XLine.kr(Rand(98, 132), 26, 0.38)) * env * 1.15;
+        var dirt = LPF.ar(BrownNoise.ar(1.3) + PinkNoise.ar(0.7), XLine.kr(1900, 150, 0.52)) * env;
+        var ice = HPF.ar(Ringz.ar(Dust.ar(28) + Impulse.ar(0), Rand(1600, 3200), 0.09), 1200) * ic * 0.65;
+        var sig = (sub + dirt + ice).tanh * amp * 0.56;
         Out.ar(out, Pan2.ar(sig, pan));
     }).add;
 
@@ -165,10 +225,43 @@ s.waitForBoot({
         Out.ar(out, Pan2.ar(sig, pan));
     }).add;
 
-    // Subtle psychological break pulse
+    // Subtle psychological break pulse (0=routed) / pinned hit-the-dirt drop (1) / veteran frag-rank chime (2)
     SynthDef(\iso_rout, { |out=0, pan=0, amp=0.25|
         var env = EnvGen.kr(Env.perc(0.01, 0.26, 1, -3), doneAction: 2);
         var sig = LPF.ar(Pulse.ar(XLine.kr(280, 155, 0.24), 0.35), 750) * env * amp * 0.18;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    SynthDef(\iso_pinned, { |out=0, pan=0, amp=0.24|
+        var env = EnvGen.kr(Env.perc(0.004, 0.11, 1, -4), doneAction: 2);
+        var thud = LPF.ar(PinkNoise.ar(1.0), 420) * env;
+        var body = SinOsc.ar(XLine.kr(140, 62, 0.08)) * env * 0.6;
+        var sig = (thud + body) * amp * 0.25;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    SynthDef(\iso_vet_chime, { |out=0, pan=0, amp=0.22, rankUp=0|
+        var ru = rankUp.clip(0, 1);
+        var dur = Select.kr(ru, [0.14, 0.36]);
+        var env = EnvGen.kr(Env.perc(0.003, dur, 1, -4), doneAction: 2);
+        var f1 = Select.kr(ru, [660, 587]);
+        var f2 = Select.kr(ru, [990, 880]);
+        var tone = SinOsc.ar(f1) * 0.5 + (SinOsc.ar(f2) * EnvGen.kr(Env.perc(0.03, dur * 0.8)) * 0.45);
+        var sig = tone * env * amp * 0.16;
+        Out.ar(out, Pan2.ar(sig, pan));
+    }).add;
+
+    // Tactical actions: 0=garrison door/boots, 1=medic bandage, 2=ammo crate clink, 3=cover scramble
+    SynthDef(\iso_action, { |out=0, kind=0, pan=0, amp=0.26|
+        var k = kind.clip(0, 3);
+        var dur = Select.kr(k, [0.14, 0.18, 0.11, 0.10]);
+        var env = EnvGen.kr(Env.perc(0.003, dur, 1, -4), doneAction: 2);
+        var freq = Select.kr(k, [220, 1450, 1180, 680]) * Rand(0.92, 1.08);
+        var sig0 = LPF.ar(BrownNoise.ar(1.0), 320) + (SinOsc.ar(XLine.kr(150, 55, 0.08)) * 0.7);
+        var sig1 = BPF.ar(PinkNoise.ar(0.7), 1600, 0.35) + (SinOsc.ar(520) * 0.22);
+        var sig2 = Ringz.ar(Impulse.ar(0), freq, 0.06) * 0.45 + BPF.ar(WhiteNoise.ar(0.4), 1900, 0.3);
+        var sig3 = BPF.ar(PinkNoise.ar(1.1), freq, 0.45);
+        var sig = Select.ar(k, [sig0, sig1, sig2, sig3]).tanh * env * amp * 0.25;
         Out.ar(out, Pan2.ar(sig, pan));
     }).add;
 
@@ -198,17 +291,56 @@ s.waitForBoot({
         var kind = msg[1].asInteger;
         var pan = msg[2].asFloat;
         var amp = msg[3].asFloat;
-        var isKill = msg[4].asInteger;
-        Synth.head(s, if(kind > 0, \iso_wreck, \iso_gore), [
-            \out, masterBus, \pan, pan, \amp, amp, \isKill, isKill
-        ]);
+        var flag = msg[4].asInteger;
+        if(kind == 2, {
+            Synth.head(s, \iso_bldg_hit, [\out, masterBus, \pan, pan, \amp, amp]);
+        }, {
+            if(kind > 0, {
+                Synth.head(s, \iso_wreck, [\out, masterBus, \pan, pan, \amp, amp, \flag, flag]);
+            }, {
+                Synth.head(s, \iso_gore, [\out, masterBus, \pan, pan, \amp, amp, \isKill, flag]);
+            });
+        });
     }, '/iso/hit');
 
-    OSCdef(\isoPsych, { |msg|
+    OSCdef(\isoReload, { |msg|
+        var wk = msg[1].asInteger.clip(0, 4);
         var pan = msg[2].asFloat;
         var amp = msg[3].asFloat;
-        Synth.head(s, \iso_rout, [\out, masterBus, \pan, pan, \amp, amp]);
+        var emp = msg[4].asInteger;
+        Synth.head(s, \iso_reload, [\out, masterBus, \wkind, wk, \pan, pan, \amp, amp, \isEmpty, emp]);
+    }, '/iso/reload');
+
+    OSCdef(\isoImpact, { |msg|
+        var kind = msg[1].asInteger.clip(0, 2);
+        var pan = msg[2].asFloat;
+        var amp = msg[3].asFloat;
+        var ice = msg[4].asInteger;
+        if(kind == 2, {
+            Synth.head(s, \iso_blast, [\out, masterBus, \pan, pan, \amp, amp, \iceCrack, ice]);
+        }, {
+            Synth.head(s, if(kind == 1, \iso_debris_hit, \iso_ricochet), [\out, masterBus, \pan, pan, \amp, amp]);
+        });
+    }, '/iso/impact');
+
+    OSCdef(\isoPsych, { |msg|
+        var kind = msg[1].asInteger.clip(0, 2);
+        var pan = msg[2].asFloat;
+        var amp = msg[3].asFloat;
+        var flag = if(msg.size > 4, { msg[4].asInteger }, { 0 });
+        if(kind == 2, {
+            Synth.head(s, \iso_vet_chime, [\out, masterBus, \pan, pan, \amp, amp, \rankUp, flag]);
+        }, {
+            Synth.head(s, if(kind == 1, \iso_pinned, \iso_rout), [\out, masterBus, \pan, pan, \amp, amp]);
+        });
     }, '/iso/psych');
+
+    OSCdef(\isoAction, { |msg|
+        var kind = msg[1].asInteger.clip(0, 3);
+        var pan = msg[2].asFloat;
+        var amp = msg[3].asFloat;
+        Synth.head(s, \iso_action, [\out, masterBus, \kind, kind, \pan, pan, \amp, amp]);
+    }, '/iso/action');
 
     OSCdef(\isoCollapse, { |msg|
         var pan = msg[2].asFloat;

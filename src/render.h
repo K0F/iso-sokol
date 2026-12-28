@@ -40,6 +40,7 @@ typedef struct {
     bool drag_active;
     float drag_x0, drag_y0, drag_x1, drag_y1;
     float anim_time;
+    float sim_speed;
     float fps;
     float frame_ms;
     int visible_tiles;

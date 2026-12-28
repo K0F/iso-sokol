@@ -11,11 +11,20 @@
 (
 var masterBus, masterSynth, weatherSynth;
 
+if("SC_JACK_DEFAULT_OUTPUTS".getenv.isNil) {
+    "SC_JACK_DEFAULT_OUTPUTS".setenv("system");
+};
+if("SC_JACK_DEFAULT_INPUTS".getenv.isNil) {
+    "SC_JACK_DEFAULT_INPUTS".setenv("");
+};
+
 s.options.sampleRate = 48000;
 s.options.blockSize = 64;
+s.options.hardwareBufferSize = 1024;
 s.options.memSize = 65536;
 s.options.maxNodes = 1024;
 s.options.numOutputBusChannels = 2;
+s.options.numInputBusChannels = 0;
 
 s.waitForBoot({
     masterBus = Bus.audio(s, 2);
@@ -30,9 +39,10 @@ s.waitForBoot({
 
     // Continuous somber wind / rain / blizzard ambient bed (smooth Lag.kr transitions)
     SynthDef(\iso_weather, { |out=0, wkind=0, intensity=0.18|
+        var wk = wkind.clip(0, 3);
         var amp = Lag.kr(intensity.clip(0, 1), 1.2);
-        var rainMix = Lag.kr((wkind == 1) + (wkind == 3), 1.2).clip(0, 1);
-        var stormMix = Lag.kr((wkind == 3), 1.2).clip(0, 1);
+        var rainMix = Lag.kr(Select.kr(wk, [0, 1, 0, 1]), 1.2);
+        var stormMix = Lag.kr(Select.kr(wk, [0, 0, 0, 1]), 1.2);
         var windLfo = LFNoise1.kr(0.18).range(160, 420) + (stormMix * 240);
         var wind = BPF.ar(PinkNoise.ar([0.45, 0.45]), windLfo, 0.35) * (0.20 + (stormMix * 0.45));
         var drone = LPF.ar(BrownNoise.ar([0.35, 0.35]), 110) * 0.25;

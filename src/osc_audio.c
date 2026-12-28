@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -218,6 +219,10 @@ bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path) {
     if (pid < 0) return false;
     if (pid == 0) {
         (void)setpgid(0, 0);
+        (void)mkdir("/tmp/iso_sokol_sc_cfg", 0755);
+        setenv("XDG_CONFIG_HOME", "/tmp/iso_sokol_sc_cfg", 1);
+        setenv("SC_JACK_DEFAULT_OUTPUTS", "system", 1);
+        setenv("SC_JACK_DEFAULT_INPUTS", "", 1);
         setenv("PIPEWIRE_LATENCY", "1024/48000", 1);
         setenv("QT_QPA_PLATFORM", "offscreen", 1);
 

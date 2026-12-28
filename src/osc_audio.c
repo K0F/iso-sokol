@@ -444,6 +444,7 @@ void osc_audio_emit_events(
                 break;
 
             case AUDIO_EVT_WEATHER:
+            case AUDIO_EVT_AIR:
                 break;
         }
         if (len > 0u) osc_send_packet(a, pkt, len);

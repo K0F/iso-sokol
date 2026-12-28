@@ -2981,9 +2981,9 @@ static void test_m3app_full_fight_sonification_events(void) {
     osc_audio_init(&oa, "127.0.0.1", 57120u, false);
     oa.enabled = true; /* dry-run packet counter without sending on real socket */
     w->audio_event_count = 0;
-    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_RELOAD, 0u, 0u };
-    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_IMPACT, 2u, 0u };
-    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_ACTION, 0u, 0u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_RELOAD, 0u, 0u, 128u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_IMPACT, 2u, 0u, 128u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_ACTION, 0u, 0u, 128u };
     iso_vec2_t cam = iso_world_to_screen(10.5f, 10.5f);
     osc_audio_emit_events(&oa, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 1.0);
     ASSERT_EQ_INT((int)oa.packets_sent, 3);
@@ -3075,11 +3075,11 @@ static void test_m3app_fix_scrap_double_dip_psych_throttle_and_ai_pinned(void) {
     oa.enabled = true;
     iso_vec2_t cam = iso_world_to_screen(10.5f, 10.5f);
     w->audio_event_count = 0;
-    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_PSYCH, 1u, 0u };
-    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_PSYCH, 2u, 0u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_PSYCH, 1u, 0u, 128u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_PSYCH, 2u, 0u, 128u };
     osc_audio_emit_events(&oa, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 1.00);
     w->audio_event_count = 0;
-    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_PSYCH, 0u, 0u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_PSYCH, 0u, 0u, 128u };
     osc_audio_emit_events(&oa, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 1.05);
     ASSERT_EQ_INT((int)oa.packets_sent, 3);
     osc_audio_shutdown(&oa);
@@ -3213,6 +3213,157 @@ static void test_m3b1_combined_arms_and_recon_drone(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_m3b1_fog_of_war_pov_ai_and_airstrikes(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. 3-state Fog of War (0=UNEXPLORED -> 2=VISIBLE -> 1=EXPLORED), ridge blocking vs flying drone
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 4; y <= 28; y++) map_set_height(m, 14, y, 2u);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->fog_enabled = true;
+    int sol = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 16.5f);
+    ASSERT_TRUE(sol >= 0);
+    units_update_fog(w, m);
+    ASSERT_EQ_INT(units_tile_fog(w, 0u, 10, 16), FOG_VISIBLE);
+    ASSERT_EQ_INT(units_tile_fog(w, 0u, 26, 16), FOG_UNEXPLORED);
+    ASSERT_EQ_INT(units_tile_fog(w, 0u, 16, 16), FOG_UNEXPLORED); /* h=2 ridge blocks ground soldier */
+
+    // Move soldier away beyond 7.0 vision range -> previous tile transitions VISIBLE (2) -> EXPLORED (1)
+    w->units[sol].x = 1.5f;
+    units_update_fog(w, m);
+    ASSERT_EQ_INT(units_tile_fog(w, 0u, 10, 16), FOG_EXPLORED);
+
+    // Flying drone sees right over the h=2 ridge and unlocks indirect artillery fire under FOW!
+    int art = units_spawn(w, m, UNIT_ARTILLERY, 0u, 5.5f, 16.5f);
+    int esol = units_spawn(w, m, UNIT_SOLDIER, 1u, 17.5f, 16.5f);
+    ASSERT_TRUE(art >= 0 && esol >= 0);
+    w->units[esol].ammo = 0u;
+    units_update_fog(w, m);
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(w->units[esol].hp, 100.0f, 1e-3); /* unseen behind FOW -> artillery cannot blind-fire */
+
+    int drn = units_spawn(w, m, UNIT_DRONE, 0u, 11.5f, 16.5f);
+    ASSERT_TRUE(drn >= 0);
+    units_update_fog(w, m);
+    ASSERT_EQ_INT(units_tile_fog(w, 0u, 17, 16), FOG_VISIBLE); /* drone sees over ridge! */
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[esol].hp < 100.0f); /* artillery fires now that drone spotted target! */
+
+    // 2. Honest Enemy POV AI: red does NOT attack unseen blue behind FOW until red drone spots blue
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->fog_enabled = true;
+    w->ai_enabled = true;
+    w->ai_attack_timer = 0.02f;
+    int b_hid = units_spawn(w, m, UNIT_SOLDIER, 0u, 4.5f, 16.5f);
+    int r_atk = units_spawn(w, m, UNIT_SOLDIER, 1u, 26.5f, 16.5f);
+    ASSERT_TRUE(b_hid >= 0 && r_atk >= 0);
+    units_update_fog(w, m);
+    for (int t = 0; t < 15; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[r_atk].state, UNIT_STATE_IDLE); /* unseen blue -> red AI stays honest */
+
+    int r_drn = units_spawn(w, m, UNIT_DRONE, 1u, 12.5f, 16.5f);
+    ASSERT_TRUE(r_drn >= 0);
+    w->ai_attack_timer = 0.02f;
+    units_update_fog(w, m);
+    for (int t = 0; t < 15; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[r_atk].state, UNIT_STATE_MOVING); /* spotted by red drone -> red AI attacks! */
+
+    // 3. Close Air Support: rejects UNEXPLORED under FOW, succeeds on explored/visible, drops 4 bombs,
+    //    damages enemies & buildings, carves craters, emits AUDIO_EVT_AIR, and cleans up after flyover
+    map_init(m, 40, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->fog_enabled = true;
+    int b_sc = units_spawn(w, m, UNIT_DRONE, 0u, 18.5f, 16.5f);
+    int e_cl = units_spawn(w, m, UNIT_SOLDIER, 1u, 20.5f, 16.5f);
+    int e_bl = map_add_building(m, 22, 16, BLDG_HOUSE, 1u, 0u);
+    ASSERT_TRUE(b_sc >= 0 && e_cl >= 0 && e_bl >= 0);
+    w->units[e_cl].ammo = 0u;
+    units_update_fog(w, m);
+    ASSERT_TRUE(!units_call_airstrike(w, m, 0u, 37.5f, 3.5f)); /* UNEXPLORED rejected! */
+    ASSERT_TRUE(units_call_airstrike(w, m, 0u, 20.5f, 16.5f)); /* VISIBLE accepted! */
+    ASSERT_TRUE(!units_call_airstrike(w, m, 0u, 20.5f, 16.5f)); /* cooldown enforced! */
+    ASSERT_TRUE(w->air_cd[0] > 20.0f);
+
+    bool saw_air_evt = false;
+    float bl_hp0 = m->buildings[e_bl].hp;
+    for (int t = 0; t < 360; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        for (int i = 0; i < w->audio_event_count; i++) {
+            if (w->audio_events[i].kind == AUDIO_EVT_AIR) saw_air_evt = true;
+        }
+        units_clear_audio_events(w);
+    }
+    ASSERT_TRUE(saw_air_evt);
+    ASSERT_TRUE(!w->units[e_cl].active || w->units[e_cl].hp < 100.0f);
+    ASSERT_TRUE(!m->buildings[e_bl].active || m->buildings[e_bl].hp < bl_hp0);
+    int active_air = 0;
+    for (int a = 0; a < MAX_AIRSTRIKES; a++) if (w->airstrikes[a].active) active_air++;
+    ASSERT_EQ_INT(active_air, 0); /* aircraft cleanly exited map */
+
+    // 4. Autonomous mutual aid, anti-drone targeting priority, high-ground/cover seeking & damage-altered intensity
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    // Anti-drone priority: MG prioritizes enemy scouting drone over closer enemy soldier
+    int mg = units_spawn(w, m, UNIT_MG, 0u, 10.5f, 10.5f);
+    int e_gr = units_spawn(w, m, UNIT_SOLDIER, 1u, 13.5f, 10.5f);
+    int e_dr = units_spawn(w, m, UNIT_DRONE,   1u, 15.5f, 10.5f);
+    ASSERT_TRUE(mg >= 0 && e_gr >= 0 && e_dr >= 0);
+    w->units[e_gr].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[e_dr].hp < w->units[e_dr].hp_max); /* MG shot enemy scouting drone first! */
+
+    // Auto-supply truck helps low-ammo teammate automatically
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int trk = units_spawn(w, m, UNIT_SUPPLY,  0u, 6.5f, 10.5f);
+    int dry = units_spawn(w, m, UNIT_SOLDIER, 0u, 12.5f, 10.5f);
+    ASSERT_TRUE(trk >= 0 && dry >= 0);
+    w->units[dry].ammo = 2u;
+    for (int t = 0; t < 180; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[trk].x > 8.0f); /* supply truck moved autonomously to help dry teammate! */
+
+    // Damage-altered audio intensity: heavy AT hit intensity strictly > rifle bounce intensity
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int rf = units_spawn(w, m, UNIT_SOLDIER, 0u, 8.5f, 8.5f);
+    int h1 = units_spawn(w, m, UNIT_HEAVY_TANK, 1u, 11.5f, 8.5f);
+    w->units[h1].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    uint8_t bounce_int = 0u;
+    for (int i = 0; i < w->audio_event_count; i++) {
+        if (w->audio_events[i].kind == AUDIO_EVT_HIT) bounce_int = w->audio_events[i].intensity;
+    }
+    units_init(w);
+    int at2 = units_spawn(w, m, UNIT_AT, 0u, 8.5f, 8.5f);
+    int h2  = units_spawn(w, m, UNIT_HEAVY_TANK, 1u, 11.5f, 8.5f);
+    ASSERT_TRUE(rf >= 0 && h1 >= 0 && at2 >= 0 && h2 >= 0);
+    w->units[h2].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    uint8_t pen_int = 0u;
+    for (int i = 0; i < w->audio_event_count; i++) {
+        if (w->audio_events[i].kind == AUDIO_EVT_HIT) pen_int = w->audio_events[i].intensity;
+    }
+    ASSERT_TRUE(bounce_int > 0u && pen_int > bounce_int + 80u);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -3337,6 +3488,7 @@ int main(void) {
     RUN_TEST(test_m3app_full_fight_sonification_events);
     RUN_TEST(test_m3app_fix_scrap_double_dip_psych_throttle_and_ai_pinned);
     RUN_TEST(test_m3b1_combined_arms_and_recon_drone);
+    RUN_TEST(test_m3b1_fog_of_war_pov_ai_and_airstrikes);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

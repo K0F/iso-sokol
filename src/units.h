@@ -15,6 +15,11 @@
 #define UNIT_MAX_PARTICLES 1024
 #define UNIT_MAX_AUDIO_EVENTS 128
 
+#define FOG_UNEXPLORED 0u
+#define FOG_EXPLORED   1u
+#define FOG_VISIBLE    2u
+#define MAX_AIRSTRIKES 8
+
 typedef enum {
     UNIT_SOLDIER = 0,
     UNIT_TANK = 1,
@@ -75,7 +80,8 @@ typedef enum {
     AUDIO_EVT_WEATHER = 5,
     AUDIO_EVT_RELOAD = 6,
     AUDIO_EVT_IMPACT = 7,
-    AUDIO_EVT_ACTION = 8
+    AUDIO_EVT_ACTION = 8,
+    AUDIO_EVT_AIR = 9
 } audio_evt_kind_t;
 
 typedef enum {
@@ -128,10 +134,25 @@ typedef struct {
 
 typedef struct {
     float wx, wy;
-    uint8_t kind;    /* audio_evt_kind_t */
-    uint8_t subtype; /* terrain for STEP, weapon for FIRE/HIT, bldg for COLLAPSE, weather for WEATHER */
-    uint8_t flag;    /* is_vehicle for STEP, is_kill for HIT, thunder for WEATHER */
+    uint8_t kind;      /* audio_evt_kind_t */
+    uint8_t subtype;   /* terrain for STEP, weapon for FIRE/HIT, bldg for COLLAPSE, weather for WEATHER, faction for AIR */
+    uint8_t flag;      /* is_vehicle for STEP, is_kill/bounce for HIT, thunder for WEATHER, flyover for AIR */
+    uint8_t intensity; /* 0 or 128 = 1.0x nominal; 36..255 damage-altered amplitude scale */
 } audio_event_t;
+
+typedef struct {
+    float x, y;
+    float vx, vy;
+    float target_x, target_y;
+    float warning_timer;
+    float bomb_cd;
+    float drop_x[4];
+    float drop_y[4];
+    uint8_t faction;
+    uint8_t bombs_left;
+    bool active;
+    bool flyover_sound_sent;
+} airstrike_t;
 
 typedef struct {
     float x, y;
@@ -206,6 +227,19 @@ typedef struct {
     weather_state_t weather;
     bool ai_enabled;
     float ai_attack_timer;
+    bool ai_has_contact;
+    float ai_contact_x;
+    float ai_contact_y;
+    float ai_recon_timer;
+
+    uint8_t fog[2][MAP_MAX_CELLS];
+    int fog_w;
+    int fog_h;
+    bool fog_enabled;
+    float fog_timer;
+
+    airstrike_t airstrikes[MAX_AIRSTRIKES];
+    float air_cd[2];
 
     uint32_t fx_rng;
     uint64_t total_astar_queries;
@@ -253,6 +287,9 @@ void units_cycle_temperature(unit_world_t* w, map_t* m);
 
 void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, float dt);
 void units_clear_audio_events(unit_world_t* w);
+void units_update_fog(unit_world_t* w, const map_t* m);
+uint8_t units_tile_fog(const unit_world_t* w, uint8_t faction, int tx, int ty);
+bool units_call_airstrike(unit_world_t* w, const map_t* m, uint8_t faction, float tx, float ty);
 
 void units_debug_fire_selected(unit_world_t* w);
 void units_debug_wound_selected(unit_world_t* w, path_queue_t* q, float damage);

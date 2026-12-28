@@ -15,7 +15,7 @@ endif
 SOKOL_INCS := -I$(SOKOL) -I$(SOKOL)/util
 APP_LIBS := $(GL_LIBS) -lX11 -lXi -lXcursor -ldl -lm -lpthread
 
-CORE_SRCS := src/map.c src/astar.c src/units.c src/atlas.c
+CORE_SRCS := src/map.c src/astar.c src/units.c src/atlas.c src/osc_audio.c
 CORE_HDRS := $(wildcard src/*.h)
 APP_SRCS := $(CORE_SRCS) src/render.c src/main.c
 
@@ -42,7 +42,10 @@ bench: bench_engine
 run: iso-sokol
 	./iso-sokol
 
+audio:
+	PIPEWIRE_LATENCY=1024/48000 pw-jack sclang audio/iso_sokol_audio.scd
+
 clean:
 	rm -f iso-sokol test_engine bench_engine *.o
 
-.PHONY: all shader test bench run clean
+.PHONY: all shader test bench run audio clean

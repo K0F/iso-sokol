@@ -13,6 +13,7 @@
 #include "astar.h"
 #include "units.h"
 #include "atlas.h"
+#include "osc_audio.h"
 
 #ifndef BENCH_MODE
 static int g_tests_run = 0;
@@ -1314,6 +1315,57 @@ static void test_motion_line_fadeout(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+static void test_osc_packet_encoding_and_throttle(void) {
+    uint8_t buf[128];
+    size_t len = osc_encode_iffi(buf, sizeof(buf), "/iso/step", 2, -0.5f, 0.75f, 1);
+    // "/iso/step\0" = 10 -> padded 12; ",iffi\0" = 6 -> padded 8; 4x4 bytes = 16 -> total 36
+    ASSERT_EQ_INT(len, 36);
+    ASSERT_EQ_INT(len % 4, 0);
+    ASSERT_EQ_INT(memcmp(buf, "/iso/step\0\0\0", 12), 0);
+    ASSERT_EQ_INT(memcmp(buf + 12, ",iffi\0\0\0", 8), 0);
+    // Big-endian int32(2) at offset 20
+    ASSERT_EQ_INT(buf[20], 0); ASSERT_EQ_INT(buf[21], 0);
+    ASSERT_EQ_INT(buf[22], 0); ASSERT_EQ_INT(buf[23], 2);
+    // Big-endian float32(-0.5f == 0xBF000000) at offset 24
+    ASSERT_EQ_INT(buf[24], 0xBF); ASSERT_EQ_INT(buf[25], 0x00);
+    ASSERT_EQ_INT(buf[26], 0x00); ASSERT_EQ_INT(buf[27], 0x00);
+    // Big-endian int32(1) at offset 32
+    ASSERT_EQ_INT(buf[35], 1);
+
+    // Test /iso/fire encoding (,iff)
+    size_t flen = osc_encode_iff(buf, sizeof(buf), "/iso/fire", 1, 0.0f, 1.0f);
+    ASSERT_EQ_INT(flen, 32); // 12 + 8 + 12
+    ASSERT_EQ_INT(flen % 4, 0);
+
+    // Test burst rate-limiting with disabled socket (no network traffic, pure throttle & drain test)
+    osc_audio_t audio;
+    osc_audio_init(&audio, "127.0.0.1", 57120, false);
+    audio.enabled = true; // exercise rate-limiter logic with sock_fd == -1 (dry count mode)
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(w != NULL);
+    units_init(w);
+    // Fill 60 simultaneous footstep events right at camera center (64,64)
+    for (int i = 0; i < 60; i++) {
+        w->audio_events[w->audio_event_count++] = (audio_event_t){
+            .wx = 64.0f, .wy = 64.0f, .kind = AUDIO_EVT_STEP, .subtype = TERRAIN_GRASS, .flag = 0u
+        };
+    }
+    iso_vec2_t cam = iso_world_to_screen(64.0f, 64.0f);
+    osc_audio_emit_events(&audio, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 10.0);
+    ASSERT_EQ_INT(w->audio_event_count, 0);
+    // Rate limiter must collapse 60 simultaneous steps at identical timestamp to 1 packet
+    ASSERT_EQ_INT(audio.packets_sent, 1);
+
+    // Off-screen distant event must be attenuated/skipped
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 2.0f, .wy = 2.0f, .kind = AUDIO_EVT_STEP, .subtype = TERRAIN_GRASS, .flag = 0u
+    };
+    osc_audio_emit_events(&audio, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 11.0);
+    ASSERT_EQ_INT(audio.packets_sent, 1);
+
+    osc_audio_shutdown(&audio);
+    free(w);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -1412,6 +1464,7 @@ int main(void) {
     RUN_TEST(test_psychology_pinning_death_shock_and_aura);
     RUN_TEST(test_tracks_and_animated_gore_pools);
     RUN_TEST(test_motion_line_fadeout);
+    RUN_TEST(test_osc_packet_encoding_and_throttle);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

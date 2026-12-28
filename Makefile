@@ -15,7 +15,7 @@ endif
 SOKOL_INCS := -I$(SOKOL) -I$(SOKOL)/util
 APP_LIBS := $(GL_LIBS) -lX11 -lXi -lXcursor -ldl -lm -lpthread
 
-CORE_SRCS := src/map.c src/astar.c
+CORE_SRCS := src/map.c src/astar.c src/units.c
 APP_SRCS := $(CORE_SRCS) src/render.c src/main.c
 
 all: iso-sokol

@@ -6,10 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <time.h>
+
 #include "iso.h"
 #include "map.h"
 #include "astar.h"
+#include "units.h"
 
+#ifndef BENCH_MODE
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
 
@@ -442,7 +446,383 @@ static void test_path_queue_dedup_and_priority(void) {
     free(q);
 }
 
+static void test_tactical_attributes_and_speed(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 16, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // Injury thresholds and rank thresholds
+    unit_t probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.hp_max = 100.0f;
+    probe.hp = 66.0f; ASSERT_EQ_INT(unit_injury_level(&probe), INJURY_NONE);
+    probe.hp = 65.0f; ASSERT_EQ_INT(unit_injury_level(&probe), INJURY_LIGHT);
+    probe.hp = 30.0f; ASSERT_EQ_INT(unit_injury_level(&probe), INJURY_LIGHT);
+    probe.hp = 29.0f; ASSERT_EQ_INT(unit_injury_level(&probe), INJURY_HEAVY);
+    ASSERT_EQ_INT(unit_rank_from_xp(0), 0);
+    ASSERT_EQ_INT(unit_rank_from_xp(99), 0);
+    ASSERT_EQ_INT(unit_rank_from_xp(100), 1);
+    ASSERT_EQ_INT(unit_rank_from_xp(300), 2);
+    ASSERT_EQ_INT(unit_rank_from_xp(700), 3);
+
+    // Compare speed: healthy vs lightly wounded vs heavily wounded vs zero supply vs elite
+    int u_healthy = units_spawn(w, m, UNIT_SOLDIER, 0, 2.5f, 2.5f);
+    int u_light   = units_spawn(w, m, UNIT_SOLDIER, 0, 2.5f, 5.5f);
+    int u_heavy   = units_spawn(w, m, UNIT_SOLDIER, 0, 2.5f, 8.5f);
+    int u_nosup   = units_spawn(w, m, UNIT_SOLDIER, 0, 2.5f, 11.5f);
+    int u_elite   = units_spawn(w, m, UNIT_SOLDIER, 0, 2.5f, 14.5f);
+    ASSERT_TRUE(u_healthy >= 0 && u_elite >= 0);
+
+    w->units[u_light].hp = 50.0f;
+    w->units[u_heavy].hp = 20.0f;
+    w->units[u_nosup].supply = 0.0f;
+    w->units[u_elite].xp = 800;
+    w->units[u_elite].rank = unit_rank_from_xp(800);
+
+    int ids[5] = { u_healthy, u_light, u_heavy, u_nosup, u_elite };
+    int ys[5]  = { 2, 5, 8, 11, 14 };
+    for (int i = 0; i < 5; i++) {
+        w->units[ids[i]].selected = true;
+        units_order_move(w, m, astar, q, 25, ys[i]);
+        w->units[ids[i]].selected = false;
+    }
+
+    float nosup_morale0 = w->units[u_nosup].morale;
+    for (int t = 0; t < 120; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+
+    ASSERT_TRUE(w->units[u_elite].x > w->units[u_healthy].x);
+    ASSERT_TRUE(w->units[u_healthy].x > w->units[u_light].x);
+    ASSERT_TRUE(w->units[u_light].x > w->units[u_heavy].x);
+    ASSERT_TRUE(w->units[u_healthy].x > w->units[u_nosup].x);
+    ASSERT_TRUE(w->units[u_nosup].morale < nosup_morale0);
+
+    // Fire debug: consumes ammo without underflow, increments XP and rank
+    w->units[u_healthy].selected = true;
+    uint16_t ammo0 = w->units[u_healthy].ammo;
+    for (int i = 0; i < 40; i++) units_debug_fire_selected(w);
+    ASSERT_EQ_INT(w->units[u_healthy].ammo, 0);
+    ASSERT_TRUE(ammo0 > 0);
+    ASSERT_TRUE(w->units[u_healthy].xp >= 100);
+    ASSERT_TRUE(w->units[u_healthy].rank >= 1);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_faction_depot_and_supply_isolation(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 20, TERRAIN_GRASS);
+    map_add_depot(m, 8, 10, 0u);  // friendly depot
+    map_add_depot(m, 22, 10, 1u); // enemy depot
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // Faction-0 soldier next to enemy depot (21.5, 10.5)
+    int s = units_spawn(w, m, UNIT_SOLDIER, 0, 21.0f, 10.5f);
+    ASSERT_TRUE(s >= 0);
+    w->units[s].supply = 30.0f;
+    w->units[s].ammo = 5;
+    w->units[s].hp = 50.0f;
+    w->units[s].morale = 60.0f;
+
+    // Tick 60 steps near enemy depot: MUST NOT resupply or heal from enemy depot
+    for (int t = 0; t < 60; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(w->units[s].supply, 30.0f, 1e-3);
+    ASSERT_EQ_INT(w->units[s].ammo, 5);
+    ASSERT_NEAR(w->units[s].hp, 50.0f, 1e-3);
+
+    // Enemy supply truck adjacent MUST NOT resupply faction-0 soldier
+    int enemy_truck = units_spawn(w, m, UNIT_SUPPLY, 1, 21.0f, 11.5f);
+    ASSERT_TRUE(enemy_truck >= 0);
+    for (int t = 0; t < 60; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(w->units[s].supply, 30.0f, 1e-3);
+    ASSERT_EQ_INT(w->units[s].ammo, 5);
+
+    // Suppress morale below 20 -> must ROUT to friendly depot (8, 10), not enemy depot (22, 10)
+    w->units[s].selected = true;
+    units_debug_suppress_selected(w, -50.0f);
+    ASSERT_TRUE(w->units[s].morale < 20.0f);
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[s].state, UNIT_STATE_ROUTED);
+    ASSERT_EQ_INT(w->units[s].goal_tx, 8);
+    ASSERT_EQ_INT(w->units[s].goal_ty, 10);
+
+    // Simulate until soldier reaches friendly depot, heals, resupplies, and recovers morale >= 45
+    for (int t = 0; t < 1800; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(fabsf(w->units[s].x - 8.5f) < 3.2f);
+    ASSERT_TRUE(w->units[s].morale >= 45.0f);
+    ASSERT_TRUE(w->units[s].state != UNIT_STATE_ROUTED);
+    ASSERT_TRUE(w->units[s].supply > 80.0f);
+    ASSERT_TRUE(w->units[s].ammo > 20);
+    ASSERT_TRUE(w->units[s].hp > 80.0f);
+
+    // Friendly mobile supply truck transfers cargo_supply & cargo_ammo away from depot
+    int s2 = units_spawn(w, m, UNIT_SOLDIER, 0, 15.0f, 3.5f);
+    int truck = units_spawn(w, m, UNIT_SUPPLY, 0, 16.0f, 3.5f);
+    ASSERT_TRUE(s2 >= 0 && truck >= 0);
+    w->units[s2].supply = 20.0f;
+    w->units[s2].ammo = 2;
+    float cargo_s0 = w->units[truck].cargo_supply;
+    uint16_t cargo_a0 = w->units[truck].cargo_ammo;
+    for (int t = 0; t < 120; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[s2].supply > 40.0f);
+    ASSERT_TRUE(w->units[s2].ammo > 10);
+    ASSERT_TRUE(w->units[truck].cargo_supply < cargo_s0);
+    ASSERT_TRUE(w->units[truck].cargo_ammo < cargo_a0);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_unit_downed_cleanup(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 24, 24, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    int u = units_spawn(w, m, UNIT_SOLDIER, 0, 3.5f, 3.5f);
+    ASSERT_TRUE(u >= 0);
+    w->units[u].selected = true;
+    units_order_move(w, m, astar, q, 20, 20);
+    ASSERT_EQ_INT(q->count, 1);
+
+    units_debug_wound_selected(w, q, 150.0f);
+    ASSERT_TRUE(!w->units[u].active);
+    ASSERT_TRUE(!w->units[u].selected);
+    ASSERT_EQ_INT(q->count, 0);
+    ASSERT_EQ_INT(w->active_count, 0);
+
+    for (int t = 0; t < 10; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_unit_truncated_path_continuation(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    // 256x256 narrow serpentine corridor forcing >256 smoothed turns
+    map_init(m, 256, 256, TERRAIN_GRASS);
+    for (int y = 1; y < 255; y += 2) {
+        int gap_x = ((y / 2) % 2 == 0) ? 254 : 1;
+        for (int x = 0; x < 256; x++) {
+            if (x != gap_x) map_set_terrain(m, x, y, TERRAIN_ROCK);
+        }
+    }
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    int u = units_spawn(w, m, UNIT_TANK, 0, 1.5f, 0.5f);
+    ASSERT_TRUE(u >= 0);
+    w->units[u].selected = true;
+    units_order_move(w, m, astar, q, 1, 254);
+
+    // Process initial path (may take several ticks due to expansion budget)
+    for (int t = 0; t < 20; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        if (!w->units[u].path_pending && w->units[u].wp_count > 0) break;
+    }
+    ASSERT_TRUE(w->units[u].path_truncated);
+    ASSERT_EQ_INT(w->units[u].wp_count, ASTAR_MAX_WAYPOINTS);
+
+    // Teleport unit near the end of its first 256-wp segment and verify automatic re-enqueue!
+    uint16_t near_end = (uint16_t)(w->units[u].wp_count - 3);
+    w->units[u].wp_idx = near_end;
+    w->units[u].x = w->units[u].wps[near_end].x;
+    w->units[u].y = w->units[u].wps[near_end].y;
+    uint64_t queries_before = w->total_astar_queries;
+
+    for (int t = 0; t < 15; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_TRUE(w->total_astar_queries > queries_before);
+    ASSERT_TRUE(w->units[u].state == UNIT_STATE_MOVING);
+    ASSERT_TRUE(w->units[u].y > 120.0f);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_live_obstacle_repath_and_pushout(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 24, 24, TERRAIN_GRASS);
+    // Vertical river at x=12 with two bridges at y=6 and y=18
+    for (int y = 0; y < 24; y++) {
+        if (y != 6 && y != 18) map_set_terrain(m, 12, y, TERRAIN_WATER);
+    }
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    int u = units_spawn(w, m, UNIT_TANK, 0, 5.5f, 6.5f);
+    ASSERT_TRUE(u >= 0);
+    w->units[u].selected = true;
+    units_order_move(w, m, astar, q, 19, 6);
+    for (int t = 0; t < 20; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    uint64_t q_before = w->total_astar_queries;
+
+    // Block the y=6 bridge with rock while unit is approaching it
+    map_set_terrain(m, 12, 6, TERRAIN_ROCK);
+    for (int t = 0; t < 10; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->total_astar_queries > q_before);
+
+    // Simulate enough ticks to detour around via y=18 bridge
+    for (int t = 0; t < 1200; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[u].x > 14.0f);
+    ASSERT_TRUE(map_is_passable(m, (int)floorf(w->units[u].x), (int)floorf(w->units[u].y)));
+
+    // Paint rock directly on top of unit -> pushout to passable ground without NaN
+    int utx = (int)floorf(w->units[u].x);
+    int uty = (int)floorf(w->units[u].y);
+    map_set_terrain(m, utx, uty, TERRAIN_ROCK);
+    for (int t = 0; t < 5; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(isfinite(w->units[u].x) && isfinite(w->units[u].y));
+    ASSERT_TRUE(map_is_passable(m, (int)floorf(w->units[u].x), (int)floorf(w->units[u].y)));
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_500_unit_simulation_stability(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_generate_demo(m, 128, 128, 42u);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    units_spawn_demo_army(w, m, 500, 1337u);
+    ASSERT_EQ_INT(w->active_count, 500);
+
+    units_order_all_cross_map(w, m, astar, q);
+
+    double d_init = 0.0;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (!w->units[i].active) continue;
+        float dx = ((float)w->units[i].goal_tx + 0.5f) - w->units[i].x;
+        float dy = ((float)w->units[i].goal_ty + 0.5f) - w->units[i].y;
+        d_init += sqrt((double)dx * dx + (double)dy * dy);
+    }
+
+    for (int t = 0; t < 600; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+
+    double d_end = 0.0;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (!w->units[i].active) continue;
+        const unit_t* u = &w->units[i];
+        ASSERT_TRUE(isfinite(u->x) && isfinite(u->y) && isfinite(u->vx) && isfinite(u->vy));
+        ASSERT_TRUE(u->x >= 0.0f && u->x < (float)m->w);
+        ASSERT_TRUE(u->y >= 0.0f && u->y < (float)m->h);
+        ASSERT_TRUE(map_is_passable(m, (int)floorf(u->x), (int)floorf(u->y)));
+        float dx = ((float)u->goal_tx + 0.5f) - u->x;
+        float dy = ((float)u->goal_ty + 0.5f) - u->y;
+        d_end += sqrt((double)dx * dx + (double)dy * dy);
+    }
+    ASSERT_TRUE(d_end < d_init * 0.82);
+
+    free(w); free(q); free(astar); free(m);
+}
+#endif
+
+#ifdef BENCH_MODE
+static double now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+static int cmp_double(const void* a, const void* b) {
+    double da = *(const double*)a, db = *(const double*)b;
+    return (da > db) - (da < db);
+}
+
+static void run_benchmarks(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    astar_wp_t wps[ASTAR_MAX_WAYPOINTS];
+
+    const int sizes[2] = { 128, 256 };
+    for (int si = 0; si < 2; si++) {
+        int sz = sizes[si];
+        map_generate_demo(m, sz, sz, 42u);
+        astar_ctx_init(astar);
+        double times[200];
+        uint32_t rng = 99991u;
+        uint64_t total_exp = 0;
+        for (int i = 0; i < 200; i++) {
+            rng = rng * 1664525u + 1013904223u; int sx = (int)(rng % (uint32_t)sz);
+            rng = rng * 1664525u + 1013904223u; int sy = (int)(rng % (uint32_t)sz);
+            rng = rng * 1664525u + 1013904223u; int gx = (int)(rng % (uint32_t)sz);
+            rng = rng * 1664525u + 1013904223u; int gy = (int)(rng % (uint32_t)sz);
+            double t0 = now_us();
+            astar_result_t r = astar_find_path(astar, m, sx, sy, gx, gy, ASTAR_MODE_PARTIAL, true, wps, ASTAR_MAX_WAYPOINTS);
+            times[i] = now_us() - t0;
+            total_exp += r.expansions;
+        }
+        qsort(times, 200, sizeof(double), cmp_double);
+        double sum = 0.0;
+        for (int i = 0; i < 200; i++) sum += times[i];
+        printf("BENCH A* %dx%d (200 queries): avg=%.1f us, p50=%.1f us, p99=%.1f us, avg_exp=%.0f\n",
+               sz, sz, sum / 200.0, times[100], times[198], (double)total_exp / 200.0);
+    }
+
+    map_generate_demo(m, 128, 128, 42u);
+    const int counts[2] = { 500, 1000 };
+    for (int ci = 0; ci < 2; ci++) {
+        astar_ctx_init(astar);
+        path_queue_init(q);
+        units_init(w);
+        units_spawn_demo_army(w, m, counts[ci], 777u);
+        units_order_all_cross_map(w, m, astar, q);
+        double t0 = now_us();
+        for (int t = 0; t < 120; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        double elapsed_ms = (now_us() - t0) * 1e-3;
+        printf("BENCH SIM %d units (120 ticks incl. budgeted A*): avg=%.3f ms/tick\n",
+               counts[ci], elapsed_ms / 120.0);
+    }
+
+    free(w); free(q); free(astar); free(m);
+}
+#endif
+
 int main(void) {
+#ifdef BENCH_MODE
+    run_benchmarks();
+    return 0;
+#else
     RUN_TEST(test_iso_roundtrip_and_bounds);
     RUN_TEST(test_map_terrain_and_depots);
     RUN_TEST(test_astar_optimality_and_weights);
@@ -453,6 +833,13 @@ int main(void) {
     RUN_TEST(test_astar_long_path_truncation);
     RUN_TEST(test_bfs_mixed_slots);
     RUN_TEST(test_path_queue_dedup_and_priority);
+    RUN_TEST(test_tactical_attributes_and_speed);
+    RUN_TEST(test_faction_depot_and_supply_isolation);
+    RUN_TEST(test_unit_downed_cleanup);
+    RUN_TEST(test_unit_truncated_path_continuation);
+    RUN_TEST(test_live_obstacle_repath_and_pushout);
+    RUN_TEST(test_500_unit_simulation_stability);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
+#endif
 }

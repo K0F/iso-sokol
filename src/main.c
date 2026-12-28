@@ -3,6 +3,7 @@
 #endif
 
 #include <math.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -60,14 +61,30 @@ typedef struct {
     int smoke_frames;
     int rendered_frames;
     bool smoke_march;
+    bool smoke_freeze;
     bool cli_no_audio;
     int slog_errors;
+    double last_weather_sync_sec;
 } app_state_t;
 
 static app_state_t* g_app = NULL;
 static int g_cli_smoke_frames = 0;
 static bool g_cli_smoke_march = false;
+static bool g_cli_smoke_freeze = false;
 static bool g_cli_no_audio = false;
+static bool g_atexit_registered = false;
+static volatile sig_atomic_t g_sig_quit = 0;
+
+static void handle_term_signal(int sig) {
+    (void)sig;
+    g_sig_quit = 1;
+}
+
+static void atexit_audio_cleanup(void) {
+    if (g_app) {
+        osc_audio_shutdown(&g_app->audio);
+    }
+}
 
 static void app_log_func(
     const char* tag, uint32_t log_level, uint32_t log_item_id,
@@ -117,15 +134,42 @@ static void pulse_selected_path_fade(unit_t* u) {
     }
 }
 
+static int pick_building_at_screen(float sx, float sy) {
+    iso_vec2_t iso = screen_to_iso(sx, sy);
+    iso_vec2_t wp = iso_screen_to_world(iso.x, iso.y);
+    int tx = (int)floorf(wp.x);
+    int ty = (int)floorf(wp.y);
+    if (map_in_bounds(&g_app->map, tx, ty)) {
+        int bid = (int)g_app->map.bldg_at[ty * g_app->map.w + tx];
+        if (bid >= 0 && bid < g_app->map.building_count && g_app->map.buildings[bid].active) {
+            return bid;
+        }
+    }
+    // Tall Vinohrady facades extend upward in screen space: check tile footprint below click
+    static const float k_y_probes[2] = { 10.0f, 20.0f };
+    for (int k = 0; k < 2; k++) {
+        iso_vec2_t wp2 = iso_screen_to_world(iso.x, iso.y + k_y_probes[k]);
+        int tx2 = (int)floorf(wp2.x);
+        int ty2 = (int)floorf(wp2.y);
+        if (map_in_bounds(&g_app->map, tx2, ty2)) {
+            int bid = (int)g_app->map.bldg_at[ty2 * g_app->map.w + tx2];
+            if (bid >= 0 && bid < g_app->map.building_count && g_app->map.buildings[bid].active) {
+                return bid;
+            }
+        }
+    }
+    return -1;
+}
+
 static int pick_friendly_unit(float sx, float sy) {
     int best_id = -1;
     float best_depth = -1e30f;
 
     for (int i = 0; i < MAX_UNITS; i++) {
         const unit_t* u = &g_app->world.units[i];
-        if (!u->active || u->faction != 0u) continue;
+        if (!u->active || u->faction != 0u || u->garrison_bldg >= 0) continue;
         iso_vec2_t sp = world_to_screen_px(u->x, u->y);
-        float base_r = (u->kind == UNIT_SOLDIER) ? 6.0f : 14.0f;
+        float base_r = unit_is_vehicle((unit_kind_t)u->kind) ? 14.0f : 6.0f;
         float hit_r = base_r * g_app->view.zoom * 0.7f;
         if (hit_r < 12.0f) hit_r = 12.0f;
         float dx = sx - sp.x;
@@ -147,7 +191,7 @@ static void select_same_visible_kind(uint8_t kind, bool additive) {
     float vp_h = (float)sapp_height();
     for (int i = 0; i < MAX_UNITS; i++) {
         unit_t* u = &g_app->world.units[i];
-        if (!u->active || u->faction != 0u || u->kind != kind) continue;
+        if (!u->active || u->faction != 0u || u->garrison_bldg >= 0 || u->kind != kind) continue;
         iso_vec2_t sp = world_to_screen_px(u->x, u->y);
         if (sp.x >= 0.0f && sp.x <= vp_w && sp.y >= 0.0f && sp.y <= vp_h) {
             u->selected = true;
@@ -159,6 +203,25 @@ static void select_same_visible_kind(uint8_t kind, bool additive) {
 static void handle_lmb_click(float sx, float sy, bool additive) {
     uint64_t now = stm_now();
     int hit_id = pick_friendly_unit(sx, sy);
+
+    if (hit_id < 0) {
+        int bid = pick_building_at_screen(sx, sy);
+        if (bid >= 0) {
+            const building_t* b = &g_app->map.buildings[bid];
+            if (b->active && b->occupant_count > 0u && b->occupant_faction == 0u) {
+                if (!additive) clear_selection();
+                for (int i = 0; i < MAX_UNITS; i++) {
+                    unit_t* u = &g_app->world.units[i];
+                    if (u->active && u->faction == 0u && u->garrison_bldg == (int8_t)bid) {
+                        u->selected = true;
+                    }
+                }
+                g_app->last_click_unit_id = -1;
+                g_app->last_click_tick = 0u;
+                return;
+            }
+        }
+    }
 
     double dt_click = (g_app->last_click_tick != 0u) ? stm_sec(stm_diff(now, g_app->last_click_tick)) : 99.0;
     float cdx = sx - g_app->last_click_x;
@@ -192,7 +255,7 @@ static void select_box(float x0, float y0, float x1, float y1, bool additive) {
 
     for (int i = 0; i < MAX_UNITS; i++) {
         unit_t* u = &g_app->world.units[i];
-        if (!u->active || u->faction != 0u) continue;
+        if (!u->active || u->faction != 0u || u->garrison_bldg >= 0) continue;
         iso_vec2_t sp = world_to_screen_px(u->x, u->y);
         if (sp.x >= x0 && sp.x <= x1 && sp.y >= y0 && sp.y <= y1) {
             u->selected = true;
@@ -221,8 +284,20 @@ static void init(void) {
     }
     g_app->smoke_frames = g_cli_smoke_frames;
     g_app->smoke_march = g_cli_smoke_march;
+    g_app->smoke_freeze = g_cli_smoke_freeze;
     g_app->cli_no_audio = g_cli_no_audio;
     g_app->last_click_unit_id = -1;
+    g_app->last_weather_sync_sec = -10.0;
+
+    if (!g_atexit_registered) {
+        atexit(atexit_audio_cleanup);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handle_term_signal;
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        g_atexit_registered = true;
+    }
 
     stm_setup();
     g_app->start_tick = stm_now();
@@ -238,11 +313,23 @@ static void init(void) {
     }
     bool audio_on = !g_app->cli_no_audio && (g_app->smoke_frames <= 0);
     osc_audio_init(&g_app->audio, "127.0.0.1", osc_port, audio_on);
+    if (audio_on) {
+        (void)osc_audio_launch_sc(&g_app->audio, "audio/iso_sokol_audio.scd");
+    }
 
     map_generate_demo(&g_app->map, 128, 128, 42u);
     astar_ctx_init(&g_app->astar);
     path_queue_init(&g_app->queue);
     units_spawn_demo_army(&g_app->world, &g_app->map, 300, 1337u);
+    if (g_app->smoke_freeze) {
+        g_app->world.weather.auto_weather = false;
+        g_app->world.weather.auto_temp = false;
+        g_app->world.weather.manual_temp_step = 3u;
+        g_app->world.weather.kind = (uint8_t)WEATHER_STORM;
+        g_app->map.temperature_c = -12.0f;
+        g_app->map.freeze_level = 1.0f;
+        g_app->map.generation++;
+    }
     atlas_generate(&g_app->atlas);
     render_init(&g_app->render, &g_app->atlas);
 
@@ -280,6 +367,10 @@ static void init(void) {
 
 static void frame(void) {
     if (!g_app) return;
+    if (g_sig_quit) {
+        sapp_request_quit();
+        return;
+    }
 
     double frame_sec = stm_sec(stm_laptime(&g_app->last_tick));
     if (frame_sec > 0.1) frame_sec = 0.1;
@@ -313,21 +404,36 @@ static void frame(void) {
 
     // Drain & spatialize SuperCollider OSC audio events once per frame
     double now_sec = stm_sec(stm_since(g_app->start_tick));
+    g_app->view.anim_time = (float)now_sec;
     osc_audio_emit_events(
         &g_app->audio, &g_app->world,
         g_app->view.cam_x, g_app->view.cam_y, g_app->view.zoom,
         (float)sapp_width(), (float)sapp_height(), now_sec);
 
+    if (g_app->audio.enabled) {
+        int wk = (int)g_app->world.weather.kind;
+        if (wk != g_app->audio.last_weather_sent_kind ||
+            (now_sec - g_app->last_weather_sync_sec) >= 2.0) {
+            float inten = (wk == WEATHER_CLEAR) ? 0.18f
+                        : ((wk == WEATHER_FOG) ? 0.35f
+                        : ((wk == WEATHER_RAIN) ? 0.65f : 1.0f));
+            osc_audio_send_weather(&g_app->audio, wk, inten, 0);
+            g_app->last_weather_sync_sec = now_sec;
+        }
+    }
+
     render_frame(&g_app->render, &g_app->map, &g_app->world, &g_app->queue, &g_app->atlas, &g_app->view);
 
     g_app->rendered_frames++;
     if (g_app->smoke_frames > 0 && g_app->rendered_frames >= g_app->smoke_frames) {
-        printf("SMOKE OK frames=%d units=%d shots=%llu kia=%llu decals=%d fx=%d vis_tiles=%d avg_astar_us=%.1f slog_errors=%d\n",
+        printf("SMOKE OK frames=%d units=%d shots=%llu kia=%llu decals=%d fx=%d vis_tiles=%d avg_astar_us=%.1f wth=%s temp=%.0fC freeze=%.2f slog_errors=%d\n",
             g_app->rendered_frames, g_app->world.active_count,
             (unsigned long long)g_app->world.total_shots_fired,
             (unsigned long long)g_app->world.total_casualties,
             g_app->world.decal_count, g_app->world.particle_count,
-            g_app->view.visible_tiles, g_app->world.avg_astar_us, g_app->slog_errors);
+            g_app->view.visible_tiles, g_app->world.avg_astar_us,
+            units_weather_name(&g_app->world, &g_app->map),
+            g_app->map.temperature_c, g_app->map.freeze_level, g_app->slog_errors);
         fflush(stdout);
         sapp_request_quit();
     }
@@ -393,16 +499,37 @@ static void event(const sapp_event* ev) {
                 case SAPP_KEYCODE_M:
                     g_app->view.brush_mode = (g_app->view.brush_mode == 3) ? 0 : 3;
                     break;
+                case SAPP_KEYCODE_L:
+                    g_app->view.brush_mode = (g_app->view.brush_mode == 4) ? 0 : 4;
+                    break;
+                case SAPP_KEYCODE_N:
+                    g_app->view.brush_mode = (g_app->view.brush_mode == 5) ? 0 : 5;
+                    break;
+                case SAPP_KEYCODE_O:
+                    units_cycle_weather(&g_app->world);
+                    break;
+                case SAPP_KEYCODE_Z:
+                    units_cycle_temperature(&g_app->world, &g_app->map);
+                    break;
+                case SAPP_KEYCODE_K:
+                    units_eject_garrison_selected(&g_app->world, &g_app->map);
+                    break;
                 case SAPP_KEYCODE_E:
                     g_app->view.show_enemy_ranges = !g_app->view.show_enemy_ranges;
                     break;
                 case SAPP_KEYCODE_P:
                     g_app->view.path_mode = (g_app->view.path_mode + 1) % 3;
                     break;
-                case SAPP_KEYCODE_U:
-                    osc_audio_set_enabled(&g_app->audio, !g_app->audio.enabled);
+                case SAPP_KEYCODE_U: {
+                    bool want = !g_app->audio.enabled;
+                    osc_audio_set_enabled(&g_app->audio, want);
+                    if (g_app->audio.enabled && !g_app->cli_no_audio && g_app->smoke_frames <= 0) {
+                        (void)osc_audio_launch_sc(&g_app->audio, "audio/iso_sokol_audio.scd");
+                    }
+                    g_app->last_weather_sync_sec = -10.0;
                     g_app->view.audio_enabled = (g_app->audio.enabled && g_app->audio.sock_fd >= 0);
                     break;
+                }
                 case SAPP_KEYCODE_G:
                     g_app->view.show_grid = !g_app->view.show_grid;
                     break;
@@ -446,8 +573,12 @@ static void event(const sapp_event* ev) {
                             ? TERRAIN_GRASS : TERRAIN_ROCK;
                     } else if (g_app->view.brush_mode == 2) {
                         g_app->active_paint_terrain = TERRAIN_ROAD;
-                    } else {
+                    } else if (g_app->view.brush_mode == 3) {
                         g_app->active_paint_terrain = TERRAIN_MUD;
+                    } else if (g_app->view.brush_mode == 4) {
+                        g_app->active_paint_terrain = TERRAIN_FOREST;
+                    } else {
+                        g_app->active_paint_terrain = TERRAIN_TRENCH;
                     }
                     paint_at_screen(ev->mouse_x, ev->mouse_y, g_app->active_paint_terrain);
                 } else {
@@ -462,11 +593,16 @@ static void event(const sapp_event* ev) {
                 if (g_app->view.brush_mode != 0) {
                     paint_at_screen(ev->mouse_x, ev->mouse_y, TERRAIN_GRASS);
                 } else {
-                    iso_vec2_t iso = screen_to_iso(ev->mouse_x, ev->mouse_y);
-                    iso_vec2_t wp = iso_screen_to_world(iso.x, iso.y);
-                    int tx = (int)floorf(wp.x);
-                    int ty = (int)floorf(wp.y);
-                    units_order_move(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, tx, ty);
+                    int bid = pick_building_at_screen(ev->mouse_x, ev->mouse_y);
+                    if (bid >= 0) {
+                        units_order_building_interact(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, bid);
+                    } else {
+                        iso_vec2_t iso = screen_to_iso(ev->mouse_x, ev->mouse_y);
+                        iso_vec2_t wp = iso_screen_to_world(iso.x, iso.y);
+                        int tx = (int)floorf(wp.x);
+                        int ty = (int)floorf(wp.y);
+                        units_order_move(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, tx, ty);
+                    }
                 }
             }
             break;
@@ -554,6 +690,8 @@ sapp_desc sokol_main(int argc, char* argv[]) {
             g_cli_smoke_frames = atoi(argv[i] + 15);
         } else if (strcmp(argv[i], "--smoke-march") == 0) {
             g_cli_smoke_march = true;
+        } else if (strcmp(argv[i], "--smoke-freeze") == 0) {
+            g_cli_smoke_freeze = true;
         } else if (strcmp(argv[i], "--no-audio") == 0) {
             g_cli_no_audio = true;
         }

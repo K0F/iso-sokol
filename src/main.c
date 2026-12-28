@@ -53,6 +53,7 @@ typedef struct {
     float mouse_x, mouse_y;
     float mmb_last_x, mmb_last_y;
     terrain_t active_paint_terrain;
+    int last_elev_tx, last_elev_ty;
 
     uint64_t last_click_tick;
     float last_click_x, last_click_y;
@@ -108,7 +109,7 @@ static iso_vec2_t screen_to_iso(float sx, float sy) {
 static iso_vec2_t world_to_screen_px(float wx, float wy) {
     float vp_w = (float)sapp_width();
     float vp_h = (float)sapp_height();
-    iso_vec2_t iso = iso_world_to_screen(wx, wy);
+    iso_vec2_t iso = iso_world_to_screen_h(wx, wy, map_get_height_at(&g_app->map, wx, wy));
     return (iso_vec2_t){
         .x = (iso.x - g_app->view.cam_x) * g_app->view.zoom + vp_w * 0.5f,
         .y = (iso.y - g_app->view.cam_y) * g_app->view.zoom + vp_h * 0.5f
@@ -159,7 +160,7 @@ static int pick_building_at_screen(float sx, float sy) {
         if (!bl->active) continue;
         float cx = (float)bl->tx + (float)bl->w * 0.5f;
         float cy = (float)bl->ty + (float)bl->h * 0.5f;
-        iso_vec2_t p = iso_world_to_screen(cx, cy);
+        iso_vec2_t p = iso_world_to_screen_h(cx, cy, (float)map_get_height(&g_app->map, bl->tx, bl->ty));
         const sprite_rect_t* sr = &g_app->atlas.rects[main_building_sprite_id(bl)];
         float x0 = p.x - sr->pivot_x;
         float y0 = p.y - sr->pivot_y;
@@ -175,8 +176,9 @@ static int pick_building_at_screen(float sx, float sy) {
     }
     if (best_bid >= 0) return best_bid;
 
-    // 2. Fallback: direct ground footprint tile check
-    iso_vec2_t wp = iso_screen_to_world(iso.x, iso.y);
+    // 2. Fallback: elevated ground footprint tile check
+    iso_vec2_t wp = { 0 };
+    (void)map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wp);
     int tx = (int)floorf(wp.x);
     int ty = (int)floorf(wp.y);
     if (map_in_bounds(&g_app->map, tx, ty)) {
@@ -294,12 +296,30 @@ static void select_box(float x0, float y0, float x1, float y1, bool additive) {
 
 static void paint_at_screen(float sx, float sy, terrain_t t) {
     iso_vec2_t iso = screen_to_iso(sx, sy);
-    iso_vec2_t wpos = iso_screen_to_world(iso.x, iso.y);
+    iso_vec2_t wpos = { 0 };
+    if (!map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wpos)) return;
     int tx = (int)floorf(wpos.x);
     int ty = (int)floorf(wpos.y);
     if (map_in_bounds(&g_app->map, tx, ty)) {
         map_set_terrain(&g_app->map, tx, ty, t);
     }
+}
+
+static void paint_elev_at_screen(float sx, float sy, int delta) {
+    iso_vec2_t iso = screen_to_iso(sx, sy);
+    iso_vec2_t wpos = { 0 };
+    if (!map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wpos)) return;
+    int tx = (int)floorf(wpos.x);
+    int ty = (int)floorf(wpos.y);
+    if (!map_in_bounds(&g_app->map, tx, ty)) return;
+    if (tx == g_app->last_elev_tx && ty == g_app->last_elev_ty) return;
+    g_app->last_elev_tx = tx;
+    g_app->last_elev_ty = ty;
+    int cur = (int)map_get_height(&g_app->map, tx, ty);
+    int nxt = cur + delta;
+    if (nxt < 0) nxt = 0;
+    if (nxt > (int)MAP_MAX_HEIGHT) nxt = (int)MAP_MAX_HEIGHT;
+    map_set_height(&g_app->map, tx, ty, (uint8_t)nxt);
 }
 
 static void init(void) {
@@ -315,6 +335,8 @@ static void init(void) {
     g_app->cli_no_audio = g_cli_no_audio;
     g_app->last_click_unit_id = -1;
     g_app->last_weather_sync_sec = -10.0;
+    g_app->last_elev_tx = -1;
+    g_app->last_elev_ty = -1;
 
     if (!g_atexit_registered) {
         atexit(atexit_audio_cleanup);
@@ -361,7 +383,7 @@ static void init(void) {
     render_init(&g_app->render, &g_app->atlas);
 
     // Frame central bridge, west vanguard, and red east defensive line with shooting ranges
-    iso_vec2_t focus = iso_world_to_screen(58.0f, 64.0f);
+    iso_vec2_t focus = iso_world_to_screen_h(58.0f, 64.0f, map_get_height_at(&g_app->map, 58.0f, 64.0f));
     g_app->view = (render_view_t){
         .cam_x = focus.x,
         .cam_y = focus.y,
@@ -532,6 +554,9 @@ static void event(const sapp_event* ev) {
                 case SAPP_KEYCODE_N:
                     g_app->view.brush_mode = (g_app->view.brush_mode == 5) ? 0 : 5;
                     break;
+                case SAPP_KEYCODE_Y:
+                    g_app->view.brush_mode = (g_app->view.brush_mode == 6) ? 0 : 6;
+                    break;
                 case SAPP_KEYCODE_O:
                     units_cycle_weather(&g_app->world);
                     break;
@@ -591,9 +616,14 @@ static void event(const sapp_event* ev) {
                 g_app->mmb_last_y = ev->mouse_y;
             } else if (ev->mouse_button == SAPP_MOUSEBUTTON_LEFT) {
                 g_app->lmb_down = true;
-                if (g_app->view.brush_mode != 0) {
+                g_app->last_elev_tx = -1;
+                g_app->last_elev_ty = -1;
+                if (g_app->view.brush_mode == 6) {
+                    paint_elev_at_screen(ev->mouse_x, ev->mouse_y, +1);
+                } else if (g_app->view.brush_mode != 0) {
                     iso_vec2_t iso = screen_to_iso(ev->mouse_x, ev->mouse_y);
-                    iso_vec2_t wp = iso_screen_to_world(iso.x, iso.y);
+                    iso_vec2_t wp = { 0 };
+                    (void)map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wp);
                     int tx = (int)floorf(wp.x), ty = (int)floorf(wp.y);
                     if (g_app->view.brush_mode == 1) {
                         g_app->active_paint_terrain = (map_get_terrain(&g_app->map, tx, ty) == TERRAIN_ROCK)
@@ -617,7 +647,11 @@ static void event(const sapp_event* ev) {
                 }
             } else if (ev->mouse_button == SAPP_MOUSEBUTTON_RIGHT) {
                 g_app->rmb_down = true;
-                if (g_app->view.brush_mode != 0) {
+                g_app->last_elev_tx = -1;
+                g_app->last_elev_ty = -1;
+                if (g_app->view.brush_mode == 6) {
+                    paint_elev_at_screen(ev->mouse_x, ev->mouse_y, -1);
+                } else if (g_app->view.brush_mode != 0) {
                     paint_at_screen(ev->mouse_x, ev->mouse_y, TERRAIN_GRASS);
                 } else {
                     int bid = pick_building_at_screen(ev->mouse_x, ev->mouse_y);
@@ -625,7 +659,8 @@ static void event(const sapp_event* ev) {
                         units_order_building_interact(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, bid);
                     } else {
                         iso_vec2_t iso = screen_to_iso(ev->mouse_x, ev->mouse_y);
-                        iso_vec2_t wp = iso_screen_to_world(iso.x, iso.y);
+                        iso_vec2_t wp = { 0 };
+                        (void)map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wp);
                         int tx = (int)floorf(wp.x);
                         int ty = (int)floorf(wp.y);
                         units_order_move(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, tx, ty);
@@ -668,7 +703,9 @@ static void event(const sapp_event* ev) {
                 g_app->mmb_last_y = ev->mouse_y;
             }
             if (g_app->lmb_down) {
-                if (g_app->view.brush_mode != 0) {
+                if (g_app->view.brush_mode == 6) {
+                    paint_elev_at_screen(ev->mouse_x, ev->mouse_y, +1);
+                } else if (g_app->view.brush_mode != 0) {
                     paint_at_screen(ev->mouse_x, ev->mouse_y, g_app->active_paint_terrain);
                 } else if (g_app->view.drag_active) {
                     g_app->view.drag_x1 = ev->mouse_x;
@@ -676,7 +713,11 @@ static void event(const sapp_event* ev) {
                 }
             }
             if (g_app->rmb_down && g_app->view.brush_mode != 0) {
-                paint_at_screen(ev->mouse_x, ev->mouse_y, TERRAIN_GRASS);
+                if (g_app->view.brush_mode == 6) {
+                    paint_elev_at_screen(ev->mouse_x, ev->mouse_y, -1);
+                } else {
+                    paint_at_screen(ev->mouse_x, ev->mouse_y, TERRAIN_GRASS);
+                }
             }
             break;
         }

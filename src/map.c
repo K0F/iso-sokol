@@ -5,49 +5,97 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const uint32_t k_move_cost[TERRAIN_COUNT] = {
+static const uint32_t k_move_cost_inf[TERRAIN_COUNT] = {
     75u,  /* TERRAIN_ROAD */
     75u,  /* TERRAIN_DEPOT */
     100u, /* TERRAIN_GRASS */
     115u, /* TERRAIN_SAND */
     180u, /* TERRAIN_MUD */
-    0u,   /* TERRAIN_WATER */
-    0u    /* TERRAIN_ROCK */
+    0u,   /* TERRAIN_WATER (liquid) */
+    0u,   /* TERRAIN_ROCK */
+    145u, /* TERRAIN_FOREST */
+    165u, /* TERRAIN_RUBBLE */
+    120u  /* TERRAIN_TRENCH */
 };
 
-static const float k_speed_mult[TERRAIN_COUNT] = {
+static const uint32_t k_move_cost_veh[TERRAIN_COUNT] = {
+    75u,  /* TERRAIN_ROAD */
+    75u,  /* TERRAIN_DEPOT */
+    100u, /* TERRAIN_GRASS */
+    125u, /* TERRAIN_SAND */
+    260u, /* TERRAIN_MUD */
+    0u,   /* TERRAIN_WATER */
+    0u,   /* TERRAIN_ROCK */
+    340u, /* TERRAIN_FOREST */
+    300u, /* TERRAIN_RUBBLE */
+    380u  /* TERRAIN_TRENCH */
+};
+
+static const float k_speed_mult_inf[TERRAIN_COUNT] = {
     1.33f, /* TERRAIN_ROAD */
     1.15f, /* TERRAIN_DEPOT */
     1.00f, /* TERRAIN_GRASS */
     0.87f, /* TERRAIN_SAND */
     0.55f, /* TERRAIN_MUD */
     0.00f, /* TERRAIN_WATER */
-    0.00f  /* TERRAIN_ROCK */
+    0.00f, /* TERRAIN_ROCK */
+    0.65f, /* TERRAIN_FOREST */
+    0.55f, /* TERRAIN_RUBBLE */
+    0.78f  /* TERRAIN_TRENCH */
 };
 
-static const float k_supply_mult[TERRAIN_COUNT] = {
+static const float k_speed_mult_veh[TERRAIN_COUNT] = {
+    1.33f, /* TERRAIN_ROAD */
+    1.15f, /* TERRAIN_DEPOT */
+    1.00f, /* TERRAIN_GRASS */
+    0.82f, /* TERRAIN_SAND */
+    0.38f, /* TERRAIN_MUD */
+    0.00f, /* TERRAIN_WATER */
+    0.00f, /* TERRAIN_ROCK */
+    0.28f, /* TERRAIN_FOREST */
+    0.32f, /* TERRAIN_RUBBLE */
+    0.25f  /* TERRAIN_TRENCH */
+};
+
+static const float k_supply_mult_inf[TERRAIN_COUNT] = {
     0.75f, /* TERRAIN_ROAD */
     0.00f, /* TERRAIN_DEPOT */
     1.00f, /* TERRAIN_GRASS */
     1.25f, /* TERRAIN_SAND */
     1.70f, /* TERRAIN_MUD */
     0.00f, /* TERRAIN_WATER */
-    0.00f  /* TERRAIN_ROCK */
+    0.00f, /* TERRAIN_ROCK */
+    1.25f, /* TERRAIN_FOREST */
+    1.35f, /* TERRAIN_RUBBLE */
+    1.05f  /* TERRAIN_TRENCH */
+};
+
+static const float k_supply_mult_veh[TERRAIN_COUNT] = {
+    0.75f, /* TERRAIN_ROAD */
+    0.00f, /* TERRAIN_DEPOT */
+    1.00f, /* TERRAIN_GRASS */
+    1.35f, /* TERRAIN_SAND */
+    2.20f, /* TERRAIN_MUD */
+    0.00f, /* TERRAIN_WATER */
+    0.00f, /* TERRAIN_ROCK */
+    2.30f, /* TERRAIN_FOREST */
+    2.20f, /* TERRAIN_RUBBLE */
+    2.50f  /* TERRAIN_TRENCH */
 };
 
 uint32_t terrain_move_cost(terrain_t t) {
     if ((unsigned)t >= TERRAIN_COUNT) return 0u;
-    return k_move_cost[t];
+    return k_move_cost_inf[t];
 }
 
 float terrain_speed_mult(terrain_t t) {
     if ((unsigned)t >= TERRAIN_COUNT) return 0.0f;
-    return k_speed_mult[t];
+    return k_speed_mult_inf[t];
 }
 
 float terrain_supply_mult(terrain_t t) {
     if ((unsigned)t >= TERRAIN_COUNT) return 0.0f;
-    return k_supply_mult[t];
+    return k_supply_mult_inf[t];
 }
 
 bool terrain_is_passable(terrain_t t) {
@@ -64,6 +112,28 @@ static uint32_t xorshift32(uint32_t* state) {
     return x;
 }
 
+static uint32_t coord_hash(int tx, int ty) {
+    uint32_t h = (uint32_t)tx * 374761393u + (uint32_t)ty * 668265263u + 1442695041u;
+    h ^= h >> 13;
+    h *= 1274126177u;
+    return h ^ (h >> 16);
+}
+
+static void populate_forest_prop(map_t* m, int tx, int ty) {
+    int idx = ty * m->w + tx;
+    uint32_t r = coord_hash(tx, ty) % 100u;
+    if (r < 42u) {
+        m->prop_kind[idx] = (uint8_t)PROP_BIRCH;
+        m->prop_hp[idx] = 45u;
+    } else if (r < 76u) {
+        m->prop_kind[idx] = (uint8_t)PROP_PINE;
+        m->prop_hp[idx] = 55u;
+    } else {
+        m->prop_kind[idx] = (uint8_t)PROP_OAK;
+        m->prop_hp[idx] = 60u;
+    }
+}
+
 bool map_in_bounds(const map_t* m, int tx, int ty) {
     return tx >= 0 && ty >= 0 && tx < m->w && ty < m->h;
 }
@@ -73,8 +143,394 @@ terrain_t map_get_terrain(const map_t* m, int tx, int ty) {
     return (terrain_t)m->terrain[ty * m->w + tx];
 }
 
+bool map_is_mud_frozen(const map_t* m) {
+    return m && m->freeze_level >= 0.35f;
+}
+
+bool map_is_river_frozen(const map_t* m) {
+    return m && m->freeze_level >= 0.70f;
+}
+
 bool map_is_passable(const map_t* m, int tx, int ty) {
-    return terrain_is_passable(map_get_terrain(m, tx, ty));
+    if (!map_in_bounds(m, tx, ty)) return false;
+    int idx = ty * m->w + tx;
+    if (m->bldg_at[idx] >= 0) return false;
+    terrain_t t = (terrain_t)m->terrain[idx];
+    if (t == TERRAIN_WATER) {
+        return map_is_river_frozen(m) && (m->ice_broken[idx] == 0u);
+    }
+    return terrain_is_passable(t);
+}
+
+bool map_tile_has_standing_tree(const map_t* m, int tx, int ty) {
+    if (!map_in_bounds(m, tx, ty)) return false;
+    uint8_t p = m->prop_kind[ty * m->w + tx];
+    return p >= PROP_BIRCH && p <= PROP_ALLEY_LINDEN;
+}
+
+bool map_damage_prop(map_t* m, int tx, int ty, int dmg) {
+    if (!map_in_bounds(m, tx, ty) || dmg <= 0) return false;
+    int idx = ty * m->w + tx;
+    uint8_t p = m->prop_kind[idx];
+    if (p < PROP_BIRCH || p > PROP_WALL) return false;
+    if (dmg >= (int)m->prop_hp[idx]) {
+        m->prop_hp[idx] = 0u;
+        if (p <= PROP_ALLEY_LINDEN) {
+            m->prop_kind[idx] = (uint8_t)PROP_STUMP;
+        } else {
+            m->prop_kind[idx] = (uint8_t)PROP_RUINED_WALL;
+        }
+        return true;
+    }
+    m->prop_hp[idx] = (uint8_t)((int)m->prop_hp[idx] - dmg);
+    return false;
+}
+
+void map_add_scrap(map_t* m, int tx, int ty, int amount) {
+    if (!map_in_bounds(m, tx, ty) || amount <= 0) return;
+    int idx = ty * m->w + tx;
+    int v = (int)m->scrap[idx] + amount;
+    if (v > 255) v = 255;
+    m->scrap[idx] = (uint8_t)v;
+    if (m->bldg_at[idx] < 0 && m->terrain[idx] != TERRAIN_WATER && m->terrain[idx] != TERRAIN_ROCK) {
+        if (m->prop_kind[idx] == PROP_NONE || m->prop_kind[idx] == PROP_STUMP || m->prop_kind[idx] == PROP_RUINED_WALL) {
+            m->prop_kind[idx] = (uint8_t)PROP_SCRAP;
+            m->prop_hp[idx] = 0u;
+        }
+    }
+}
+
+bool map_update_temperature(map_t* m, float target_temp_c, float dt) {
+    if (!m || dt <= 0.0f) return false;
+    if (target_temp_c < -20.0f) target_temp_c = -20.0f;
+    if (target_temp_c >  25.0f) target_temp_c =  25.0f;
+
+    float tstep = 4.0f * dt;
+    float tdiff = target_temp_c - m->temperature_c;
+    if (fabsf(tdiff) <= tstep) m->temperature_c = target_temp_c;
+    else m->temperature_c += (tdiff > 0.0f ? tstep : -tstep);
+
+    float target_freeze = 0.0f;
+    if (m->temperature_c < 0.0f) {
+        if (m->temperature_c > -6.0f) {
+            target_freeze = 0.18f + (-m->temperature_c) * 0.08f;
+            if (target_freeze > 0.62f) target_freeze = 0.62f;
+        } else {
+            target_freeze = 0.70f + (-m->temperature_c - 6.0f) * 0.05f;
+            if (target_freeze > 1.0f) target_freeze = 1.0f;
+        }
+    }
+
+    bool was_river_frozen = map_is_river_frozen(m);
+    float fstep = (target_freeze > m->freeze_level ? 0.14f : 0.09f) * dt;
+    float fdiff = target_freeze - m->freeze_level;
+    if (fabsf(fdiff) <= fstep) m->freeze_level = target_freeze;
+    else m->freeze_level += (fdiff > 0.0f ? fstep : -fstep);
+    if (m->freeze_level < 0.0f) m->freeze_level = 0.0f;
+    if (m->freeze_level > 1.0f) m->freeze_level = 1.0f;
+
+    bool now_river_frozen = map_is_river_frozen(m);
+    bool flipped = (was_river_frozen != now_river_frozen);
+    if (flipped) {
+        m->generation++;
+        if (!now_river_frozen) {
+            memset(m->ice_broken, 0, (size_t)(m->w * m->h));
+            memset(m->ice_refreeze, 0, (size_t)(m->w * m->h) * sizeof(float));
+        }
+    }
+
+    // Slowly refreeze broken ice holes under deep freeze (<= -6 C)
+    if (now_river_frozen && m->temperature_c <= -6.0f) {
+        int n = m->w * m->h;
+        bool any_refroze = false;
+        for (int i = 0; i < n; i++) {
+            if (m->ice_broken[i]) {
+                m->ice_refreeze[i] -= dt;
+                if (m->ice_refreeze[i] <= 0.0f) {
+                    m->ice_broken[i] = 0u;
+                    m->ice_refreeze[i] = 0.0f;
+                    any_refroze = true;
+                }
+            }
+        }
+        if (any_refroze) m->generation++;
+    }
+
+    return flipped;
+}
+
+void map_break_ice(map_t* m, int tx, int ty, float radius) {
+    if (!m) return;
+    int r = (int)ceilf(radius);
+    if (r < 0) r = 0;
+    float r2 = radius * radius;
+    bool broke = false;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            if ((float)(dx * dx + dy * dy) > r2 + 0.01f) continue;
+            int nx = tx + dx;
+            int ny = ty + dy;
+            if (!map_in_bounds(m, nx, ny)) continue;
+            int idx = ny * m->w + nx;
+            if (m->terrain[idx] == TERRAIN_WATER && m->ice_broken[idx] == 0u) {
+                m->ice_broken[idx] = 1u;
+                m->ice_refreeze[idx] = 25.0f;
+                broke = true;
+            }
+        }
+    }
+    if (broke) m->generation++;
+}
+
+int building_damage_stage(const building_t* b) {
+    if (!b || !b->active || b->hp <= 0.0f) return 3;
+    float r = b->hp / (b->hp_max > 0.0f ? b->hp_max : 1.0f);
+    if (r > 0.70f) return 0; /* INTACT */
+    if (r > 0.35f) return 1; /* DAMAGED */
+    return 2;                /* SHELL (Stalingrad skeletal ruin) */
+}
+
+float building_cover_dmg(building_kind_t kind) {
+    switch (kind) {
+        case BLDG_HOUSE:     return 0.26f;
+        case BLDG_BUNKER:    return 0.18f;
+        case BLDG_WAREHOUSE: return 0.30f;
+        case BLDG_CANTEEN:   return 0.35f;
+        case BLDG_COTTAGE:   return 0.34f;
+    }
+    return 0.30f;
+}
+
+float building_cover_supp(building_kind_t kind) {
+    switch (kind) {
+        case BLDG_HOUSE:     return 0.32f;
+        case BLDG_BUNKER:    return 0.25f;
+        case BLDG_WAREHOUSE: return 0.35f;
+        case BLDG_CANTEEN:   return 0.40f;
+        case BLDG_COTTAGE:   return 0.40f;
+    }
+    return 0.35f;
+}
+
+int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t faction, uint8_t variant) {
+    if (!m || m->building_count >= MAP_MAX_BUILDINGS) return -1;
+    uint8_t bw = (kind == BLDG_WAREHOUSE) ? 2u : 1u;
+    uint8_t bh = (kind == BLDG_WAREHOUSE) ? 2u : 1u;
+
+    for (int dy = 0; dy < (int)bh; dy++) {
+        for (int dx = 0; dx < (int)bw; dx++) {
+            int nx = tx + dx, ny = ty + dy;
+            if (!map_in_bounds(m, nx, ny)) return -1;
+            int idx = ny * m->w + nx;
+            if (m->bldg_at[idx] >= 0) return -1;
+            terrain_t t = (terrain_t)m->terrain[idx];
+            if (t == TERRAIN_WATER || t == TERRAIN_ROCK || t == TERRAIN_DEPOT) return -1;
+        }
+    }
+
+    float hp = 200.0f;
+    uint8_t cap = 4u;
+    switch (kind) {
+        case BLDG_HOUSE:     hp = 200.0f; cap = 5u; break;
+        case BLDG_BUNKER:    hp = 360.0f; cap = 4u; break;
+        case BLDG_WAREHOUSE: hp = 260.0f; cap = 8u; break;
+        case BLDG_CANTEEN:   hp = 180.0f; cap = 2u; break;
+        case BLDG_COTTAGE:   hp = 120.0f; cap = 3u; break;
+    }
+
+    int id = m->building_count++;
+    m->buildings[id] = (building_t){
+        .tx = (int16_t)tx,
+        .ty = (int16_t)ty,
+        .w = bw,
+        .h = bh,
+        .kind = (uint8_t)kind,
+        .variant = variant,
+        .faction = faction,
+        .occupant_faction = (uint8_t)DEPOT_FACTION_NEUTRAL,
+        .occupant_count = 0u,
+        .capacity = cap,
+        .hp = hp,
+        .hp_max = hp,
+        .smoke_timer = 0.0f,
+        .active = true
+    };
+
+    for (int dy = 0; dy < (int)bh; dy++) {
+        for (int dx = 0; dx < (int)bw; dx++) {
+            int idx = (ty + dy) * m->w + (tx + dx);
+            m->bldg_at[idx] = (int8_t)id;
+            m->prop_kind[idx] = (uint8_t)PROP_NONE;
+            m->prop_hp[idx] = 0u;
+        }
+    }
+    m->generation++;
+    return id;
+}
+
+bool map_damage_building(map_t* m, int bldg_id, float dmg) {
+    if (!m || bldg_id < 0 || bldg_id >= m->building_count || dmg <= 0.0f) return false;
+    building_t* b = &m->buildings[bldg_id];
+    if (!b->active) return false;
+
+    b->hp -= dmg;
+    if (b->hp <= 0.0f) {
+        b->hp = 0.0f;
+        b->active = false;
+        b->occupant_count = 0u;
+        b->occupant_faction = (uint8_t)DEPOT_FACTION_NEUTRAL;
+        int scrap_amt = (b->kind == BLDG_WAREHOUSE || b->kind == BLDG_BUNKER) ? 55 : 35;
+        for (int dy = 0; dy < (int)b->h; dy++) {
+            for (int dx = 0; dx < (int)b->w; dx++) {
+                int nx = b->tx + dx;
+                int ny = b->ty + dy;
+                if (!map_in_bounds(m, nx, ny)) continue;
+                int idx = ny * m->w + nx;
+                m->bldg_at[idx] = -1;
+                m->terrain[idx] = (uint8_t)TERRAIN_RUBBLE;
+                m->prop_kind[idx] = (uint8_t)PROP_SCRAP;
+                m->prop_hp[idx] = 0u;
+                map_add_scrap(m, nx, ny, scrap_amt);
+            }
+        }
+        m->generation++;
+        return true;
+    }
+    return false;
+}
+
+uint32_t map_tile_move_cost(const map_t* m, int tx, int ty, bool is_vehicle) {
+    if (!map_in_bounds(m, tx, ty)) return 0u;
+    int idx = ty * m->w + tx;
+    if (m->bldg_at[idx] >= 0) return 0u;
+    terrain_t t = (terrain_t)m->terrain[idx];
+    if (t == TERRAIN_WATER) {
+        if (map_is_river_frozen(m) && m->ice_broken[idx] == 0u) {
+            return is_vehicle ? 185u : 130u;
+        }
+        return 0u;
+    }
+    if (t == TERRAIN_MUD && map_is_mud_frozen(m)) {
+        return 105u;
+    }
+    if (t == TERRAIN_FOREST && !map_tile_has_standing_tree(m, tx, ty)) {
+        return is_vehicle ? 190u : 115u; /* cleared stumps easier to cross */
+    }
+    return is_vehicle ? k_move_cost_veh[t] : k_move_cost_inf[t];
+}
+
+float map_tile_speed_mult(const map_t* m, int tx, int ty, bool is_vehicle) {
+    if (!map_in_bounds(m, tx, ty)) return 0.0f;
+    int idx = ty * m->w + tx;
+    if (m->bldg_at[idx] >= 0) return 0.0f;
+    terrain_t t = (terrain_t)m->terrain[idx];
+    float sp = 0.0f;
+    if (t == TERRAIN_WATER) {
+        if (map_is_river_frozen(m) && m->ice_broken[idx] == 0u) {
+            sp = is_vehicle ? 0.56f : 0.76f;
+        } else {
+            return 0.0f;
+        }
+    } else if (t == TERRAIN_MUD && map_is_mud_frozen(m)) {
+        sp = is_vehicle ? 0.92f : 0.95f;
+    } else if (t == TERRAIN_FOREST && !map_tile_has_standing_tree(m, tx, ty)) {
+        sp = is_vehicle ? 0.52f : 0.85f;
+    } else {
+        sp = is_vehicle ? k_speed_mult_veh[t] : k_speed_mult_inf[t];
+    }
+    if (is_vehicle && m->prop_kind[idx] == PROP_SCRAP && m->scrap[idx] >= 30u) {
+        sp *= 0.84f;
+    }
+    return sp;
+}
+
+float map_tile_supply_mult(const map_t* m, int tx, int ty, bool is_vehicle) {
+    if (!map_in_bounds(m, tx, ty)) return 0.0f;
+    int idx = ty * m->w + tx;
+    terrain_t t = (terrain_t)m->terrain[idx];
+    if (t == TERRAIN_WATER && map_is_river_frozen(m) && m->ice_broken[idx] == 0u) {
+        return is_vehicle ? 1.60f : 1.30f;
+    }
+    if (t == TERRAIN_MUD && map_is_mud_frozen(m)) {
+        return is_vehicle ? 1.10f : 1.05f;
+    }
+    return is_vehicle ? k_supply_mult_veh[t] : k_supply_mult_inf[t];
+}
+
+float map_tile_cover_dmg(const map_t* m, int tx, int ty, bool is_vehicle, bool is_indirect) {
+    if (!map_in_bounds(m, tx, ty)) return 1.0f;
+    int idx = ty * m->w + tx;
+    terrain_t t = (terrain_t)m->terrain[idx];
+    uint8_t p = m->prop_kind[idx];
+
+    if (is_vehicle) {
+        switch (t) {
+            case TERRAIN_ROAD:   return 1.05f;
+            case TERRAIN_WATER:  return 1.10f;
+            case TERRAIN_FOREST: return map_tile_has_standing_tree(m, tx, ty) ? 0.85f : 0.96f;
+            case TERRAIN_RUBBLE: return 0.80f;
+            case TERRAIN_TRENCH: return 0.90f;
+            default:             return 1.00f;
+        }
+    }
+
+    float c = 1.0f;
+    switch (t) {
+        case TERRAIN_ROAD:   c = 1.20f; break;
+        case TERRAIN_DEPOT:  c = 1.00f; break;
+        case TERRAIN_GRASS:  c = 1.00f; break;
+        case TERRAIN_SAND:   c = 1.05f; break;
+        case TERRAIN_MUD:    c = map_is_mud_frozen(m) ? 0.95f : 0.75f; break;
+        case TERRAIN_WATER:  c = 1.25f; break;
+        case TERRAIN_FOREST: c = map_tile_has_standing_tree(m, tx, ty) ? 0.48f : 0.82f; break;
+        case TERRAIN_RUBBLE: c = 0.40f; break;
+        case TERRAIN_TRENCH: c = is_indirect ? 0.75f : 0.28f; break;
+        default:             c = 1.00f; break;
+    }
+
+    // Intact roadside alley / garden wall / scrap metal cover on otherwise open tiles
+    if (p == PROP_ALLEY_BIRCH || p == PROP_ALLEY_LINDEN || p == PROP_FENCE || p == PROP_WALL) {
+        if (0.75f < c) c = 0.75f;
+    } else if (p == PROP_SCRAP) {
+        if (0.78f < c) c = 0.78f;
+    }
+    return c;
+}
+
+float map_tile_cover_supp(const map_t* m, int tx, int ty, bool is_vehicle) {
+    if (!map_in_bounds(m, tx, ty)) return 1.0f;
+    int idx = ty * m->w + tx;
+    terrain_t t = (terrain_t)m->terrain[idx];
+    uint8_t p = m->prop_kind[idx];
+
+    if (is_vehicle) {
+        switch (t) {
+            case TERRAIN_ROAD:   return 1.10f;
+            case TERRAIN_WATER:  return 1.05f;
+            case TERRAIN_FOREST: return map_tile_has_standing_tree(m, tx, ty) ? 0.85f : 0.96f;
+            case TERRAIN_RUBBLE: return 0.80f;
+            case TERRAIN_TRENCH: return 0.90f;
+            default:             return 1.00f;
+        }
+    }
+
+    float c = 1.0f;
+    switch (t) {
+        case TERRAIN_ROAD:   c = 1.30f; break;
+        case TERRAIN_DEPOT:  c = 0.90f; break;
+        case TERRAIN_GRASS:  c = 1.00f; break;
+        case TERRAIN_SAND:   c = 1.10f; break;
+        case TERRAIN_MUD:    c = map_is_mud_frozen(m) ? 0.95f : 0.80f; break;
+        case TERRAIN_WATER:  c = 1.25f; break;
+        case TERRAIN_FOREST: c = map_tile_has_standing_tree(m, tx, ty) ? 0.50f : 0.85f; break;
+        case TERRAIN_RUBBLE: c = 0.45f; break;
+        case TERRAIN_TRENCH: c = 0.30f; break;
+        default:             c = 1.00f; break;
+    }
+    if (p == PROP_ALLEY_BIRCH || p == PROP_ALLEY_LINDEN || p == PROP_FENCE || p == PROP_WALL || p == PROP_SCRAP) {
+        if (0.78f < c) c = 0.78f;
+    }
+    return c;
 }
 
 static void depot_remove_at(map_t* m, int tx, int ty) {
@@ -111,20 +567,45 @@ void map_init(map_t* m, int w, int h, terrain_t fill) {
     m->h = h;
     m->generation = 1u;
     m->depot_count = 0;
+    m->building_count = 0;
+    m->temperature_c = 10.0f;
+    m->freeze_level = 0.0f;
     int n = w * h;
     memset(m->terrain, (uint8_t)fill, (size_t)n);
+    memset(m->prop_kind, 0, (size_t)n);
+    memset(m->prop_hp, 0, (size_t)n);
+    memset(m->scrap, 0, (size_t)n);
+    memset(m->ice_broken, 0, (size_t)n);
+    memset(m->ice_refreeze, 0, (size_t)n * sizeof(float));
+    memset(m->bldg_at, 0xFF, (size_t)n); /* -1 */
     uint32_t rng = 0x12345678u;
     for (int i = 0; i < n; i++) {
         m->variant[i] = (uint8_t)(xorshift32(&rng) & 3u);
+    }
+    if (fill == TERRAIN_FOREST) {
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                populate_forest_prop(m, x, y);
+            }
+        }
     }
 }
 
 void map_set_terrain(map_t* m, int tx, int ty, terrain_t t) {
     if (!map_in_bounds(m, tx, ty) || (unsigned)t >= TERRAIN_COUNT) return;
     int idx = ty * m->w + tx;
+    if (m->bldg_at[idx] >= 0) return; /* cannot overwrite occupied building footprint directly */
     terrain_t prev = (terrain_t)m->terrain[idx];
-    if (prev == t) return;
+    if (prev == t && (t != TERRAIN_FOREST || map_tile_has_standing_tree(m, tx, ty))) return;
     m->terrain[idx] = (uint8_t)t;
+    m->ice_broken[idx] = 0u;
+    m->ice_refreeze[idx] = 0.0f;
+    if (t == TERRAIN_FOREST) {
+        populate_forest_prop(m, tx, ty);
+    } else {
+        m->prop_kind[idx] = (uint8_t)PROP_NONE;
+        m->prop_hp[idx] = 0u;
+    }
     if (prev == TERRAIN_DEPOT) {
         depot_remove_at(m, tx, ty);
     }
@@ -138,6 +619,8 @@ void map_add_depot(map_t* m, int tx, int ty, uint8_t faction) {
     if (!map_in_bounds(m, tx, ty)) return;
     int idx = ty * m->w + tx;
     m->terrain[idx] = (uint8_t)TERRAIN_DEPOT;
+    m->prop_kind[idx] = (uint8_t)PROP_NONE;
+    m->prop_hp[idx] = 0u;
     depot_upsert(m, tx, ty, faction);
     m->generation++;
 }
@@ -170,7 +653,10 @@ static void paint_blob(map_t* m, int cx, int cy, int rx, int ry, terrain_t t, ui
             float ny = (ry > 0) ? (float)(y - cy) / (float)ry : 0.0f;
             float jitter = ((float)(xorshift32(rng) & 255u) / 255.0f) * 0.35f;
             if (nx * nx + ny * ny + jitter <= 1.05f) {
-                m->terrain[y * m->w + x] = (uint8_t)t;
+                int idx = y * m->w + x;
+                m->terrain[idx] = (uint8_t)t;
+                if (t == TERRAIN_FOREST) populate_forest_prop(m, x, y);
+                else { m->prop_kind[idx] = (uint8_t)PROP_NONE; m->prop_hp[idx] = 0u; }
             }
         }
     }
@@ -190,6 +676,8 @@ static void paint_road_line(map_t* m, int x0, int y0, int x1, int y1, int half_w
                     int idx = (y + oy) * m->w + (x + ox);
                     if (m->terrain[idx] != TERRAIN_DEPOT) {
                         m->terrain[idx] = (uint8_t)TERRAIN_ROAD;
+                        m->prop_kind[idx] = (uint8_t)PROP_NONE;
+                        m->prop_hp[idx] = 0u;
                     }
                 }
             }
@@ -201,6 +689,34 @@ static void paint_road_line(map_t* m, int x0, int y0, int x1, int y1, int half_w
     }
 }
 
+static int river_center_x(int w, int h, int y) {
+    float phase = (float)y * (6.2831853f / (float)(h > 16 ? h : 16));
+    return w / 2 + (int)lroundf(sinf(phase * 1.5f) * (float)(w / 14));
+}
+
+static void try_place_trench(map_t* m, int tx, int ty) {
+    if (!map_in_bounds(m, tx, ty)) return;
+    int idx = ty * m->w + tx;
+    if (m->bldg_at[idx] >= 0) return;
+    terrain_t t = (terrain_t)m->terrain[idx];
+    if (t == TERRAIN_GRASS || t == TERRAIN_SAND || t == TERRAIN_MUD || t == TERRAIN_FOREST) {
+        m->terrain[idx] = (uint8_t)TERRAIN_TRENCH;
+        m->prop_kind[idx] = (uint8_t)PROP_NONE;
+        m->prop_hp[idx] = 0u;
+    }
+}
+
+static void try_place_prop(map_t* m, int tx, int ty, map_prop_t p, uint8_t hp) {
+    if (!map_in_bounds(m, tx, ty)) return;
+    int idx = ty * m->w + tx;
+    if (m->bldg_at[idx] >= 0 || m->prop_kind[idx] != PROP_NONE) return;
+    terrain_t t = (terrain_t)m->terrain[idx];
+    if (t == TERRAIN_GRASS || t == TERRAIN_MUD || t == TERRAIN_SAND || t == TERRAIN_RUBBLE) {
+        m->prop_kind[idx] = (uint8_t)p;
+        m->prop_hp[idx] = hp;
+    }
+}
+
 void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
     map_init(m, w, h, TERRAIN_GRASS);
     uint32_t rng = seed ? seed : 42u;
@@ -209,46 +725,65 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
         m->variant[i] = (uint8_t)(xorshift32(&rng) & 3u);
     }
 
-    // 1. Sand plains & mud basins
-    int n_sand = (w * h) / 700;
+    // 1. Sand plains, muddy suburban village outskirts & mixed birch/pine/oak forests
+    int n_sand = (w * h) / 750;
     if (n_sand < 6) n_sand = 6;
     for (int i = 0; i < n_sand; i++) {
         int cx = (int)(xorshift32(&rng) % (uint32_t)w);
         int cy = (int)(xorshift32(&rng) % (uint32_t)h);
-        paint_blob(m, cx, cy, 4 + (int)(xorshift32(&rng) % 6u), 4 + (int)(xorshift32(&rng) % 6u), TERRAIN_SAND, &rng);
+        paint_blob(m, cx, cy, 4 + (int)(xorshift32(&rng) % 5u), 4 + (int)(xorshift32(&rng) % 5u), TERRAIN_SAND, &rng);
     }
 
-    int n_mud = (w * h) / 900;
-    if (n_mud < 5) n_mud = 5;
+    int n_mud = (w * h) / 620;
+    if (n_mud < 8) n_mud = 8;
     for (int i = 0; i < n_mud; i++) {
         int cx = (int)(xorshift32(&rng) % (uint32_t)w);
         int cy = (int)(xorshift32(&rng) % (uint32_t)h);
-        paint_blob(m, cx, cy, 3 + (int)(xorshift32(&rng) % 5u), 3 + (int)(xorshift32(&rng) % 5u), TERRAIN_MUD, &rng);
+        paint_blob(m, cx, cy, 4 + (int)(xorshift32(&rng) % 6u), 3 + (int)(xorshift32(&rng) % 5u), TERRAIN_MUD, &rng);
     }
 
-    // 2. Sinusoidal north-south river near center
+    int n_forest = (w * h) / 1100;
+    if (n_forest < 10) n_forest = 10;
+    if (n_forest > 18) n_forest = 18;
+    for (int i = 0; i < n_forest; i++) {
+        int cx = 6 + (int)(xorshift32(&rng) % (uint32_t)(w > 12 ? w - 12 : 1));
+        int cy = 6 + (int)(xorshift32(&rng) % (uint32_t)(h > 12 ? h - 12 : 1));
+        paint_blob(m, cx, cy, 3 + (int)(xorshift32(&rng) % 5u), 3 + (int)(xorshift32(&rng) % 5u), TERRAIN_FOREST, &rng);
+    }
+
+    // 2. Sinusoidal north-south cold river near center
     for (int y = 0; y < h; y++) {
-        float phase = (float)y * (6.2831853f / (float)(h > 16 ? h : 16));
-        int rx = w / 2 + (int)lroundf(sinf(phase * 1.5f) * (float)(w / 14));
+        int rx = river_center_x(w, h, y);
         int half_river = 2;
         for (int x = rx - half_river; x <= rx + half_river; x++) {
             if (map_in_bounds(m, x, y)) {
-                m->terrain[y * m->w + x] = (uint8_t)TERRAIN_WATER;
+                int idx = y * m->w + x;
+                m->terrain[idx] = (uint8_t)TERRAIN_WATER;
+                m->prop_kind[idx] = (uint8_t)PROP_NONE;
+                m->prop_hp[idx] = 0u;
             }
         }
-        // Muddy riverbanks
-        if (map_in_bounds(m, rx - half_river - 1, y)) m->terrain[y * m->w + (rx - half_river - 1)] = (uint8_t)TERRAIN_SAND;
-        if (map_in_bounds(m, rx + half_river + 1, y)) m->terrain[y * m->w + (rx + half_river + 1)] = (uint8_t)TERRAIN_SAND;
+        // Muddy / sandy bleak riverbanks
+        if (map_in_bounds(m, rx - half_river - 1, y)) {
+            int idx = y * m->w + (rx - half_river - 1);
+            m->terrain[idx] = (uint8_t)((y & 1) ? TERRAIN_MUD : TERRAIN_SAND);
+            m->prop_kind[idx] = (uint8_t)PROP_NONE;
+        }
+        if (map_in_bounds(m, rx + half_river + 1, y)) {
+            int idx = y * m->w + (rx + half_river + 1);
+            m->terrain[idx] = (uint8_t)((y & 1) ? TERRAIN_SAND : TERRAIN_MUD);
+            m->prop_kind[idx] = (uint8_t)PROP_NONE;
+        }
     }
 
     // 3. Rocky cliff clusters (placed before roads so roads/bridges carve cleanly through)
-    int n_rocks = (w * h) / 650;
-    if (n_rocks < 8) n_rocks = 8;
+    int n_rocks = (w * h) / 720;
+    if (n_rocks < 6) n_rocks = 6;
     for (int i = 0; i < n_rocks; i++) {
         int cx = 8 + (int)(xorshift32(&rng) % (uint32_t)(w > 16 ? w - 16 : 1));
         int cy = 8 + (int)(xorshift32(&rng) % (uint32_t)(h > 16 ? h - 16 : 1));
-        int rw = 2 + (int)(xorshift32(&rng) % 4u);
-        int rh = 2 + (int)(xorshift32(&rng) % 4u);
+        int rw = 2 + (int)(xorshift32(&rng) % 3u);
+        int rh = 2 + (int)(xorshift32(&rng) % 3u);
         paint_blob(m, cx, cy, rw, rh, TERRAIN_ROCK, &rng);
     }
 
@@ -258,7 +793,6 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
     int mid_y = h / 2;
     int bridges[3] = { (int)(h * 0.22f), mid_y, (int)(h * 0.78f) };
 
-    // Ring road connecting west/east approaches to the 3 bridges
     for (int b = 0; b < 3; b++) {
         int by = bridges[b];
         int w_hub_x = w / 4;
@@ -267,21 +801,147 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
         paint_road_line(m, w_hub_x, by, e_hub_x, by, 1);
         paint_road_line(m, e_hub_x, by, east_dx, mid_y, 1);
     }
-    // North-south feeder roads on both banks
     paint_road_line(m, w / 4, bridges[0], w / 4, bridges[2], 0);
     paint_road_line(m, (3 * w) / 4, bridges[0], (3 * w) / 4, bridges[2], 0);
 
     // Clear 5x5 staging pads around both depots
     for (int dy = -2; dy <= 2; dy++) {
         for (int dx = -2; dx <= 2; dx++) {
-            if (map_in_bounds(m, west_dx + dx, mid_y + dy))
-                m->terrain[(mid_y + dy) * m->w + (west_dx + dx)] = (uint8_t)TERRAIN_ROAD;
-            if (map_in_bounds(m, east_dx + dx, mid_y + dy))
-                m->terrain[(mid_y + dy) * m->w + (east_dx + dx)] = (uint8_t)TERRAIN_ROAD;
+            if (map_in_bounds(m, west_dx + dx, mid_y + dy)) {
+                int idx = (mid_y + dy) * m->w + (west_dx + dx);
+                m->terrain[idx] = (uint8_t)TERRAIN_ROAD;
+                m->prop_kind[idx] = (uint8_t)PROP_NONE;
+            }
+            if (map_in_bounds(m, east_dx + dx, mid_y + dy)) {
+                int idx = (mid_y + dy) * m->w + (east_dx + dx);
+                m->terrain[idx] = (uint8_t)TERRAIN_ROAD;
+                m->prop_kind[idx] = (uint8_t)PROP_NONE;
+            }
         }
     }
 
     map_add_depot(m, west_dx, mid_y, 0u);
     map_add_depot(m, east_dx, mid_y, 1u);
+
+    // 5. Vinohrady apartment blocks, Stalingrad scarred riverfront, muddy suburban cottages,
+    //    bunkers, canteens, warehouses, zigzag trenches & birch/linden roadside alleys (maps >= 48x48)
+    if (w >= 48 && h >= 48) {
+        int mid_rx = river_center_x(w, h, mid_y);
+
+        // Muddy suburban belt around northern and southern bridges
+        for (int b = 0; b < 3; b += 2) {
+            int brx = river_center_x(w, h, bridges[b]);
+            paint_blob(m, brx - 10, bridges[b] - 6, 5, 4, TERRAIN_MUD, &rng);
+            paint_blob(m, brx + 10, bridges[b] + 6, 5, 4, TERRAIN_MUD, &rng);
+        }
+        // Re-ensure central bridge road stays clean after suburban mud blobs
+        paint_road_line(m, w / 4, mid_y, (3 * w) / 4, mid_y, 1);
+
+        // Central Vinohrady urban perimeter blocks flanking central avenue on both banks
+        static const int k_vino_offsets[14][3] = {
+            /* dx from mid_rx, dy from mid_y, variant */
+            { -11, -4, 0 }, { -9, -4, 1 }, { -7, -4, 2 },
+            { -11,  4, 2 }, { -9,  4, 0 }, { -7,  4, 1 },
+            {   7, -4, 1 }, {  9, -4, 2 }, { 11, -4, 0 },
+            {   7,  4, 0 }, {  9,  4, 1 }, { 11,  4, 2 },
+            {  -9, -7, 1 }, {  9,  7, 0 }
+        };
+        for (int i = 0; i < 14; i++) {
+            int bx = mid_rx + k_vino_offsets[i][0];
+            int by = mid_y + k_vino_offsets[i][1];
+            // Clear a tiny courtyard pad underneath before adding building
+            if (map_in_bounds(m, bx, by) && m->terrain[by * m->w + bx] == TERRAIN_ROCK) {
+                m->terrain[by * m->w + bx] = (uint8_t)TERRAIN_GRASS;
+            }
+            int bid = map_add_building(m, bx, by, BLDG_HOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)k_vino_offsets[i][2]);
+            // Pre-scar two riverfront Vinohrady buildings into Stalingrad skeletal shells!
+            if (bid >= 0 && (i == 2 || i == 6)) {
+                m->buildings[bid].hp = m->buildings[bid].hp_max * 0.28f; /* Stage 2 SHELL */
+            }
+            // Add low courtyard stone wall / garden fence beside urban houses
+            try_place_prop(m, bx, by + (k_vino_offsets[i][1] < 0 ? -1 : 1),
+                           (i & 1) ? PROP_WALL : PROP_FENCE, (i & 1) ? 75u : 40u);
+        }
+
+        // Pre-battle Stalingrad scrap metal & rubble pockets near central bridgehead
+        static const int k_scar_pts[6][2] = {
+            { -6, -3 }, { -6, 3 }, { 6, -3 }, { 6, 3 }, { 8, -2 }, { -8, 2 }
+        };
+        for (int i = 0; i < 6; i++) {
+            int sx = mid_rx + k_scar_pts[i][0];
+            int sy = mid_y + k_scar_pts[i][1];
+            if (map_in_bounds(m, sx, sy) && m->bldg_at[sy * m->w + sx] < 0 && m->terrain[sy * m->w + sx] != TERRAIN_WATER) {
+                m->terrain[sy * m->w + sx] = (uint8_t)TERRAIN_RUBBLE;
+                map_add_scrap(m, sx, sy, 45);
+            }
+        }
+
+        // 6 East concrete bunkers anchoring all 3 bridgeheads (2 per bridge, leaving road open!)
+        for (int b = 0; b < 3; b++) {
+            int by = bridges[b];
+            int brx = river_center_x(w, h, by);
+            int b_ys[2] = { by - 3, by + 3 };
+            for (int k = 0; k < 2; k++) {
+                int bx = brx + 5;
+                int yy = b_ys[k];
+                if (map_in_bounds(m, bx, yy) && m->terrain[yy * m->w + bx] == TERRAIN_ROCK) {
+                    m->terrain[yy * m->w + bx] = (uint8_t)TERRAIN_MUD;
+                }
+                (void)map_add_building(m, bx, yy, BLDG_BUNKER, 1u, 0u);
+            }
+        }
+
+        // Muddy suburban rural cottages around north & south bridges
+        for (int b = 0; b < 3; b += 2) {
+            int by = bridges[b];
+            int brx = river_center_x(w, h, by);
+            static const int k_cot[4][2] = { { -9, -4 }, { -8, 5 }, { 9, -5 }, { 10, 4 } };
+            for (int k = 0; k < 4; k++) {
+                int cx = brx + k_cot[k][0];
+                int cy = by + k_cot[k][1];
+                if (map_in_bounds(m, cx, cy) && m->terrain[cy * m->w + cx] == TERRAIN_ROCK) {
+                    m->terrain[cy * m->w + cx] = (uint8_t)TERRAIN_MUD;
+                }
+                (void)map_add_building(m, cx, cy, BLDG_COTTAGE, (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)(k & 1));
+                try_place_prop(m, cx + 1, cy, PROP_FENCE, 35u);
+            }
+        }
+
+        // 2 Field Canteens (west faction 0 behind town, east faction 1 behind defense line)
+        (void)map_add_building(m, mid_rx - 16, mid_y - 3, BLDG_CANTEEN, 0u, 0u);
+        (void)map_add_building(m, mid_rx + 16, mid_y + 3, BLDG_CANTEEN, 1u, 0u);
+
+        // 4 Rear 2x2 Warehouses (2 west faction 0, 2 east faction 1, outside depot staging pads)
+        (void)map_add_building(m, west_dx + 5, mid_y - 6, BLDG_WAREHOUSE, 0u, 0u);
+        (void)map_add_building(m, west_dx + 5, mid_y + 5, BLDG_WAREHOUSE, 0u, 0u);
+        (void)map_add_building(m, east_dx - 7, mid_y - 6, BLDG_WAREHOUSE, 1u, 0u);
+        (void)map_add_building(m, east_dx - 7, mid_y + 5, BLDG_WAREHOUSE, 1u, 0u);
+
+        // Zigzag trench networks along eastern urban/riverfront defense line + western forward trenches
+        for (int y = 10; y < h - 10; y++) {
+            int rx = river_center_x(w, h, y);
+            int zig = ((y / 3) & 1) ? 1 : 0;
+            // East main trench line between bunkers & town
+            try_place_trench(m, rx + 5 + zig, y);
+            if ((y % 5) == 0) try_place_trench(m, rx + 6 + zig, y); // connecting traverse
+            // West forward skirmish trench line near central & southern approaches
+            if (y > mid_y - 20 && y < mid_y + 20) {
+                try_place_trench(m, rx - 6 - zig, y);
+            }
+        }
+
+        // Roadside birch & linden alleys flanking the main horizontal bridge avenues
+        for (int b = 0; b < 3; b++) {
+            int by = bridges[b];
+            for (int x = w / 4 + 2; x <= (3 * w) / 4 - 2; x += 3) {
+                int rx = river_center_x(w, h, by);
+                if (abs(x - rx) <= 4) continue; // keep bridge span clear
+                map_prop_t alley = (b == 1) ? PROP_ALLEY_LINDEN : PROP_ALLEY_BIRCH;
+                try_place_prop(m, x, by - 2, alley, 40u);
+                try_place_prop(m, x, by + 2, alley, 40u);
+            }
+        }
+    }
+
     m->generation = 1u;
 }

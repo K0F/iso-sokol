@@ -8,6 +8,7 @@
 #define MAP_MAX_H 256
 #define MAP_MAX_CELLS (MAP_MAX_W * MAP_MAX_H)
 #define MAP_MAX_DEPOTS 16
+#define MAP_MAX_BUILDINGS 64
 #define DEPOT_FACTION_NEUTRAL 255u
 
 typedef enum {
@@ -18,8 +19,33 @@ typedef enum {
     TERRAIN_MUD = 4,
     TERRAIN_WATER = 5,
     TERRAIN_ROCK = 6,
-    TERRAIN_COUNT = 7
+    TERRAIN_FOREST = 7,
+    TERRAIN_RUBBLE = 8,
+    TERRAIN_TRENCH = 9,
+    TERRAIN_COUNT = 10
 } terrain_t;
+
+typedef enum {
+    PROP_NONE = 0,
+    PROP_BIRCH = 1,
+    PROP_PINE = 2,
+    PROP_OAK = 3,
+    PROP_ALLEY_BIRCH = 4,
+    PROP_ALLEY_LINDEN = 5,
+    PROP_FENCE = 6,
+    PROP_WALL = 7,
+    PROP_STUMP = 8,
+    PROP_RUINED_WALL = 9,
+    PROP_SCRAP = 10
+} map_prop_t;
+
+typedef enum {
+    BLDG_HOUSE = 0,
+    BLDG_BUNKER = 1,
+    BLDG_WAREHOUSE = 2,
+    BLDG_CANTEEN = 3,
+    BLDG_COTTAGE = 4
+} building_kind_t;
 
 typedef struct {
     int16_t tx;
@@ -28,19 +54,67 @@ typedef struct {
 } map_depot_t;
 
 typedef struct {
+    int16_t tx;
+    int16_t ty;
+    uint8_t w;
+    uint8_t h;
+    uint8_t kind;
+    uint8_t variant;
+    uint8_t faction;
+    uint8_t occupant_faction;
+    uint8_t occupant_count;
+    uint8_t capacity;
+    float hp;
+    float hp_max;
+    float smoke_timer;
+    bool active;
+} building_t;
+
+typedef struct {
     int w;
     int h;
     uint32_t generation;
     uint8_t terrain[MAP_MAX_CELLS];
     uint8_t variant[MAP_MAX_CELLS];
+    uint8_t prop_kind[MAP_MAX_CELLS];
+    uint8_t prop_hp[MAP_MAX_CELLS];
+    uint8_t scrap[MAP_MAX_CELLS];
+    uint8_t ice_broken[MAP_MAX_CELLS];
+    float ice_refreeze[MAP_MAX_CELLS];
+    int8_t bldg_at[MAP_MAX_CELLS];
     map_depot_t depots[MAP_MAX_DEPOTS];
     int depot_count;
+    building_t buildings[MAP_MAX_BUILDINGS];
+    int building_count;
+    float temperature_c;
+    float freeze_level;
 } map_t;
 
 uint32_t terrain_move_cost(terrain_t t);
 float terrain_speed_mult(terrain_t t);
 float terrain_supply_mult(terrain_t t);
 bool terrain_is_passable(terrain_t t);
+
+bool map_is_mud_frozen(const map_t* m);
+bool map_is_river_frozen(const map_t* m);
+bool map_update_temperature(map_t* m, float target_temp_c, float dt);
+void map_break_ice(map_t* m, int tx, int ty, float radius);
+
+bool map_tile_has_standing_tree(const map_t* m, int tx, int ty);
+bool map_damage_prop(map_t* m, int tx, int ty, int dmg);
+void map_add_scrap(map_t* m, int tx, int ty, int amount);
+
+int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t faction, uint8_t variant);
+int building_damage_stage(const building_t* b);
+float building_cover_dmg(building_kind_t kind);
+float building_cover_supp(building_kind_t kind);
+bool map_damage_building(map_t* m, int bldg_id, float dmg);
+
+uint32_t map_tile_move_cost(const map_t* m, int tx, int ty, bool is_vehicle);
+float map_tile_speed_mult(const map_t* m, int tx, int ty, bool is_vehicle);
+float map_tile_supply_mult(const map_t* m, int tx, int ty, bool is_vehicle);
+float map_tile_cover_dmg(const map_t* m, int tx, int ty, bool is_vehicle, bool is_indirect);
+float map_tile_cover_supp(const map_t* m, int tx, int ty, bool is_vehicle);
 
 void map_init(map_t* m, int w, int h, terrain_t fill);
 void map_generate_demo(map_t* m, int w, int h, uint32_t seed);

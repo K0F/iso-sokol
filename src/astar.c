@@ -158,20 +158,28 @@ bool astar_segment_clear(const map_t* m, float x0, float y0, float x1, float y1)
     return false;
 }
 
-static inline bool tile_sight_clear(const map_t* m, int tx, int ty) {
+static inline bool tile_sight_clear_ex(const map_t* m, int tx, int ty, int ignore_bldg_a, int ignore_bldg_b) {
     if (!map_in_bounds(m, tx, ty)) return false;
-    return map_get_terrain(m, tx, ty) != TERRAIN_ROCK;
+    int idx = ty * m->w + tx;
+    if (m->terrain[idx] == TERRAIN_ROCK) return false;
+    int b = m->bldg_at[idx];
+    if (b >= 0 && b != ignore_bldg_a && b != ignore_bldg_b) return false;
+    return true;
 }
 
-// 2D supercover Amanatides-Woo DDA sight LOS: shoots across water, blocked only by rock or OOB.
-bool astar_los_clear(const map_t* m, float x0, float y0, float x1, float y1) {
-    int x = (int)floorf(x0);
-    int y = (int)floorf(y0);
+// 2D supercover Amanatides-Woo DDA sight LOS:
+// shoots across water, blocked by rock, active buildings (except ignored garrison endpoints),
+// and deep forest (> 2 intermediate standing-tree tiles; stripped stumps do NOT block!).
+bool astar_los_clear_ex(const map_t* m, float x0, float y0, float x1, float y1, int ignore_bldg_a, int ignore_bldg_b) {
+    int sx = (int)floorf(x0);
+    int sy = (int)floorf(y0);
     int bx = (int)floorf(x1);
     int by = (int)floorf(y1);
-    if (!tile_sight_clear(m, x, y) || !tile_sight_clear(m, bx, by)) return false;
-    if (x == bx && y == by) return true;
+    if (!tile_sight_clear_ex(m, sx, sy, ignore_bldg_a, ignore_bldg_b) ||
+        !tile_sight_clear_ex(m, bx, by, ignore_bldg_a, ignore_bldg_b)) return false;
+    if (sx == bx && sy == by) return true;
 
+    int x = sx, y = sy;
     float dx = x1 - x0;
     float dy = y1 - y0;
     int step_x = (dx > 0.0f) ? 1 : ((dx < 0.0f) ? -1 : 0);
@@ -185,12 +193,14 @@ bool astar_los_clear(const map_t* m, float x0, float y0, float x1, float y1) {
     float t_max_x = (step_x != 0) ? (next_x * t_delta_x) : 1e30f;
     float t_max_y = (step_y != 0) ? (next_y * t_delta_y) : 1e30f;
 
+    int forest_tiles = 0;
     int max_steps = abs(bx - x) + abs(by - y) + 4;
     for (int iter = 0; iter < max_steps; iter++) {
         if (x == bx && y == by) return true;
         float diff = t_max_x - t_max_y;
         if (fabsf(diff) < 1e-4f) {
-            if (!tile_sight_clear(m, x + step_x, y) || !tile_sight_clear(m, x, y + step_y)) {
+            if (!tile_sight_clear_ex(m, x + step_x, y, ignore_bldg_a, ignore_bldg_b) ||
+                !tile_sight_clear_ex(m, x, y + step_y, ignore_bldg_a, ignore_bldg_b)) {
                 return false;
             }
             x += step_x;
@@ -204,14 +214,22 @@ bool astar_los_clear(const map_t* m, float x0, float y0, float x1, float y1) {
             y += step_y;
             t_max_y += t_delta_y;
         }
-        if (!tile_sight_clear(m, x, y)) return false;
+        if (!tile_sight_clear_ex(m, x, y, ignore_bldg_a, ignore_bldg_b)) return false;
+        if (!(x == bx && y == by) && map_get_terrain(m, x, y) == TERRAIN_FOREST && map_tile_has_standing_tree(m, x, y)) {
+            forest_tiles++;
+            if (forest_tiles > 2) return false;
+        }
     }
     return false;
 }
 
+bool astar_los_clear(const map_t* m, float x0, float y0, float x1, float y1) {
+    return astar_los_clear_ex(m, x0, y0, x1, y1, -1, -1);
+}
+
 // 2D Amanatides-Woo DDA with strict supercover corner passability and weighted terrain cost integral.
 // max_allowed_cost_x100 is in the same x100 units as ctx->g_score.
-static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, uint32_t max_allowed_cost_x100) {
+static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, uint32_t max_allowed_cost_x100, bool is_vehicle) {
     if (ax == bx && ay == by) return true;
     float x0 = (float)ax + 0.5f;
     float y0 = (float)ay + 0.5f;
@@ -237,7 +255,7 @@ static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, u
     int max_steps = abs(bx - ax) + abs(by - ay) + 4;
 
     for (int iter = 0; iter < max_steps; iter++) {
-        uint32_t c = terrain_move_cost(map_get_terrain(m, x, y));
+        uint32_t c = map_tile_move_cost(m, x, y, is_vehicle);
         if (c == 0u) return false;
         if (x == bx && y == by) {
             accum_cost += (1.0f - t) * dist * (float)c;
@@ -251,8 +269,8 @@ static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, u
             if (t_next > 1.0f) t_next = 1.0f;
             accum_cost += (t_next - t) * dist * (float)c;
             t = t_next;
-            uint32_t cx = terrain_move_cost(map_get_terrain(m, x + step_x, y));
-            uint32_t cy = terrain_move_cost(map_get_terrain(m, x, y + step_y));
+            uint32_t cx = map_tile_move_cost(m, x + step_x, y, is_vehicle);
+            uint32_t cy = map_tile_move_cost(m, x, y + step_y, is_vehicle);
             if (cx == 0u || cy == 0u) return false;
             x += step_x;
             y += step_y;
@@ -277,10 +295,10 @@ static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, u
     return false;
 }
 
-astar_result_t astar_find_path(
+astar_result_t astar_find_path_ex(
     astar_ctx_t* ctx, const map_t* m,
     int sx, int sy, int gx, int gy,
-    astar_mode_t mode, bool smooth,
+    astar_mode_t mode, bool smooth, bool is_vehicle,
     astar_wp_t* out_wps, uint16_t max_out)
 {
     astar_result_t res;
@@ -364,14 +382,14 @@ astar_result_t astar_find_path(
             if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
 
             int nc = ny * w + nx;
-            uint32_t ncost = terrain_move_cost((terrain_t)m->terrain[nc]);
+            uint32_t ncost = map_tile_move_cost(m, nx, ny, is_vehicle);
             if (ncost == 0u) continue;
 
             // Strict corner-cutting prevention on diagonals
             bool diag = (dir >= 4);
             if (diag) {
-                if (terrain_move_cost((terrain_t)m->terrain[cy * w + nx]) == 0u ||
-                    terrain_move_cost((terrain_t)m->terrain[ny * w + cx]) == 0u) {
+                if (map_tile_move_cost(m, nx, cy, is_vehicle) == 0u ||
+                    map_tile_move_cost(m, cx, ny, is_vehicle) == 0u) {
                     continue;
                 }
             }
@@ -472,7 +490,7 @@ astar_result_t astar_find_path(
             int bx = ctx->raw_cells[j] % w;
             int by = ctx->raw_cells[j] / w;
             uint32_t sub_cost = ctx->raw_g[j] - g_anchor;
-            if (los_weighted_clear(m, ax, ay, bx, by, sub_cost)) {
+            if (los_weighted_clear(m, ax, ay, bx, by, sub_cost, is_vehicle)) {
                 chosen = j;
                 break;
             }
@@ -491,6 +509,15 @@ astar_result_t astar_find_path(
 
     res.count = out_n;
     return res;
+}
+
+astar_result_t astar_find_path(
+    astar_ctx_t* ctx, const map_t* m,
+    int sx, int sy, int gx, int gy,
+    astar_mode_t mode, bool smooth,
+    astar_wp_t* out_wps, uint16_t max_out)
+{
+    return astar_find_path_ex(ctx, m, sx, sy, gx, gy, mode, smooth, false, out_wps, max_out);
 }
 
 // --- O(1) Priority + Normal Deduplicating Path Queue ---
@@ -547,9 +574,9 @@ static void pq_append(path_queue_t* q, int16_t slot, bool priority) {
     }
 }
 
-void path_queue_enqueue(
+void path_queue_enqueue_ex(
     path_queue_t* q, uint16_t unit_id,
-    int16_t gx, int16_t gy, float sub_ox, float sub_oy, bool priority)
+    int16_t gx, int16_t gy, float sub_ox, float sub_oy, bool priority, bool is_vehicle)
 {
     if (unit_id >= PATH_QUEUE_MAX_UNITS) return;
     int32_t existing = q->unit_slot[unit_id];
@@ -560,6 +587,7 @@ void path_queue_enqueue(
         q->slots[slot].gy = gy;
         q->slots[slot].sub_ox = sub_ox;
         q->slots[slot].sub_oy = sub_oy;
+        q->slots[slot].is_vehicle = is_vehicle;
         if (was_prio != priority) {
             pq_unlink(q, slot);
             pq_append(q, slot, priority);
@@ -575,11 +603,19 @@ void path_queue_enqueue(
         .sub_ox = sub_ox,
         .sub_oy = sub_oy,
         .priority = priority,
+        .is_vehicle = is_vehicle,
         .active = true
     };
     q->unit_slot[unit_id] = slot;
     pq_append(q, slot, priority);
     q->count++;
+}
+
+void path_queue_enqueue(
+    path_queue_t* q, uint16_t unit_id,
+    int16_t gx, int16_t gy, float sub_ox, float sub_oy, bool priority)
+{
+    path_queue_enqueue_ex(q, unit_id, gx, gy, sub_ox, sub_oy, priority, false);
 }
 
 bool path_queue_pop(path_queue_t* q, path_req_t* out_req) {

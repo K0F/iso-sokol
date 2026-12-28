@@ -1628,6 +1628,165 @@ static void test_fix_track_orientation_water_and_fx_rings(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_m3a_terrain_class_astar_and_cover(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    ASSERT_TRUE(m && astar);
+
+    map_init(m, 32, 16, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+
+    // Dense 8-tile wide, 12-tile tall forest band across y=2..13, x=10..17, open corridor at y=0..1 / y=14..15
+    for (int y = 2; y <= 13; y++) {
+        for (int x = 10; x <= 17; x++) {
+            map_set_terrain(m, x, y, TERRAIN_FOREST);
+        }
+    }
+    // Trench strip for cover check
+    map_set_terrain(m, 5, 5, TERRAIN_TRENCH);
+    map_set_terrain(m, 5, 6, TERRAIN_ROAD);
+
+    astar_wp_t wps_inf[ASTAR_MAX_WAYPOINTS];
+    astar_wp_t wps_veh[ASTAR_MAX_WAYPOINTS];
+    astar_result_t r_inf = astar_find_path_ex(astar, m, 6, 8, 22, 8, ASTAR_MODE_EXACT, false, false, wps_inf, ASTAR_MAX_WAYPOINTS);
+    astar_result_t r_veh = astar_find_path_ex(astar, m, 6, 8, 22, 8, ASTAR_MODE_EXACT, false, true,  wps_veh, ASTAR_MAX_WAYPOINTS);
+    ASSERT_EQ_INT(r_inf.status, ASTAR_OK);
+    ASSERT_EQ_INT(r_veh.status, ASTAR_OK);
+
+    int inf_forest_steps = 0, veh_forest_steps = 0;
+    for (int i = 0; i < r_inf.count; i++) {
+        if (map_get_terrain(m, (int)wps_inf[i].x, (int)wps_inf[i].y) == TERRAIN_FOREST) inf_forest_steps++;
+    }
+    for (int i = 0; i < r_veh.count; i++) {
+        if (map_get_terrain(m, (int)wps_veh[i].x, (int)wps_veh[i].y) == TERRAIN_FOREST) veh_forest_steps++;
+    }
+    // Infantry cuts straight through forest; vehicle detours around dense forest
+    ASSERT_TRUE(inf_forest_steps >= 6);
+    ASSERT_TRUE(veh_forest_steps < inf_forest_steps);
+
+    // Cover & exposure checks
+    ASSERT_NEAR(map_tile_cover_dmg(m, 5, 5, false, false), 0.28f, 0.02); // trench direct infantry
+    ASSERT_NEAR(map_tile_cover_dmg(m, 5, 5, false, true),  0.75f, 0.02); // trench vulnerable to indirect artillery
+    ASSERT_NEAR(map_tile_cover_dmg(m, 5, 6, false, false), 1.20f, 0.02); // road exposed
+    ASSERT_TRUE(map_tile_speed_mult(m, 12, 8, false) > map_tile_speed_mult(m, 12, 8, true) * 1.8f);
+
+    free(astar); free(m);
+}
+
+static void test_m3a_forest_props_destruction_and_los(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    ASSERT_TRUE(m != NULL);
+    map_init(m, 24, 16, TERRAIN_GRASS);
+
+    // 4-tile standing forest wall at x=8..11, y=8 -> blocks LOS (> 2 standing intermediate forest tiles)
+    for (int x = 8; x <= 11; x++) {
+        map_set_terrain(m, x, 8, TERRAIN_FOREST);
+        ASSERT_TRUE(map_tile_has_standing_tree(m, x, 8));
+    }
+    ASSERT_TRUE(!astar_los_clear_ex(m, 5.5f, 8.5f, 15.5f, 8.5f, -1, -1));
+    ASSERT_NEAR(map_tile_cover_dmg(m, 9, 8, false, false), 0.48f, 0.02);
+
+    // Blast two standing trees into stumps -> <= 2 standing trees left -> LOS opens & cover degrades
+    ASSERT_TRUE(map_damage_prop(m, 9, 8, 100));
+    ASSERT_TRUE(map_damage_prop(m, 10, 8, 100));
+    ASSERT_EQ_INT(m->prop_kind[8 * m->w + 9], PROP_STUMP);
+    ASSERT_TRUE(!map_tile_has_standing_tree(m, 9, 8));
+    ASSERT_TRUE(astar_los_clear_ex(m, 5.5f, 8.5f, 15.5f, 8.5f, -1, -1));
+    ASSERT_NEAR(map_tile_cover_dmg(m, 9, 8, false, false), 0.82f, 0.02);
+
+    free(m);
+}
+
+static void test_m3a_buildings_stages_collapse_and_passability(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    ASSERT_TRUE(m != NULL);
+    map_init(m, 24, 24, TERRAIN_GRASS);
+
+    int b = map_add_building(m, 10, 10, BLDG_HOUSE, DEPOT_FACTION_NEUTRAL, 0u);
+    ASSERT_TRUE(b >= 0);
+    ASSERT_EQ_INT(m->bldg_at[10 * m->w + 10], b);
+    ASSERT_TRUE(!map_is_passable(m, 10, 10));
+    ASSERT_TRUE(!astar_los_clear_ex(m, 7.5f, 10.5f, 13.5f, 10.5f, -1, -1));
+    // Ignoring building b allows LOS from/to garrisoned building
+    ASSERT_TRUE(astar_los_clear_ex(m, 10.5f, 10.5f, 13.5f, 10.5f, b, -1));
+
+    // 4 progressive stages: 0=INTACT (>70%), 1=DAMAGED (36..70%), 2=SHELL (1..35%), 3=COLLAPSED (0)
+    ASSERT_EQ_INT(building_damage_stage(&m->buildings[b]), 0);
+    ASSERT_TRUE(!map_damage_building(m, b, 80.0f)); // 200 -> 120 (60%)
+    ASSERT_EQ_INT(building_damage_stage(&m->buildings[b]), 1);
+    ASSERT_TRUE(!map_damage_building(m, b, 70.0f)); // 120 -> 50 (25%)
+    ASSERT_EQ_INT(building_damage_stage(&m->buildings[b]), 2);
+    ASSERT_TRUE(!map_is_passable(m, 10, 10)); // shell still stands & is garrisonable
+
+    uint32_t gen_before = m->generation;
+    ASSERT_TRUE(map_damage_building(m, b, 80.0f)); // collapses!
+    ASSERT_EQ_INT(building_damage_stage(&m->buildings[b]), 3);
+    ASSERT_TRUE(!m->buildings[b].active);
+    ASSERT_EQ_INT(m->bldg_at[10 * m->w + 10], -1);
+    ASSERT_EQ_INT(map_get_terrain(m, 10, 10), TERRAIN_RUBBLE);
+    ASSERT_EQ_INT(m->prop_kind[10 * m->w + 10], PROP_SCRAP);
+    ASSERT_TRUE(m->scrap[10 * m->w + 10] >= 30u);
+    ASSERT_TRUE(map_is_passable(m, 10, 10));
+    ASSERT_TRUE(m->generation > gen_before);
+    ASSERT_TRUE(astar_los_clear_ex(m, 7.5f, 10.5f, 13.5f, 10.5f, -1, -1));
+
+    // 2x2 Warehouse footprint check
+    int wh = map_add_building(m, 14, 14, BLDG_WAREHOUSE, 1u, 0u);
+    ASSERT_TRUE(wh >= 0);
+    ASSERT_TRUE(!map_is_passable(m, 14, 14) && !map_is_passable(m, 15, 15));
+    ASSERT_TRUE(map_damage_building(m, wh, 500.0f));
+    ASSERT_TRUE(map_is_passable(m, 14, 14) && map_is_passable(m, 15, 15));
+
+    free(m);
+}
+
+static void test_m3a_temperature_freeze_mud_and_river(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    ASSERT_TRUE(m && astar);
+
+    map_init(m, 24, 16, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    map_set_terrain(m, 4, 4, TERRAIN_MUD);
+    for (int y = 0; y < 16; y++) {
+        map_set_terrain(m, 12, y, TERRAIN_WATER);
+    }
+
+    ASSERT_TRUE(!map_is_mud_frozen(m));
+    ASSERT_TRUE(!map_is_river_frozen(m));
+    ASSERT_TRUE(!map_is_passable(m, 12, 8));
+    float mud_warm = map_tile_speed_mult(m, 4, 4, true);
+
+    // -3 C: mud freezes (equilibrium ~0.42 >= 0.35), river stays liquid (< 0.70)
+    for (int t = 0; t < 600; t++) map_update_temperature(m, -3.0f, 1.0f / 60.0f);
+    ASSERT_TRUE(map_is_mud_frozen(m));
+    ASSERT_TRUE(!map_is_river_frozen(m));
+    ASSERT_TRUE(!map_is_passable(m, 12, 8));
+    ASSERT_TRUE(map_tile_speed_mult(m, 4, 4, true) > mud_warm * 2.0f);
+
+    // -12 C: river freezes solid (>= 0.70), map_update_temperature reports flip & A* crosses river
+    bool flipped = false;
+    for (int t = 0; t < 600; t++) {
+        if (map_update_temperature(m, -12.0f, 1.0f / 60.0f)) flipped = true;
+    }
+    ASSERT_TRUE(flipped);
+    ASSERT_TRUE(map_is_river_frozen(m));
+    ASSERT_TRUE(map_is_passable(m, 12, 8));
+
+    astar_wp_t wps[ASTAR_MAX_WAYPOINTS];
+    astar_result_t r = astar_find_path_ex(astar, m, 8, 8, 16, 8, ASTAR_MODE_EXACT, false, false, wps, ASTAR_MAX_WAYPOINTS);
+    ASSERT_EQ_INT(r.status, ASTAR_OK);
+
+    // Cracking ice turns tile back to impassable water and increments map generation
+    uint32_t g0 = m->generation;
+    map_break_ice(m, 12, 8, 0.5f);
+    ASSERT_TRUE(m->generation > g0);
+    ASSERT_TRUE(!map_is_passable(m, 12, 8));
+    ASSERT_TRUE(map_is_passable(m, 12, 10)); // nearby unbroken ice still passable
+
+    free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -1730,6 +1889,10 @@ int main(void) {
     RUN_TEST(test_fix_audio_event_priority_over_steps);
     RUN_TEST(test_fix_psychology_aura_isolation_and_pinned_cadence);
     RUN_TEST(test_fix_track_orientation_water_and_fx_rings);
+    RUN_TEST(test_m3a_terrain_class_astar_and_cover);
+    RUN_TEST(test_m3a_forest_props_destruction_and_los);
+    RUN_TEST(test_m3a_buildings_stages_collapse_and_passability);
+    RUN_TEST(test_m3a_temperature_freeze_mud_and_river);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

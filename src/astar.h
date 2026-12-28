@@ -65,6 +65,7 @@ typedef struct {
     float sub_ox;
     float sub_oy;
     bool priority;
+    bool is_vehicle;
     bool active;
 } path_req_t;
 
@@ -93,16 +94,25 @@ void astar_ctx_init(astar_ctx_t* ctx);
 bool astar_find_nearest_passable(const map_t* m, int tx, int ty, int max_radius, int* out_tx, int* out_ty);
 bool astar_segment_clear(const map_t* m, float x0, float y0, float x1, float y1);
 bool astar_los_clear(const map_t* m, float x0, float y0, float x1, float y1);
+bool astar_los_clear_ex(const map_t* m, float x0, float y0, float x1, float y1, int ignore_bldg_a, int ignore_bldg_b);
 astar_result_t astar_find_path(
     astar_ctx_t* ctx, const map_t* m,
     int sx, int sy, int gx, int gy,
     astar_mode_t mode, bool smooth,
+    astar_wp_t* out_wps, uint16_t max_out);
+astar_result_t astar_find_path_ex(
+    astar_ctx_t* ctx, const map_t* m,
+    int sx, int sy, int gx, int gy,
+    astar_mode_t mode, bool smooth, bool is_vehicle,
     astar_wp_t* out_wps, uint16_t max_out);
 
 void path_queue_init(path_queue_t* q);
 void path_queue_enqueue(
     path_queue_t* q, uint16_t unit_id,
     int16_t gx, int16_t gy, float sub_ox, float sub_oy, bool priority);
+void path_queue_enqueue_ex(
+    path_queue_t* q, uint16_t unit_id,
+    int16_t gx, int16_t gy, float sub_ox, float sub_oy, bool priority, bool is_vehicle);
 bool path_queue_pop(path_queue_t* q, path_req_t* out_req);
 void path_queue_cancel_unit(path_queue_t* q, uint16_t unit_id);
 

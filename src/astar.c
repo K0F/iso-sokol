@@ -158,6 +158,57 @@ bool astar_segment_clear(const map_t* m, float x0, float y0, float x1, float y1)
     return false;
 }
 
+static inline bool tile_sight_clear(const map_t* m, int tx, int ty) {
+    if (!map_in_bounds(m, tx, ty)) return false;
+    return map_get_terrain(m, tx, ty) != TERRAIN_ROCK;
+}
+
+// 2D supercover Amanatides-Woo DDA sight LOS: shoots across water, blocked only by rock or OOB.
+bool astar_los_clear(const map_t* m, float x0, float y0, float x1, float y1) {
+    int x = (int)floorf(x0);
+    int y = (int)floorf(y0);
+    int bx = (int)floorf(x1);
+    int by = (int)floorf(y1);
+    if (!tile_sight_clear(m, x, y) || !tile_sight_clear(m, bx, by)) return false;
+    if (x == bx && y == by) return true;
+
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    int step_x = (dx > 0.0f) ? 1 : ((dx < 0.0f) ? -1 : 0);
+    int step_y = (dy > 0.0f) ? 1 : ((dy < 0.0f) ? -1 : 0);
+
+    float t_delta_x = (step_x != 0) ? fabsf(1.0f / dx) : 1e30f;
+    float t_delta_y = (step_y != 0) ? fabsf(1.0f / dy) : 1e30f;
+
+    float next_x = (step_x > 0) ? ((float)(x + 1) - x0) : (x0 - (float)x);
+    float next_y = (step_y > 0) ? ((float)(y + 1) - y0) : (y0 - (float)y);
+    float t_max_x = (step_x != 0) ? (next_x * t_delta_x) : 1e30f;
+    float t_max_y = (step_y != 0) ? (next_y * t_delta_y) : 1e30f;
+
+    int max_steps = abs(bx - x) + abs(by - y) + 4;
+    for (int iter = 0; iter < max_steps; iter++) {
+        if (x == bx && y == by) return true;
+        float diff = t_max_x - t_max_y;
+        if (fabsf(diff) < 1e-4f) {
+            if (!tile_sight_clear(m, x + step_x, y) || !tile_sight_clear(m, x, y + step_y)) {
+                return false;
+            }
+            x += step_x;
+            y += step_y;
+            t_max_x += t_delta_x;
+            t_max_y += t_delta_y;
+        } else if (t_max_x < t_max_y) {
+            x += step_x;
+            t_max_x += t_delta_x;
+        } else {
+            y += step_y;
+            t_max_y += t_delta_y;
+        }
+        if (!tile_sight_clear(m, x, y)) return false;
+    }
+    return false;
+}
+
 // 2D Amanatides-Woo DDA with strict supercover corner passability and weighted terrain cost integral.
 // max_allowed_cost_x100 is in the same x100 units as ctx->g_score.
 static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, uint32_t max_allowed_cost_x100) {

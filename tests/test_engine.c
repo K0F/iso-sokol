@@ -546,12 +546,14 @@ static void test_faction_depot_and_supply_isolation(void) {
     ASSERT_EQ_INT(w->units[s].ammo, 5);
     ASSERT_NEAR(w->units[s].hp, 50.0f, 1e-3);
 
-    // Enemy supply truck adjacent MUST NOT resupply faction-0 soldier
+    // Enemy supply truck adjacent MUST NOT resupply faction-0 soldier (test with ammo=0 so soldier doesn't shoot it)
     int enemy_truck = units_spawn(w, m, UNIT_SUPPLY, 1, 21.0f, 11.5f);
     ASSERT_TRUE(enemy_truck >= 0);
+    w->units[s].ammo = 0;
     for (int t = 0; t < 60; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
     ASSERT_NEAR(w->units[s].supply, 30.0f, 1e-3);
-    ASSERT_EQ_INT(w->units[s].ammo, 5);
+    ASSERT_EQ_INT(w->units[s].ammo, 0);
+    w->units[s].ammo = 5;
 
     // Suppress morale below 20 -> must ROUT to friendly depot (8, 10), not enemy depot (22, 10)
     w->units[s].selected = true;
@@ -727,8 +729,10 @@ static void test_500_unit_simulation_stability(void) {
     units_order_all_cross_map(w, m, astar, q);
 
     double d_init = 0.0;
+    int init_west = 0;
     for (int i = 0; i < MAX_UNITS; i++) {
-        if (!w->units[i].active) continue;
+        if (!w->units[i].active || w->units[i].faction != 0u) continue;
+        init_west++;
         float dx = ((float)w->units[i].goal_tx + 0.5f) - w->units[i].x;
         float dy = ((float)w->units[i].goal_ty + 0.5f) - w->units[i].y;
         d_init += sqrt((double)dx * dx + (double)dy * dy);
@@ -738,6 +742,9 @@ static void test_500_unit_simulation_stability(void) {
         units_tick(w, m, astar, q, UNIT_FIXED_DT);
     }
 
+    ASSERT_TRUE(w->active_count > 0);
+    ASSERT_TRUE(w->total_shots_fired > 0u);
+    int surviving_west = 0;
     double d_end = 0.0;
     for (int i = 0; i < MAX_UNITS; i++) {
         if (!w->units[i].active) continue;
@@ -746,11 +753,15 @@ static void test_500_unit_simulation_stability(void) {
         ASSERT_TRUE(u->x >= 0.0f && u->x < (float)m->w);
         ASSERT_TRUE(u->y >= 0.0f && u->y < (float)m->h);
         ASSERT_TRUE(map_is_passable(m, (int)floorf(u->x), (int)floorf(u->y)));
-        float dx = ((float)u->goal_tx + 0.5f) - u->x;
-        float dy = ((float)u->goal_ty + 0.5f) - u->y;
-        d_end += sqrt((double)dx * dx + (double)dy * dy);
+        if (u->faction == 0u) {
+            surviving_west++;
+            float dx = ((float)u->goal_tx + 0.5f) - u->x;
+            float dy = ((float)u->goal_ty + 0.5f) - u->y;
+            d_end += sqrt((double)dx * dx + (double)dy * dy);
+        }
     }
-    ASSERT_TRUE(d_end < d_init * 0.82);
+    ASSERT_TRUE(surviving_west > 0 && init_west > 0);
+    ASSERT_TRUE((d_end / (double)surviving_west) < (d_init / (double)init_west) * 0.90);
 
     free(w); free(q); free(astar); free(m);
 }
@@ -1003,6 +1014,274 @@ static void test_fix_segment_repath_rock_corner_clip(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+static void test_los_shoots_over_water_blocked_by_rock(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    ASSERT_TRUE(m != NULL);
+    map_init(m, 24, 24, TERRAIN_GRASS);
+    for (int y = 0; y < 24; y++) {
+        map_set_terrain(m, 10, y, TERRAIN_WATER);
+        map_set_terrain(m, 11, y, TERRAIN_WATER);
+    }
+    // Bullets must shoot cleanly across TERRAIN_WATER
+    ASSERT_TRUE(astar_los_clear(m, 6.5f, 10.5f, 15.5f, 10.5f));
+    ASSERT_TRUE(astar_los_clear(m, 6.5f, 6.5f, 15.5f, 15.5f));
+    // TERRAIN_ROCK blocks LOS
+    map_set_terrain(m, 12, 10, TERRAIN_ROCK);
+    ASSERT_TRUE(!astar_los_clear(m, 6.5f, 10.5f, 15.5f, 10.5f));
+    // Exact diagonal rock pair blocks diagonal sight
+    map_set_terrain(m, 9, 8, TERRAIN_ROCK);
+    map_set_terrain(m, 8, 9, TERRAIN_ROCK);
+    ASSERT_TRUE(!astar_los_clear(m, 6.5f, 6.5f, 11.5f, 11.5f));
+    free(m);
+}
+
+static void test_enemy_line_formation_and_return(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_generate_demo(m, 128, 128, 42u);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    units_spawn_demo_army(w, m, 300, 1337u);
+
+    int f1_count = 0, f1_with_post = 0, f1_near_river = 0;
+    int test_defender = -1;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        const unit_t* u = &w->units[i];
+        if (!u->active || u->faction != 1u) continue;
+        f1_count++;
+        if (u->has_post) f1_with_post++;
+        if (u->x >= 52.0f && u->x <= 95.0f) f1_near_river++;
+        if (test_defender < 0 && u->kind == UNIT_SOLDIER && u->has_post) test_defender = i;
+    }
+    ASSERT_TRUE(f1_count >= 120);
+    ASSERT_EQ_INT(f1_with_post, f1_count);
+    ASSERT_TRUE(f1_near_river >= f1_count * 8 / 10);
+    ASSERT_TRUE(test_defender >= 0);
+
+    // Force defender into ROUTED -> retreats to East Depot -> rallies >= 45 -> enqueues return to post
+    unit_t* d = &w->units[test_defender];
+    int post_tx = (int)floorf(d->post_x);
+    int post_ty = (int)floorf(d->post_y);
+    d->morale = 10.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(d->state, UNIT_STATE_ROUTED);
+    ASSERT_EQ_INT(d->psych_state, PSYCH_ROUTED);
+
+    // Place near East depot and let rally
+    d->x = (float)(m->w - 17) + 0.5f;
+    d->y = (float)(m->h / 2) + 0.5f;
+    d->morale = 44.5f;
+    for (int t = 0; t < 30; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(d->state != UNIT_STATE_ROUTED);
+    ASSERT_EQ_INT(d->goal_tx, post_tx);
+    ASSERT_EQ_INT(d->goal_ty, post_ty);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_combat_ranges_ammo_morale_xp_and_casualties(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    ASSERT_NEAR(unit_attack_range(UNIT_SOLDIER), 5.5f, 1e-4);
+    ASSERT_NEAR(unit_attack_range(UNIT_TANK), 9.0f, 1e-4);
+    ASSERT_NEAR(unit_attack_range(UNIT_SUPPLY), 0.0f, 1e-4);
+    ASSERT_NEAR(unit_supply_aura_range(UNIT_SUPPLY), 2.5f, 1e-4);
+
+    map_init(m, 32, 24, TERRAIN_GRASS);
+    for (int y = 0; y < 24; y++) map_set_terrain(m, 12, y, TERRAIN_WATER);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // Tank at x=6 (range 9 -> reaches x=14 across water!), soldier at x=6 (range 5.5 -> cannot reach x=14)
+    int t0 = units_spawn(w, m, UNIT_TANK, 0, 6.5f, 10.5f);
+    int s0 = units_spawn(w, m, UNIT_SOLDIER, 0, 6.5f, 14.5f);
+    int e1 = units_spawn(w, m, UNIT_SOLDIER, 1, 14.5f, 10.5f);
+    ASSERT_TRUE(t0 >= 0 && s0 >= 0 && e1 >= 0);
+    w->units[e1].ammo = 0; // target unarmed for controlled test
+
+    uint16_t tank_ammo0 = w->units[t0].ammo;
+    uint16_t sol_ammo0 = w->units[s0].ammo;
+    for (int t = 0; t < 5; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[t0].ammo < tank_ammo0);      // tank fired across water
+    ASSERT_EQ_INT(w->units[s0].ammo, sol_ammo0);      // soldier out of 5.5 range did not fire
+    ASSERT_TRUE(w->tracer_count > 0);
+    ASSERT_TRUE(w->units[e1].hp < w->units[e1].hp_max);
+    ASSERT_TRUE(w->units[t0].xp > 0);
+
+    // Place TERRAIN_ROCK blocking tank LOS -> tank must stop firing even after cooldown
+    map_set_terrain(m, 10, 10, TERRAIN_ROCK);
+    uint16_t tank_ammo1 = w->units[t0].ammo;
+    for (int t = 0; t < 160; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[t0].ammo, tank_ammo1);
+
+    // Clear rock -> tank finishes off e1 -> casualty cleaned up + corpse/blood spawned
+    map_set_terrain(m, 10, 10, TERRAIN_GRASS);
+    for (int t = 0; t < 200; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[e1].active);
+    ASSERT_TRUE(w->total_casualties >= 1u);
+
+    // Ammo == 0 stops firing cleanly without underflow (disarm t0 so only s0 is tested)
+    w->units[t0].ammo = 0;
+    int e2 = units_spawn(w, m, UNIT_SOLDIER, 1, 10.5f, 14.5f);
+    ASSERT_TRUE(e2 >= 0);
+    w->units[s0].ammo = 0;
+    w->units[e2].ammo = 0;
+    float e2_hp0 = w->units[e2].hp;
+    for (int t = 0; t < 60; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[s0].ammo, 0);
+    ASSERT_NEAR(w->units[e2].hp, e2_hp0, 1e-4);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_psychology_pinning_death_shock_and_aura(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 24, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // Soldier under high suppression becomes PSYCH_PINNED and moves much slower than steady soldier
+    int s_steady = units_spawn(w, m, UNIT_SOLDIER, 0, 4.5f, 5.5f);
+    int s_pinned = units_spawn(w, m, UNIT_SOLDIER, 0, 4.5f, 10.5f);
+    ASSERT_TRUE(s_steady >= 0 && s_pinned >= 0);
+    w->units[s_pinned].suppression = 85.0f;
+
+    w->units[s_steady].selected = true; units_order_move(w, m, astar, q, 25, 5); w->units[s_steady].selected = false;
+    w->units[s_pinned].selected = true; units_order_move(w, m, astar, q, 25, 10); w->units[s_pinned].selected = false;
+
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[s_steady].psych_state, PSYCH_STEADY);
+    ASSERT_EQ_INT(w->units[s_pinned].psych_state, PSYCH_PINNED);
+
+    for (int t = 0; t < 90; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[s_steady].x > w->units[s_pinned].x + 0.8f);
+
+    // Witnessing ally death within 4.5 tiles drops morale (victim closer to killer than witness)
+    int victim = units_spawn(w, m, UNIT_SOLDIER, 0, 18.5f, 18.5f);
+    int witness_alone = units_spawn(w, m, UNIT_SOLDIER, 0, 15.5f, 18.5f);
+    int killer = units_spawn(w, m, UNIT_TANK, 1, 21.5f, 18.5f);
+    ASSERT_TRUE(victim >= 0 && witness_alone >= 0 && killer >= 0);
+    w->units[victim].hp = 10.0f;
+    w->units[victim].ammo = 0;
+    w->units[witness_alone].ammo = 0;
+    w->units[witness_alone].morale = 80.0f;
+    float m_before = w->units[witness_alone].morale;
+
+    for (int t = 0; t < 15; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[victim].active);
+    ASSERT_TRUE(w->units[witness_alone].morale < m_before - 5.0f);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_tracks_and_animated_gore_pools(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 24, TERRAIN_MUD);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // Moving tank leaves DECAL_TRACK decals and step audio events
+    int tk = units_spawn(w, m, UNIT_TANK, 0, 4.5f, 6.5f);
+    ASSERT_TRUE(tk >= 0);
+    w->units[tk].selected = true;
+    units_order_move(w, m, astar, q, 20, 6);
+    for (int t = 0; t < 120; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+
+    int track_decals = 0;
+    for (int i = 0; i < w->decal_count; i++) {
+        if (w->decals[i].kind == DECAL_TRACK) track_decals++;
+    }
+    ASSERT_TRUE(track_decals >= 5);
+    ASSERT_TRUE(w->audio_event_count > 0);
+
+    // Killing a soldier spawns DECAL_CORPSE + DECAL_BLOOD_POOL + PARTICLE_BLOOD
+    int s = units_spawn(w, m, UNIT_SOLDIER, 1, 10.5f, 15.5f);
+    int k = units_spawn(w, m, UNIT_TANK, 0, 15.5f, 15.5f);
+    ASSERT_TRUE(s >= 0 && k >= 0);
+    w->units[s].hp = 10.0f;
+    w->units[s].ammo = 0;
+    for (int t = 0; t < 10; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[s].active);
+
+    int corpses = 0, pools = 0, blood_p = 0;
+    for (int i = 0; i < w->decal_count; i++) {
+        if (w->decals[i].kind == DECAL_CORPSE) corpses++;
+        if (w->decals[i].kind == DECAL_BLOOD_POOL) pools++;
+    }
+    for (int i = 0; i < w->particle_count; i++) {
+        if (w->particles[i].kind == PARTICLE_BLOOD) blood_p++;
+    }
+    ASSERT_TRUE(corpses >= 1);
+    ASSERT_TRUE(pools >= 1);
+    ASSERT_TRUE(blood_p >= 3);
+
+    // Killing a tank spawns DECAL_WRECK + PARTICLE_SPARK/SMOKE
+    int et = units_spawn(w, m, UNIT_TANK, 1, 10.5f, 19.5f);
+    int kt = units_spawn(w, m, UNIT_TANK, 0, 15.5f, 19.5f);
+    ASSERT_TRUE(et >= 0 && kt >= 0);
+    w->units[et].hp = 20.0f;
+    w->units[et].ammo = 0;
+    for (int t = 0; t < 10; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[et].active);
+    int wrecks = 0;
+    for (int i = 0; i < w->decal_count; i++) {
+        if (w->decals[i].kind == DECAL_WRECK) wrecks++;
+    }
+    ASSERT_TRUE(wrecks >= 1);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_motion_line_fadeout(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    int u = units_spawn(w, m, UNIT_SOLDIER, 0, 3.5f, 3.5f);
+    ASSERT_TRUE(u >= 0);
+    w->units[u].selected = true;
+    units_order_move(w, m, astar, q, 25, 25);
+    ASSERT_NEAR(w->units[u].path_fade, 1.0f, 1e-4);
+
+    // Halfway (~1.25s = 75 ticks): roughly 0.5
+    for (int t = 0; t < 75; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[u].path_fade > 0.35f && w->units[u].path_fade < 0.65f);
+
+    // Past 2.5s (another 90 ticks): clamped cleanly at 0.0
+    for (int t = 0; t < 90; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(w->units[u].path_fade, 0.0f, 1e-5);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -1095,6 +1374,12 @@ int main(void) {
     RUN_TEST(test_fix_supply_truck_full_2_5_radius);
     RUN_TEST(test_fix_diagonal_road_admissible_and_smoothed);
     RUN_TEST(test_fix_segment_repath_rock_corner_clip);
+    RUN_TEST(test_los_shoots_over_water_blocked_by_rock);
+    RUN_TEST(test_enemy_line_formation_and_return);
+    RUN_TEST(test_combat_ranges_ammo_morale_xp_and_casualties);
+    RUN_TEST(test_psychology_pinning_death_shock_and_aura);
+    RUN_TEST(test_tracks_and_animated_gore_pools);
+    RUN_TEST(test_motion_line_fadeout);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

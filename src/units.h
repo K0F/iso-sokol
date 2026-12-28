@@ -9,6 +9,11 @@
 
 #define MAX_UNITS 1024
 #define UNIT_FIXED_DT (1.0f / 60.0f)
+#define UNIT_PATH_FADE_SEC 2.5f
+#define UNIT_MAX_TRACERS 512
+#define UNIT_MAX_DECALS 4096
+#define UNIT_MAX_PARTICLES 1024
+#define UNIT_MAX_AUDIO_EVENTS 128
 
 typedef enum {
     UNIT_SOLDIER = 0,
@@ -29,18 +34,88 @@ typedef enum {
     INJURY_HEAVY = 2
 } injury_level_t;
 
+typedef enum {
+    PSYCH_STEADY = 0,
+    PSYCH_PINNED = 1,
+    PSYCH_ROUTED = 2
+} psych_state_t;
+
+typedef enum {
+    DECAL_TRACK = 0,
+    DECAL_BLOOD_POOL = 1,
+    DECAL_CORPSE = 2,
+    DECAL_WRECK = 3
+} decal_kind_t;
+
+typedef enum {
+    PARTICLE_BLOOD = 0,
+    PARTICLE_SPARK = 1,
+    PARTICLE_SMOKE = 2
+} particle_kind_t;
+
+typedef enum {
+    AUDIO_EVT_STEP = 0,
+    AUDIO_EVT_FIRE = 1,
+    AUDIO_EVT_HIT = 2,
+    AUDIO_EVT_PSYCH = 3
+} audio_evt_kind_t;
+
+typedef struct {
+    float x0, y0;
+    float x1, y1;
+    float life;
+    float max_life;
+    uint8_t kind;    /* 0=rifle, 1=cannon */
+    uint8_t faction;
+} tracer_t;
+
+typedef struct {
+    float x, y;
+    float age;
+    float smoke_timer;
+    uint8_t kind;    /* decal_kind_t */
+    uint8_t dir;     /* 0..7 */
+    uint8_t faction;
+    uint8_t terrain;
+    uint8_t subtype; /* blood_pool: 0=full, 1=tiny drip; wreck: 0=tank, 1=supply */
+} decal_t;
+
+typedef struct {
+    float x, y, z;
+    float vx, vy, vz;
+    float life;
+    float max_life;
+    uint8_t kind; /* particle_kind_t */
+    uint32_t color;
+} particle_t;
+
+typedef struct {
+    float wx, wy;
+    uint8_t kind;    /* audio_evt_kind_t */
+    uint8_t subtype; /* terrain for STEP, weapon for FIRE/HIT */
+    uint8_t flag;    /* is_vehicle for STEP, is_kill for HIT */
+} audio_event_t;
+
 typedef struct {
     float x, y;
     float vx, vy;
     float theta;
     float anim_phase;
     float stuck_timer;
+    float fire_cd;
+    float path_fade;
+    float suppression;
+    float track_accum;
+    float blood_drip_accum;
+    float post_x, post_y;
     float hp, hp_max;
     float supply, supply_max;
     float cargo_supply, cargo_supply_max;
     float morale;
     float ammo_accum;
     float cargo_ammo_accum;
+    int last_step_half;
+    int16_t target_id;
     uint16_t ammo, ammo_max;
     uint16_t cargo_ammo, cargo_ammo_max;
     uint16_t xp;
@@ -49,10 +124,12 @@ typedef struct {
     uint8_t faction;
     uint8_t facing;
     uint8_t state;
+    uint8_t psych_state;
     bool selected;
     bool active;
     bool path_pending;
     bool path_truncated;
+    bool has_post;
     uint32_t map_gen_seen;
     int16_t goal_tx, goal_ty;
     float goal_ox, goal_oy;
@@ -65,8 +142,22 @@ typedef struct {
     int active_count;
     int32_t cell_head[MAP_MAX_CELLS];
     int32_t unit_next[MAX_UNITS];
+
+    tracer_t tracers[UNIT_MAX_TRACERS];
+    int tracer_count;
+    decal_t decals[UNIT_MAX_DECALS];
+    int decal_head;
+    int decal_count;
+    particle_t particles[UNIT_MAX_PARTICLES];
+    int particle_count;
+    audio_event_t audio_events[UNIT_MAX_AUDIO_EVENTS];
+    int audio_event_count;
+
+    uint32_t fx_rng;
     uint64_t total_astar_queries;
     uint64_t total_astar_expansions;
+    uint64_t total_shots_fired;
+    uint64_t total_casualties;
     double last_astar_us;
     double avg_astar_us;
     float move_marker_x;
@@ -78,8 +169,12 @@ injury_level_t unit_injury_level(const unit_t* u);
 uint8_t unit_rank_from_xp(uint16_t xp);
 float unit_radius(unit_kind_t k);
 float unit_base_speed(unit_kind_t k);
+float unit_attack_range(unit_kind_t k);
+float unit_supply_aura_range(unit_kind_t k);
+float unit_fire_cooldown(unit_kind_t k);
 const char* unit_kind_name(unit_kind_t k);
 const char* unit_rank_name(uint8_t rank);
+const char* unit_psych_name(uint8_t psych);
 
 void units_init(unit_world_t* w);
 int units_spawn(unit_world_t* w, const map_t* m, unit_kind_t kind, uint8_t faction, float wx, float wy);
@@ -88,6 +183,7 @@ void units_spawn_demo_army(unit_world_t* w, const map_t* m, int count, uint32_t 
 void units_order_move(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_t* q, int gx, int gy);
 void units_order_all_cross_map(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_t* q);
 void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_t* q, float dt);
+void units_clear_audio_events(unit_world_t* w);
 
 void units_debug_fire_selected(unit_world_t* w);
 void units_debug_wound_selected(unit_world_t* w, path_queue_t* q, float damage);

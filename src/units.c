@@ -137,7 +137,7 @@ float unit_precision(const unit_t* u) {
     float base = 0.64f;
     switch ((unit_kind_t)u->kind) {
         case UNIT_SNIPER:    base = 0.88f; break;
-        case UNIT_TANK:      base = 0.72f; break;
+        case UNIT_TANK:      base = 0.78f; break;
         case UNIT_SOLDIER:   base = 0.64f; break;
         case UNIT_MG:        base = 0.50f; break;
         case UNIT_ARTILLERY: base = 0.44f; break;
@@ -1153,7 +1153,8 @@ static void kill_unit(
                 terrain_t vt = (terrain_t)m->terrain[vidx];
                 uint8_t cur_p = m->prop_kind[vidx];
                 if (vt != TERRAIN_WATER && vt != TERRAIN_DEPOT &&
-                    cur_p != PROP_SANDBAGS && cur_p != PROP_RUINED_WALL && cur_p != PROP_SCRAP) {
+                    (cur_p == PROP_NONE || cur_p == PROP_STUMP || cur_p == PROP_CRATER ||
+                     cur_p == PROP_BUSH || cur_p == PROP_REEDS)) {
                     m->prop_kind[vidx] = PROP_SCRAP;
                     m->prop_hp[vidx] = 0u;
                 }
@@ -1927,9 +1928,6 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
 
         bool first_aimed = (!random_suppressive && u->shots_fired == 0u && u->suppression < 15.0f && sp < 0.35f);
         u->shots_fired++;
-        float rec_inc = (uk == UNIT_MG) ? 0.45f : ((uk == UNIT_SNIPER) ? 0.22f : 0.32f);
-        u->recoil += rec_inc;
-        if (u->recoil > 1.0f) u->recoil = 1.0f;
 
         uint8_t wkind = unit_weapon_kind(uk);
         float prec = unit_precision(u);
@@ -1940,6 +1938,10 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         float hit_prob = prec - range_pen - stance_pen + cov_aim;
         if (hit_prob < 0.18f) hit_prob = 0.18f;
         if (hit_prob > 0.98f) hit_prob = 0.98f;
+
+        float rec_inc = (uk == UNIT_MG) ? 0.45f : ((uk == UNIT_SNIPER) ? 0.22f : 0.32f);
+        u->recoil += rec_inc;
+        if (u->recoil > 1.0f) u->recoil = 1.0f;
 
         bool stray_shot = random_suppressive || (!first_aimed && rng_float(&w->fx_rng) > hit_prob);
         float imp_x = tx_pos, imp_y = ty_pos;
@@ -2007,41 +2009,43 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     }
                 }
             }
-            for (int ei = 0; ei < fac_cnt[enemy_f]; ei++) {
-                int k = fac_ids[enemy_f][ei];
-                unit_t* near_e = &w->units[k];
-                if (!near_e->active || near_e->garrison_bldg >= 0) continue;
-                float sdx = near_e->x - imp_x, sdy = near_e->y - imp_y;
-                float sd2 = sdx * sdx + sdy * sdy;
-                if (sd2 <= 0.70f * 0.70f) {
-                    bool nv = unit_is_vehicle((unit_kind_t)near_e->kind);
-                    int ntx = (int)floorf(near_e->x), nty = (int)floorf(near_e->y);
-                    float cdmg = map_tile_cover_dmg(m, ntx, nty, nv, is_indirect);
-                    float cs = map_tile_cover_supp(m, ntx, nty, nv);
-                    float sd = (nv ? dmg_veh : dmg_inf) * 0.85f * cdmg;
-                    bool bounce = (near_e->kind == UNIT_TANK && !unit_is_vehicle(uk));
-                    if (bounce) sd *= 0.15f;
-                    if (!nv && near_e->psych_state == PSYCH_PINNED) sd *= 0.72f;
-                    near_e->hp -= sd;
-                    near_e->suppression += supp_hit * 0.75f * cs;
-                    near_e->morale -= mor_hit * 0.75f * cs;
-                    if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
-                    if (near_e->morale < 0.0f) near_e->morale = 0.0f;
-                    if (near_e->hp <= 0.0f) {
-                        kill_unit(w, m, q, k, i, dx, dy);
-                    } else if (!nv) {
-                        spawn_blood_burst(w, near_e->x, near_e->y, dx, dy, 4, 0.8f);
-                        push_audio_event(w, near_e->x, near_e->y, AUDIO_EVT_HIT, 0u, 0u);
-                    } else {
-                        spawn_armor_burst(w, near_e->x, near_e->y, 4, 1);
-                        push_audio_event(w, near_e->x, near_e->y, AUDIO_EVT_HIT, 1u, bounce ? 2u : 0u);
+            if (wkind != 1u && wkind != 4u) {
+                for (int ei = 0; ei < fac_cnt[enemy_f]; ei++) {
+                    int k = fac_ids[enemy_f][ei];
+                    unit_t* near_e = &w->units[k];
+                    if (!near_e->active || near_e->garrison_bldg >= 0) continue;
+                    float sdx = near_e->x - imp_x, sdy = near_e->y - imp_y;
+                    float sd2 = sdx * sdx + sdy * sdy;
+                    if (sd2 <= 0.70f * 0.70f) {
+                        bool nv = unit_is_vehicle((unit_kind_t)near_e->kind);
+                        int ntx = (int)floorf(near_e->x), nty = (int)floorf(near_e->y);
+                        float cdmg = map_tile_cover_dmg(m, ntx, nty, nv, is_indirect);
+                        float cs = map_tile_cover_supp(m, ntx, nty, nv);
+                        float sd = (nv ? dmg_veh : dmg_inf) * 0.85f * cdmg;
+                        bool bounce = (near_e->kind == UNIT_TANK && !unit_is_vehicle(uk));
+                        if (bounce) sd *= 0.15f;
+                        if (!nv && near_e->psych_state == PSYCH_PINNED) sd *= 0.72f;
+                        near_e->hp -= sd;
+                        near_e->suppression += supp_hit * 0.75f * cs;
+                        near_e->morale -= mor_hit * 0.75f * cs;
+                        if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
+                        if (near_e->morale < 0.0f) near_e->morale = 0.0f;
+                        if (near_e->hp <= 0.0f) {
+                            kill_unit(w, m, q, k, i, dx, dy);
+                        } else if (!nv) {
+                            spawn_blood_burst(w, near_e->x, near_e->y, dx, dy, 4, 0.8f);
+                            push_audio_event(w, near_e->x, near_e->y, AUDIO_EVT_HIT, 0u, 0u);
+                        } else {
+                            spawn_armor_burst(w, near_e->x, near_e->y, 4, 1);
+                            push_audio_event(w, near_e->x, near_e->y, AUDIO_EVT_HIT, 1u, bounce ? 2u : 0u);
+                        }
+                    } else if (sd2 <= 1.65f * 1.65f) {
+                        bool nv = unit_is_vehicle((unit_kind_t)near_e->kind);
+                        int ntx = (int)floorf(near_e->x), nty = (int)floorf(near_e->y);
+                        float cs = map_tile_cover_supp(m, ntx, nty, nv);
+                        near_e->suppression += supp_hit * 0.40f * cs;
+                        if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
                     }
-                } else if (sd2 <= 1.65f * 1.65f) {
-                    bool nv = unit_is_vehicle((unit_kind_t)near_e->kind);
-                    int ntx = (int)floorf(near_e->x), nty = (int)floorf(near_e->y);
-                    float cs = map_tile_cover_supp(m, ntx, nty, nv);
-                    near_e->suppression += supp_hit * 0.40f * cs;
-                    if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
                 }
             }
         } else if (fire_bldg >= 0) {
@@ -2060,7 +2064,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
 
                 float eff_dmg = (tgt_veh ? dmg_veh : dmg_inf) * cov_d;
                 if (!tgt_veh && tgt->psych_state == PSYCH_PINNED) {
-                    eff_dmg *= 0.72f; /* hitting the dirt / prone cover */
+                    eff_dmg *= (cov_d > 0.65f) ? 0.72f : 0.88f; /* hitting the dirt / prone cover */
                 }
                 // Realistic armor bounce: small arms barely scratch heavy tank armor
                 bool armor_bounce = (tgt->kind == UNIT_TANK && !unit_is_vehicle(uk));
@@ -2096,7 +2100,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             float sr = (wkind == 4u) ? 3.2f : 2.5f;
             float sr2 = sr * sr;
             float sp_supp = (wkind == 4u) ? 40.0f : 25.0f;
-            float sp_dmg  = (wkind == 4u) ? 42.0f : 24.0f;
+            float sp_dmg  = (wkind == 4u) ? 42.0f : (stray_shot ? 38.0f : 24.0f);
             float sp_mor  = (wkind == 4u) ? 10.0f : 5.0f;
 
             for (int ei = 0; ei < fac_cnt[enemy_f]; ei++) {
@@ -2118,7 +2122,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     near_e->morale -= sp_mor * cs * fall;
                     if (sp_dmg > 0.0f) {
                         float sd = sp_dmg * r_bonus * cdmg * fall;
-                        if (!nv && near_e->psych_state == PSYCH_PINNED) sd *= 0.72f;
+                        if (!nv && near_e->psych_state == PSYCH_PINNED) sd *= (cdmg > 0.65f) ? 0.72f : 0.88f;
                         near_e->hp -= sd;
                     }
                     if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
@@ -2856,8 +2860,13 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     int id = fac_ids[1][fi];
                     const unit_t* ru = &w->units[id];
                     if (!ru->active || ru->state != UNIT_STATE_IDLE || ru->garrison_bldg >= 0) continue;
+                    if (ru->psych_state == PSYCH_PINNED || ru->target_id >= 0) continue;
                     if (ru->path_pending || ru->ammo == 0u) continue;
                     if (ru->kind == UNIT_SUPPLY || ru->kind == UNIT_MEDIC || ru->kind == UNIT_ARTILLERY) continue;
+                    if (!unit_is_vehicle((unit_kind_t)ru->kind)) {
+                        int rtx = (int)floorf(ru->x), rty = (int)floorf(ru->y);
+                        if (map_get_terrain(m, rtx, rty) == TERRAIN_TRENCH) continue;
+                    }
                     idle_red[idle_n++] = (uint16_t)id;
                 }
                 int target_blue = -1;

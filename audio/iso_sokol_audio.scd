@@ -210,7 +210,7 @@ s.waitForBoot({
         var env = EnvGen.kr(Env.perc(0.003, 0.68, 1, -3), doneAction: 2);
         var sub = SinOsc.ar(XLine.kr(Rand(98, 132), 26, 0.38)) * env * 1.15;
         var dirt = LPF.ar(BrownNoise.ar(1.3) + PinkNoise.ar(0.7), XLine.kr(1900, 150, 0.52)) * env;
-        var ice = HPF.ar(Ringz.ar(Dust.ar(28) + Impulse.ar(0), Rand(1600, 3200), 0.09), 1200) * ic * 0.65;
+        var ice = HPF.ar(Ringz.ar(Dust.ar(28) + Impulse.ar(0), Rand(1600, 3200), 0.09), 1200) * env * ic * 0.65;
         var sig = (sub + dirt + ice).tanh * amp * 0.56;
         Out.ar(out, Pan2.ar(sig, pan));
     }).add;

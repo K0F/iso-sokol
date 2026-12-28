@@ -118,7 +118,9 @@ void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enable
     a->last_gore_t = -10.0;
     a->last_wreck_t = -10.0;
     a->last_bldg_hit_t = -10.0;
-    a->last_psych_t = -10.0;
+    a->last_rout_t = -10.0;
+    a->last_pinned_t = -10.0;
+    a->last_vet_t = -10.0;
     a->last_collapse_t = -10.0;
     a->last_reload_t = -10.0;
     a->last_impact_t = -10.0;
@@ -399,8 +401,16 @@ void osc_audio_emit_events(
                 break;
 
             case AUDIO_EVT_PSYCH:
-                if (now_sec - a->last_psych_t < (e->subtype == 2u ? 0.14 : 0.35)) continue;
-                a->last_psych_t = now_sec;
+                if (e->subtype == 0u) {
+                    if (now_sec - a->last_rout_t < 0.35) continue;
+                    a->last_rout_t = now_sec;
+                } else if (e->subtype == 1u) {
+                    if (now_sec - a->last_pinned_t < 0.25) continue;
+                    a->last_pinned_t = now_sec;
+                } else {
+                    if (now_sec - a->last_vet_t < 0.14) continue;
+                    a->last_vet_t = now_sec;
+                }
                 len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/psych", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
                 break;
 

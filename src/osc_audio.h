@@ -21,7 +21,9 @@ typedef struct {
     double last_gore_t;
     double last_wreck_t;
     double last_bldg_hit_t;
-    double last_psych_t;
+    double last_rout_t;
+    double last_pinned_t;
+    double last_vet_t;
     double last_collapse_t;
     double last_reload_t;
     double last_impact_t;

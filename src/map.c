@@ -196,9 +196,10 @@ void map_add_scrap(map_t* m, int tx, int ty, int amount) {
     int v = (int)m->scrap[idx] + amount;
     if (v > 255) v = 255;
     m->scrap[idx] = (uint8_t)v;
-    if (m->bldg_at[idx] < 0 && m->terrain[idx] != TERRAIN_WATER && m->terrain[idx] != TERRAIN_ROCK) {
+    if (m->bldg_at[idx] < 0 && m->terrain[idx] != TERRAIN_WATER &&
+        m->terrain[idx] != TERRAIN_ROCK && m->terrain[idx] != TERRAIN_DEPOT) {
         uint8_t pk = m->prop_kind[idx];
-        if (pk == PROP_NONE || pk == PROP_STUMP || pk == PROP_RUINED_WALL ||
+        if (pk == PROP_NONE || pk == PROP_STUMP ||
             pk == PROP_CRATER || pk == PROP_BUSH || pk == PROP_REEDS) {
             m->prop_kind[idx] = (uint8_t)PROP_SCRAP;
             m->prop_hp[idx] = 0u;

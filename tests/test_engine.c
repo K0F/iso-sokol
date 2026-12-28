@@ -2991,6 +2991,120 @@ static void test_m3app_full_fight_sonification_events(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_m3app_fix_scrap_double_dip_psych_throttle_and_ai_pinned(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // Fix #1: map_add_scrap must never overwrite TERRAIN_DEPOT or PROP_RUINED_WALL;
+    //         tank death on depot or standing birch must preserve depot/birch
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_add_depot(m, 16, 10, 0u);
+    m->prop_kind[12 * m->w + 16] = PROP_RUINED_WALL;
+    map_add_scrap(m, 16, 10, 60);
+    map_add_scrap(m, 16, 12, 60);
+    ASSERT_EQ_INT(m->prop_kind[10 * m->w + 16], PROP_NONE);
+    ASSERT_EQ_INT(m->prop_kind[12 * m->w + 16], PROP_RUINED_WALL);
+
+    // Tank killed while standing on a birch forest tile preserves PROP_BIRCH
+    map_set_terrain(m, 18, 18, TERRAIN_FOREST);
+    m->prop_kind[18 * m->w + 18] = PROP_BIRCH;
+    m->prop_hp[18 * m->w + 18] = 60u;
+    int etnk = units_spawn(w, m, UNIT_TANK, 1u, 18.5f, 18.5f);
+    int fsn  = units_spawn(w, m, UNIT_SOLDIER, 0u, 15.5f, 18.5f);
+    ASSERT_TRUE(etnk >= 0 && fsn >= 0);
+    w->units[etnk].hp = 1.0f;
+    w->units[etnk].ammo = 0u;
+    for (int t = 0; t < 10 && w->units[etnk].active; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[etnk].active);
+    ASSERT_EQ_INT(m->prop_kind[18 * m->w + 18], PROP_BIRCH);
+
+    // Fix #2: Stray HE shell must NOT double-dip (unit hit once by HE splash, never 0.85*direct + splash)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int tk = units_spawn(w, m, UNIT_TANK, 0u, 10.5f, 10.5f);
+    int e_tgt = units_spawn(w, m, UNIT_SOLDIER, 1u, 16.5f, 10.5f);
+    int bystanders[8];
+    int bn = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            bystanders[bn++] = units_spawn(w, m, UNIT_SOLDIER, 1u, 16.5f + (float)dx * 0.65f, 10.5f + (float)dy * 0.65f);
+        }
+    }
+    ASSERT_TRUE(tk >= 0 && e_tgt >= 0 && bn == 8);
+    w->units[e_tgt].ammo = 0u;
+    for (int b = 0; b < bn; b++) w->units[bystanders[b]].ammo = 0u;
+    float max_single_dmg = 0.0f;
+    for (int attempt = 0; attempt < 25; attempt++) {
+        w->units[e_tgt].hp = 100.0f; w->units[e_tgt].active = true;
+        for (int b = 0; b < bn; b++) { w->units[bystanders[b]].hp = 100.0f; w->units[bystanders[b]].active = true; }
+        w->units[tk].fire_cd = 0.0f;
+        w->units[tk].shots_fired = 1u;
+        w->units[tk].recoil = 1.0f;
+        w->units[tk].suppression = 95.0f;
+        w->units[tk].psych_state = PSYCH_PINNED;
+        w->units[tk].ammo = 10u;
+        w->units[tk].xp = 0u;
+        w->units[tk].frags = 0u;
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        if (w->tracer_count > 0) {
+            const tracer_t* tr = &w->tracers[w->tracer_count - 1];
+            if (hypotf(tr->x1 - 16.5f, tr->y1 - 10.5f) > 0.10f) {
+                for (int b = 0; b < bn; b++) {
+                    float d = 100.0f - w->units[bystanders[b]].hp;
+                    if (d > max_single_dmg) max_single_dmg = d;
+                }
+                float dtgt = 100.0f - w->units[e_tgt].hp;
+                if (dtgt > max_single_dmg) max_single_dmg = dtgt;
+            }
+        }
+    }
+    ASSERT_TRUE(max_single_dmg > 10.0f && max_single_dmg < 45.0f);
+
+    // Fix #3: Dedicated psych rate-limiters so PINNED/FRAG never silence ROUTED
+    osc_audio_t oa;
+    osc_audio_init(&oa, "127.0.0.1", 57120u, false);
+    oa.enabled = true;
+    iso_vec2_t cam = iso_world_to_screen(10.5f, 10.5f);
+    w->audio_event_count = 0;
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_PSYCH, 1u, 0u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_PSYCH, 2u, 0u };
+    osc_audio_emit_events(&oa, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 1.00);
+    w->audio_event_count = 0;
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ 10.5f, 10.5f, AUDIO_EVT_PSYCH, 0u, 0u };
+    osc_audio_emit_events(&oa, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 1.05);
+    ASSERT_EQ_INT((int)oa.packets_sent, 3);
+    osc_audio_shutdown(&oa);
+
+    // Fix #5: Enemy AI wave must NOT pull PSYCH_PINNED units out of cover, while steady reserve advances
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->ai_enabled = true;
+    w->ai_attack_timer = 0.02f;
+    map_set_terrain(m, 20, 14, TERRAIN_TRENCH);
+    int b0 = units_spawn(w, m, UNIT_SOLDIER, 0u, 6.5f, 14.5f);
+    int r_pin = units_spawn(w, m, UNIT_SOLDIER, 1u, 20.5f, 14.5f);
+    int r_res = units_spawn(w, m, UNIT_SOLDIER, 1u, 24.5f, 14.5f);
+    ASSERT_TRUE(b0 >= 0 && r_pin >= 0 && r_res >= 0);
+    w->units[r_pin].suppression = 80.0f;
+    w->units[r_pin].psych_state = PSYCH_PINNED;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[r_pin].state, UNIT_STATE_IDLE);
+    ASSERT_EQ_INT(w->units[r_res].state, UNIT_STATE_MOVING);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -3113,6 +3227,7 @@ int main(void) {
     RUN_TEST(test_m3app_less_panic_prone_and_inplace_cover);
     RUN_TEST(test_m3app_ms_reload_frag_xp_and_collateral_shots);
     RUN_TEST(test_m3app_full_fight_sonification_events);
+    RUN_TEST(test_m3app_fix_scrap_double_dip_psych_throttle_and_ai_pinned);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

@@ -2509,6 +2509,52 @@ static void test_m3ap_high_ground_combat_and_slopes(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_m3ap_fix_map_init_continuity_los_and_bldg_range(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. map_init MUST zero height[] (prevents stale heights across map reuse)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    map_set_height(m, 5, 5, 3u);
+    ASSERT_EQ_INT(map_get_height(m, 5, 5), 3);
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    ASSERT_EQ_INT(map_get_height(m, 5, 5), 0);
+
+    // 2. map_get_height_at MUST be C0-continuous across |dh|==1 border (no 2.1px vertical snap)
+    map_set_height(m, 10, 10, 1u);
+    float hl = map_get_height_at(m, 9.999f, 10.5f);
+    float hr = map_get_height_at(m, 10.001f, 10.5f);
+    ASSERT_TRUE(fabsf(hl - hr) < 0.02f);
+
+    // 3. astar_los_clear_ex MUST check 3D ridge elevation on exact diagonal corner crossings
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    map_set_height(m, 10, 11, 2u);
+    map_set_height(m, 11, 10, 2u);
+    ASSERT_TRUE(!astar_los_clear_ex(m, 8.5f, 8.5f, 13.5f, 13.5f, -1, -1));
+
+    // 4. units_order_building_interact MUST apply high-ground direct-fire range (-1.5 uphill => eff 4.0)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_set_height(m, 14, 10, 1u);
+    map_set_height(m, 15, 10, 2u);
+    int bnk = map_add_building(m, 15, 10, BLDG_BUNKER, 1u, 0u);
+    ASSERT_TRUE(bnk >= 0);
+    m->buildings[bnk].occupant_count = 1u;
+    m->buildings[bnk].occupant_faction = 1u; /* enemy-occupied so friendly infantry attacks instead of entering */
+    int sol = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 10.5f); /* d=5.0 <= 5.5 flat, > 4.0 uphill! */
+    ASSERT_TRUE(sol >= 0);
+    w->units[sol].selected = true;
+    units_order_building_interact(w, m, astar, q, bnk);
+    ASSERT_EQ_INT(w->units[sol].target_bldg, bnk);
+    ASSERT_TRUE(w->units[sol].state == UNIT_STATE_MOVING || w->units[sol].path_pending);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -2626,6 +2672,7 @@ int main(void) {
     RUN_TEST(test_m3ap_elevation_astar_cliffs_and_los);
     RUN_TEST(test_m3ap_demo_height_invariants_and_raycast);
     RUN_TEST(test_m3ap_high_ground_combat_and_slopes);
+    RUN_TEST(test_m3ap_fix_map_init_continuity_los_and_bldg_range);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

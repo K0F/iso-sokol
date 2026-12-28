@@ -574,6 +574,7 @@ void map_init(map_t* m, int w, int h, terrain_t fill) {
     m->freeze_level = 0.0f;
     int n = w * h;
     memset(m->terrain, (uint8_t)fill, (size_t)n);
+    memset(m->height, 0, (size_t)n);
     memset(m->prop_kind, 0, (size_t)n);
     memset(m->prop_hp, 0, (size_t)n);
     memset(m->scrap, 0, (size_t)n);
@@ -678,7 +679,7 @@ float map_get_height_at(const map_t* m, float wx, float wy) {
             adj += fabsf(fy) * (float)dh;
         }
     }
-    float out = h0 + adj * 0.65f;
+    float out = h0 + adj;
     if (out < 0.0f) out = 0.0f;
     if (out > (float)MAP_MAX_HEIGHT) out = (float)MAP_MAX_HEIGHT;
     return out;

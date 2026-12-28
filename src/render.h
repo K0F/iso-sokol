@@ -13,7 +13,8 @@
 #include "units.h"
 
 #define RENDER_MAX_INSTANCES 65536
-#define RENDER_MAX_SORT 32768
+#define RENDER_HUD_RESERVE 4096
+#define RENDER_MAX_SORT 65536
 
 typedef struct {
     float x, y, w, h;
@@ -58,6 +59,7 @@ typedef struct render_state {
     sprite_instance_t instances[RENDER_MAX_INSTANCES];
     render_sort_item_t sort_items[RENDER_MAX_SORT];
     int inst_count;
+    int inst_limit;
 } render_state_t;
 
 void render_init(render_state_t* r, const atlas_t* atlas);

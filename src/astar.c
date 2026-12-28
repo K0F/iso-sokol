@@ -168,9 +168,21 @@ static inline bool tile_sight_clear_ex(const map_t* m, int tx, int ty, int ignor
     return true;
 }
 
+static inline bool los_ridge_blocked(
+    const map_t* m, int tx, int ty,
+    float x0, float y0, float dx, float dy, float inv_len2,
+    float z0, float z1)
+{
+    float proj_t = (((float)tx + 0.5f - x0) * dx + ((float)ty + 0.5f - y0) * dy) * inv_len2;
+    if (proj_t < 0.0f) proj_t = 0.0f;
+    if (proj_t > 1.0f) proj_t = 1.0f;
+    float ray_z = z0 + (z1 - z0) * proj_t;
+    return (float)map_get_height(m, tx, ty) > ray_z + 0.05f;
+}
+
 // 2D supercover Amanatides-Woo DDA sight LOS:
 // shoots across water, blocked by rock, active buildings (except ignored garrison endpoints),
-// and deep forest (> 2 intermediate standing-tree tiles; stripped stumps do NOT block!).
+// intervening higher terrain ridges, and deep forest (> 2 intermediate standing-tree tiles).
 bool astar_los_clear_ex(const map_t* m, float x0, float y0, float x1, float y1, int ignore_bldg_a, int ignore_bldg_b) {
     int sx = (int)floorf(x0);
     int sy = (int)floorf(y0);
@@ -205,8 +217,14 @@ bool astar_los_clear_ex(const map_t* m, float x0, float y0, float x1, float y1, 
         if (x == bx && y == by) return true;
         float diff = t_max_x - t_max_y;
         if (fabsf(diff) < 1e-4f) {
-            if (!tile_sight_clear_ex(m, x + step_x, y, ignore_bldg_a, ignore_bldg_b) ||
-                !tile_sight_clear_ex(m, x, y + step_y, ignore_bldg_a, ignore_bldg_b)) {
+            int cx1 = x + step_x, cy1 = y;
+            int cx2 = x, cy2 = y + step_y;
+            if (!tile_sight_clear_ex(m, cx1, cy1, ignore_bldg_a, ignore_bldg_b) ||
+                !tile_sight_clear_ex(m, cx2, cy2, ignore_bldg_a, ignore_bldg_b)) {
+                return false;
+            }
+            if ((!(cx1 == bx && cy1 == by) && los_ridge_blocked(m, cx1, cy1, x0, y0, dx, dy, inv_len2, z0, z1)) ||
+                (!(cx2 == bx && cy2 == by) && los_ridge_blocked(m, cx2, cy2, x0, y0, dx, dy, inv_len2, z0, z1))) {
                 return false;
             }
             x += step_x;
@@ -222,12 +240,7 @@ bool astar_los_clear_ex(const map_t* m, float x0, float y0, float x1, float y1, 
         }
         if (!tile_sight_clear_ex(m, x, y, ignore_bldg_a, ignore_bldg_b)) return false;
         if (!(x == bx && y == by)) {
-            // 3D ridge elevation occlusion: intervening tile higher than sight ray blocks direct fire
-            float proj_t = (((float)x + 0.5f - x0) * dx + ((float)y + 0.5f - y0) * dy) * inv_len2;
-            if (proj_t < 0.0f) proj_t = 0.0f;
-            if (proj_t > 1.0f) proj_t = 1.0f;
-            float ray_z = z0 + (z1 - z0) * proj_t;
-            if ((float)map_get_height(m, x, y) > ray_z + 0.05f) return false;
+            if (los_ridge_blocked(m, x, y, x0, y0, dx, dy, inv_len2, z0, z1)) return false;
 
             if (map_get_terrain(m, x, y) == TERRAIN_FOREST && map_tile_has_standing_tree(m, x, y)) {
                 forest_tiles++;

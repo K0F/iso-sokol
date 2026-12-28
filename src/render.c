@@ -53,7 +53,7 @@ static inline void push_sprite(
     render_state_t* r, const atlas_t* atlas, sprite_id_t id,
     float iso_x, float iso_y, uint32_t color)
 {
-    if (r->inst_count >= RENDER_MAX_INSTANCES) return;
+    if (r->inst_count >= r->inst_limit) return;
     const sprite_rect_t* sr = &atlas->rects[id];
     r->instances[r->inst_count++] = (sprite_instance_t){
         .x = iso_x - sr->pivot_x,
@@ -72,7 +72,7 @@ static inline void push_rect_px(
     render_state_t* r, const atlas_t* atlas,
     float x, float y, float w, float h, uint32_t color)
 {
-    if (r->inst_count >= RENDER_MAX_INSTANCES) return;
+    if (r->inst_count >= r->inst_limit) return;
     const sprite_rect_t* sr = &atlas->rects[SPR_WHITE_PX];
     r->instances[r->inst_count++] = (sprite_instance_t){
         .x = x,
@@ -106,7 +106,7 @@ static void push_semplice_text(
             continue;
         }
         int gi = (int)ch - ATLAS_FONT_FIRST;
-        if (gi > 0 && r->inst_count < RENDER_MAX_INSTANCES) {
+        if (gi > 0 && r->inst_count < r->inst_limit) {
             const sprite_rect_t* sr = &atlas->rects[SPR_FONT_BASE + gi];
             r->instances[r->inst_count++] = (sprite_instance_t){
                 .x = cx + (float)atlas->font_xoff[gi],
@@ -887,8 +887,10 @@ void render_frame(
     if (vp_w < 1.0f || vp_h < 1.0f) return;
 
     r->inst_count = 0;
+    r->inst_limit = RENDER_MAX_INSTANCES - RENDER_HUD_RESERVE;
 
-    // 1. Collect all visible tiles, decals, props, rocks, buildings, units, particles into unified tile-bucket depth sort
+    // 1. Layer 0: Frustum-culled elevated terrain & shaded cliff/embankment walls (strict back-to-front)
+    // Drawn strictly underneath all decals & movable sprites so ground tiles NEVER clip unit treads/feet!
     iso_tile_bounds_t bounds = iso_visible_tile_bounds(
         view->cam_x, view->cam_y, view->zoom, vp_w, vp_h, m->w, m->h, 6);
 
@@ -897,113 +899,9 @@ void render_frame(
     for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
         for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
             int idx = ty * m->w + tx;
-            float base_d = (float)(tx + ty);
-            if (sort_count < RENDER_MAX_SORT) {
-                r->sort_items[sort_count++] = (render_sort_item_t){
-                    .depth = base_d + 0.00f,
-                    .idx = (uint16_t)idx,
-                    .kind = 5u
-                };
-            }
-            vis_tiles++;
+            uint8_t h = m->height[idx];
+            terrain_t t = (terrain_t)m->terrain[idx];
 
-            if ((terrain_t)m->terrain[idx] == TERRAIN_ROCK && sort_count < RENDER_MAX_SORT) {
-                r->sort_items[sort_count++] = (render_sort_item_t){
-                    .depth = base_d + 0.60f,
-                    .idx = (uint16_t)idx,
-                    .kind = 1u
-                };
-            } else if (m->prop_kind[idx] != PROP_NONE && m->bldg_at[idx] < 0 && sort_count < RENDER_MAX_SORT) {
-                uint8_t pk = m->prop_kind[idx];
-                bool flat_prop = (pk == PROP_STUMP || pk == PROP_RUINED_WALL || pk == PROP_SCRAP);
-                r->sort_items[sort_count++] = (render_sort_item_t){
-                    .depth = base_d + (flat_prop ? 0.25f : 0.62f),
-                    .idx = (uint16_t)idx,
-                    .kind = 4u
-                };
-            }
-        }
-    }
-    view->visible_tiles = vis_tiles;
-
-    // 2. Collect visible ground decals (tracks, blood pools, corpses, wrecks) at tile_depth + 0.15
-    int start_idx = (w->decal_count == UNIT_MAX_DECALS) ? w->decal_head : 0;
-    for (int k = 0; k < w->decal_count && sort_count < RENDER_MAX_SORT; k++) {
-        int di = (start_idx + k) % UNIT_MAX_DECALS;
-        const decal_t* d = &w->decals[di];
-        int tx = (int)floorf(d->x);
-        int ty = (int)floorf(d->y);
-        if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
-        r->sort_items[sort_count++] = (render_sort_item_t){
-            .depth = (float)(tx + ty) + 0.15f,
-            .idx = (uint16_t)di,
-            .kind = 6u
-        };
-    }
-
-    // 3. Collect visible buildings, living units & particles
-    for (int b = 0; b < m->building_count && sort_count < RENDER_MAX_SORT; b++) {
-        const building_t* bl = &m->buildings[b];
-        if (!bl->active) continue;
-        if (bl->tx + bl->w < bounds.min_tx || bl->tx > bounds.max_tx ||
-            bl->ty + bl->h < bounds.min_ty || bl->ty > bounds.max_ty) continue;
-        int front_x = bl->tx + (int)bl->w - 1;
-        int front_y = bl->ty + (int)bl->h - 1;
-        r->sort_items[sort_count++] = (render_sort_item_t){
-            .depth = (float)(front_x + front_y) + 0.82f,
-            .idx = (uint16_t)b,
-            .kind = 3u
-        };
-    }
-
-    int vis_units = 0;
-    for (int i = 0; i < MAX_UNITS; i++) {
-        const unit_t* u = &w->units[i];
-        if (!u->active || u->garrison_bldg >= 0) continue;
-        int tx = (int)floorf(u->x);
-        int ty = (int)floorf(u->y);
-        if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
-
-        vis_units++;
-        if (sort_count < RENDER_MAX_SORT) {
-            float fx = u->x - (float)tx;
-            float fy = u->y - (float)ty;
-            float frac = 0.5f * (fx + fy);
-            if (frac < 0.0f) frac = 0.0f;
-            if (frac > 1.0f) frac = 1.0f;
-            r->sort_items[sort_count++] = (render_sort_item_t){
-                .depth = (float)(tx + ty) + 0.35f + 0.46f * frac,
-                .idx = (uint16_t)i,
-                .kind = 0u
-            };
-        }
-    }
-
-    for (int i = 0; i < w->particle_count && sort_count < RENDER_MAX_SORT; i++) {
-        const particle_t* pt = &w->particles[i];
-        int tx = (int)floorf(pt->x);
-        int ty = (int)floorf(pt->y);
-        if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
-        r->sort_items[sort_count++] = (render_sort_item_t){
-            .depth = (float)(tx + ty) + 0.88f,
-            .idx = (uint16_t)i,
-            .kind = 2u
-        };
-    }
-    view->visible_units = vis_units;
-
-    // 4. Unified back-to-front tile-bucket depth sort (hills properly occlude rear units & decals)
-    shell_sort_items(r->sort_items, sort_count);
-
-    for (int si = 0; si < sort_count; si++) {
-        const render_sort_item_t* it = &r->sort_items[si];
-        if (it->kind == 5u) {
-            int tx = it->idx % m->w;
-            int ty = it->idx / m->w;
-            uint8_t h = m->height[it->idx];
-            terrain_t t = (terrain_t)m->terrain[it->idx];
-
-            // Emit shaded SE/SW cliff & embankment walls down to front neighbor elevations
             if (h > 0u) {
                 uint8_t h_sw = map_in_bounds(m, tx, ty + 1) ? m->height[(ty + 1) * m->w + tx] : 0u;
                 uint8_t h_se = map_in_bounds(m, tx + 1, ty) ? m->height[ty * m->w + (tx + 1)] : 0u;
@@ -1035,10 +933,40 @@ void render_frame(
             sprite_id_t sid = flat_tile_sprite(m, tx, ty, &tint);
             iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)h);
             push_sprite(r, atlas, sid, p.x, p.y, tint);
-            continue;
+            vis_tiles++;
+
+            if (t == TERRAIN_ROCK && sort_count < RENDER_MAX_SORT) {
+                r->sort_items[sort_count++] = (render_sort_item_t){
+                    .depth = iso_depth_key((float)tx + 0.5f, (float)ty + 0.5f),
+                    .idx = (uint16_t)idx,
+                    .kind = 1u
+                };
+            } else if (m->prop_kind[idx] != PROP_NONE && m->bldg_at[idx] < 0) {
+                uint8_t pk = m->prop_kind[idx];
+                bool flat_prop = (pk == PROP_STUMP || pk == PROP_RUINED_WALL || pk == PROP_SCRAP);
+                if (!flat_prop && sort_count < RENDER_MAX_SORT) {
+                    r->sort_items[sort_count++] = (render_sort_item_t){
+                        .depth = iso_depth_key((float)tx + 0.5f, (float)ty + 0.5f) + 0.02f,
+                        .idx = (uint16_t)idx,
+                        .kind = 4u
+                    };
+                }
+            }
         }
-        if (it->kind == 6u) {
-            const decal_t* d = &w->decals[it->idx];
+    }
+    view->visible_tiles = vis_tiles;
+
+    // 2. Layer 1: Deterministic layered ground decals (tracks -> blood -> corpses -> wrecks) & flat rubble/stump/scrap props
+    int start_idx = (w->decal_count == UNIT_MAX_DECALS) ? w->decal_head : 0;
+    for (uint8_t pass_kind = 0; pass_kind <= 3u; pass_kind++) {
+        for (int k = 0; k < w->decal_count; k++) {
+            int di = (start_idx + k) % UNIT_MAX_DECALS;
+            const decal_t* d = &w->decals[di];
+            if (d->kind != pass_kind) continue;
+            int tx = (int)floorf(d->x);
+            int ty = (int)floorf(d->y);
+            if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
+
             iso_vec2_t p = iso_world_to_screen_h(d->x, d->y, map_get_height_at(m, d->x, d->y));
             if (d->kind == DECAL_TRACK) {
                 sprite_id_t sid = (sprite_id_t)(SPR_TRACK_BASE + (d->dir & 7u));
@@ -1062,8 +990,70 @@ void render_frame(
                                 : ((d->subtype == 2u) ? SPR_WRECK_ARTY : SPR_WRECK_SUPPLY);
                 push_sprite(r, atlas, sid, p.x, p.y, abgr(255, 255, 255, 255));
             }
-            continue;
         }
+    }
+    for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
+        for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
+            int idx = ty * m->w + tx;
+            if (m->bldg_at[idx] >= 0) continue;
+            uint8_t pk = m->prop_kind[idx];
+            if (pk == PROP_STUMP || pk == PROP_RUINED_WALL || pk == PROP_SCRAP) {
+                iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)m->height[idx]);
+                sprite_id_t psid = prop_sprite_id(pk, m->variant[idx]);
+                push_sprite(r, atlas, psid, p.x, p.y, apply_frost_tint(abgr(240, 242, 245, 255), m->freeze_level));
+            }
+        }
+    }
+
+    // 3. Layer 2: Collect buildings, living units & particles for entity-only depth sort (never clipped by land!)
+    for (int b = 0; b < m->building_count && sort_count < RENDER_MAX_SORT; b++) {
+        const building_t* bl = &m->buildings[b];
+        if (!bl->active) continue;
+        if (bl->tx + bl->w < bounds.min_tx || bl->tx > bounds.max_tx ||
+            bl->ty + bl->h < bounds.min_ty || bl->ty > bounds.max_ty) continue;
+        r->sort_items[sort_count++] = (render_sort_item_t){
+            .depth = iso_depth_key((float)bl->tx + (float)bl->w * 0.5f, (float)bl->ty + (float)bl->h * 0.5f) + 0.04f,
+            .idx = (uint16_t)b,
+            .kind = 3u
+        };
+    }
+
+    int vis_units = 0;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        const unit_t* u = &w->units[i];
+        if (!u->active || u->garrison_bldg >= 0) continue;
+        int tx = (int)floorf(u->x);
+        int ty = (int)floorf(u->y);
+        if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
+
+        vis_units++;
+        if (sort_count < RENDER_MAX_SORT) {
+            r->sort_items[sort_count++] = (render_sort_item_t){
+                .depth = iso_depth_key(u->x, u->y),
+                .idx = (uint16_t)i,
+                .kind = 0u
+            };
+        }
+    }
+
+    for (int i = 0; i < w->particle_count && sort_count < RENDER_MAX_SORT; i++) {
+        const particle_t* pt = &w->particles[i];
+        int tx = (int)floorf(pt->x);
+        int ty = (int)floorf(pt->y);
+        if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
+        r->sort_items[sort_count++] = (render_sort_item_t){
+            .depth = iso_depth_key(pt->x, pt->y) + 0.08f,
+            .idx = (uint16_t)i,
+            .kind = 2u
+        };
+    }
+    view->visible_units = vis_units;
+
+    // 4. Depth-sorted standing entities (rocks, trees/walls, buildings, living units + shadows, particles)
+    shell_sort_items(r->sort_items, sort_count);
+
+    for (int si = 0; si < sort_count; si++) {
+        const render_sort_item_t* it = &r->sort_items[si];
         if (it->kind == 1u) {
             int tx = it->idx % m->w;
             int ty = it->idx / m->w;
@@ -1204,7 +1194,8 @@ void render_frame(
     }
     const int world_end = r->inst_count;
 
-    // 5. Screen-space HUD batch (native 1:1 Semplice Regular 8px + dark translucent strips)
+    // 5. Screen-space HUD batch (uses reserved HUD instance headroom so dense terrain never drops HUD)
+    r->inst_limit = RENDER_MAX_INSTANCES;
     emit_hud_batch(r, m, w, q, atlas, view, vp_w, vp_h);
     const int total_end = r->inst_count;
 

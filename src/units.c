@@ -813,6 +813,14 @@ void units_order_move(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_
     order_group_to_tile(w, m, astar, q, ids, n, gx, gy, true, true);
 }
 
+static inline float elev_direct_range(float base_eff_range, int shooter_h, int target_h) {
+    float bonus = (float)(shooter_h - target_h);
+    if (bonus < -1.5f) bonus = -1.5f;
+    if (bonus >  2.5f) bonus =  2.5f;
+    float r = base_eff_range + bonus;
+    return (r < 1.5f) ? 1.5f : r;
+}
+
 void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int bldg_id) {
     if (!m || bldg_id < 0 || bldg_id >= m->building_count) return;
     building_t* b = &m->buildings[bldg_id];
@@ -855,6 +863,12 @@ void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar
             u->target_bldg = (int8_t)bldg_id;
             u->enter_bldg = -1;
             float r = unit_attack_range((unit_kind_t)u->kind);
+            if (u->kind != UNIT_ARTILLERY) {
+                if (u->garrison_bldg >= 0) r += 1.5f;
+                int sh = (int)map_get_height(m, (int)floorf(u->x), (int)floorf(u->y));
+                int bh = (int)map_get_height(m, b->tx, b->ty);
+                r = elev_direct_range(r, sh, bh);
+            }
             float min_r = unit_min_attack_range((unit_kind_t)u->kind);
             float dx = bcx - u->x, dy = bcy - u->y;
             float d = sqrtf(dx * dx + dy * dy);
@@ -1669,15 +1683,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 float bcy = (float)tb->ty + (float)tb->h * 0.5f;
                 float dx = bcx - u->x, dy = bcy - u->y;
                 float d2 = dx * dx + dy * dy;
-                float b_rng = eff_range;
-                if (!is_indirect) {
-                    int th = (int)map_get_height(m, tb->tx, tb->ty);
-                    float bonus = (float)(shooter_h - th);
-                    if (bonus < -1.5f) bonus = -1.5f;
-                    if (bonus > 2.5f) bonus = 2.5f;
-                    b_rng += bonus;
-                    if (b_rng < 1.5f) b_rng = 1.5f;
-                }
+                float b_rng = is_indirect ? eff_range : elev_direct_range(eff_range, shooter_h, (int)map_get_height(m, tb->tx, tb->ty));
                 if (d2 >= min_r2 && d2 <= b_rng * b_rng) {
                     if (is_indirect || astar_los_clear_ex(m, u->x, u->y, bcx, bcy, u->garrison_bldg, u->target_bldg)) {
                         fire_bldg = u->target_bldg;
@@ -1704,15 +1710,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 float dy = e->y - u->y;
                 float d2 = dx * dx + dy * dy;
                 if (d2 < min_r2 || d2 >= best_d2) continue;
-                float e_rng = eff_range;
-                if (!is_indirect) {
-                    int th = (int)map_get_height(m, (int)floorf(e->x), (int)floorf(e->y));
-                    float bonus = (float)(shooter_h - th);
-                    if (bonus < -1.5f) bonus = -1.5f;
-                    if (bonus > 2.5f) bonus = 2.5f;
-                    e_rng += bonus;
-                    if (e_rng < 1.5f) e_rng = 1.5f;
-                }
+                float e_rng = is_indirect ? eff_range : elev_direct_range(eff_range, shooter_h, (int)map_get_height(m, (int)floorf(e->x), (int)floorf(e->y)));
                 if (d2 <= e_rng * e_rng) {
                     if (is_indirect || astar_los_clear_ex(m, u->x, u->y, e->x, e->y, u->garrison_bldg, e->garrison_bldg)) {
                         best_d2 = d2;
@@ -1734,15 +1732,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 float dx = bcx - u->x, dy = bcy - u->y;
                 float d2 = dx * dx + dy * dy;
                 if (d2 < min_r2 || d2 >= bd2_best) continue;
-                float b_rng = eff_range;
-                if (!is_indirect) {
-                    int th = (int)map_get_height(m, bl->tx, bl->ty);
-                    float bonus = (float)(shooter_h - th);
-                    if (bonus < -1.5f) bonus = -1.5f;
-                    if (bonus > 2.5f) bonus = 2.5f;
-                    b_rng += bonus;
-                    if (b_rng < 1.5f) b_rng = 1.5f;
-                }
+                float b_rng = is_indirect ? eff_range : elev_direct_range(eff_range, shooter_h, (int)map_get_height(m, bl->tx, bl->ty));
                 if (d2 <= b_rng * b_rng) {
                     if (is_indirect || astar_los_clear_ex(m, u->x, u->y, bcx, bcy, u->garrison_bldg, b)) {
                         bd2_best = d2;

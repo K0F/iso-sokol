@@ -63,6 +63,8 @@ typedef struct {
     int rendered_frames;
     bool smoke_march;
     bool smoke_freeze;
+    bool smoke_nofow;
+    bool smoke_airstrike;
     bool cli_no_audio;
     int slog_errors;
     double last_weather_sync_sec;
@@ -72,6 +74,8 @@ static app_state_t* g_app = NULL;
 static int g_cli_smoke_frames = 0;
 static bool g_cli_smoke_march = false;
 static bool g_cli_smoke_freeze = false;
+static bool g_cli_smoke_nofow = false;
+static bool g_cli_smoke_airstrike = false;
 static bool g_cli_no_audio = false;
 static bool g_atexit_registered = false;
 static volatile sig_atomic_t g_sig_quit = 0;
@@ -162,6 +166,8 @@ static int pick_building_at_screen(float sx, float sy) {
     for (int b = 0; b < g_app->map.building_count; b++) {
         const building_t* bl = &g_app->map.buildings[b];
         if (!bl->active) continue;
+        if (g_app->world.fog_enabled &&
+            units_tile_fog(&g_app->world, 0u, bl->tx, bl->ty) == FOG_UNEXPLORED) continue;
         float cx = (float)bl->tx + (float)bl->w * 0.5f;
         float cy = (float)bl->ty + (float)bl->h * 0.5f;
         iso_vec2_t p = iso_world_to_screen_h(cx, cy, (float)map_get_height(&g_app->map, bl->tx, bl->ty));
@@ -187,7 +193,8 @@ static int pick_building_at_screen(float sx, float sy) {
     int ty = (int)floorf(wp.y);
     if (map_in_bounds(&g_app->map, tx, ty)) {
         int bid = (int)g_app->map.bldg_at[ty * g_app->map.w + tx];
-        if (bid >= 0 && bid < g_app->map.building_count && g_app->map.buildings[bid].active) {
+        if (bid >= 0 && bid < g_app->map.building_count && g_app->map.buildings[bid].active &&
+            (!g_app->world.fog_enabled || units_tile_fog(&g_app->world, 0u, tx, ty) != FOG_UNEXPLORED)) {
             return bid;
         }
     }
@@ -202,13 +209,16 @@ static int pick_friendly_unit(float sx, float sy) {
         const unit_t* u = &g_app->world.units[i];
         if (!u->active || u->faction != 0u || u->garrison_bldg >= 0) continue;
         iso_vec2_t sp = world_to_screen_px(u->x, u->y);
-        float base_r = unit_is_vehicle((unit_kind_t)u->kind) ? 14.0f : 6.0f;
+        bool is_air = unit_is_air((unit_kind_t)u->kind);
+        float base_r = (u->kind == UNIT_HEAVY_TANK || u->kind == UNIT_HEAVY_ARTY) ? 18.0f
+                     : (unit_is_vehicle((unit_kind_t)u->kind) ? 14.0f : (is_air ? 10.0f : 6.0f));
         float hit_r = base_r * g_app->view.zoom * 0.7f;
         if (hit_r < 12.0f) hit_r = 12.0f;
+        float y_off = is_air ? 18.0f : 3.0f;
         float dx = sx - sp.x;
-        float dy = sy - (sp.y - 3.0f * g_app->view.zoom);
+        float dy = sy - (sp.y - y_off * g_app->view.zoom);
         if (dx * dx + dy * dy <= hit_r * hit_r) {
-            float d = iso_depth_key(u->x, u->y);
+            float d = iso_depth_key(u->x, u->y) + (is_air ? 5000.0f : 0.0f);
             if (d > best_depth) {
                 best_depth = d;
                 best_id = i;
@@ -290,7 +300,12 @@ static void select_box(float x0, float y0, float x1, float y1, bool additive) {
         unit_t* u = &g_app->world.units[i];
         if (!u->active || u->faction != 0u || u->garrison_bldg >= 0) continue;
         iso_vec2_t sp = world_to_screen_px(u->x, u->y);
-        if (sp.x >= x0 && sp.x <= x1 && sp.y >= y0 && sp.y <= y1) {
+        bool hit = (sp.x >= x0 && sp.x <= x1 && sp.y >= y0 && sp.y <= y1);
+        if (!hit && unit_is_air((unit_kind_t)u->kind)) {
+            float ay = sp.y - 18.0f * g_app->view.zoom;
+            hit = (sp.x >= x0 && sp.x <= x1 && ay >= y0 && ay <= y1);
+        }
+        if (hit) {
             u->selected = true;
             pulse_selected_path_fade(u);
         }
@@ -336,6 +351,8 @@ static void init(void) {
     g_app->smoke_frames = g_cli_smoke_frames;
     g_app->smoke_march = g_cli_smoke_march;
     g_app->smoke_freeze = g_cli_smoke_freeze;
+    g_app->smoke_nofow = g_cli_smoke_nofow;
+    g_app->smoke_airstrike = g_cli_smoke_airstrike;
     g_app->cli_no_audio = g_cli_no_audio;
     g_app->last_click_unit_id = -1;
     g_app->last_weather_sync_sec = -10.0;
@@ -382,6 +399,13 @@ static void init(void) {
         g_app->map.temperature_c = -12.0f;
         g_app->map.freeze_level = 1.0f;
         g_app->map.generation++;
+    }
+    if (g_app->smoke_nofow) {
+        g_app->world.fog_enabled = false;
+    }
+    if (g_app->smoke_airstrike) {
+        g_app->world.fog_enabled = false;
+        (void)units_call_airstrike(&g_app->world, &g_app->map, 0u, 62.5f, 64.5f);
     }
     atlas_generate(&g_app->atlas);
     render_init(&g_app->render, &g_app->atlas);
@@ -572,6 +596,20 @@ static void event(const sapp_event* ev) {
                 case SAPP_KEYCODE_K:
                     units_eject_garrison_selected(&g_app->world, &g_app->map);
                     break;
+                case SAPP_KEYCODE_I:
+                    g_app->world.fog_enabled = !g_app->world.fog_enabled;
+                    if (g_app->world.fog_enabled) {
+                        units_update_fog(&g_app->world, &g_app->map);
+                    }
+                    break;
+                case SAPP_KEYCODE_J: {
+                    iso_vec2_t iso = screen_to_iso(g_app->mouse_x, g_app->mouse_y);
+                    iso_vec2_t wp = { 0 };
+                    if (map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wp)) {
+                        (void)units_call_airstrike(&g_app->world, &g_app->map, 0u, wp.x, wp.y);
+                    }
+                    break;
+                }
                 case SAPP_KEYCODE_E:
                     g_app->view.show_enemy_ranges = !g_app->view.show_enemy_ranges;
                     break;
@@ -777,6 +815,10 @@ sapp_desc sokol_main(int argc, char* argv[]) {
             g_cli_smoke_march = true;
         } else if (strcmp(argv[i], "--smoke-freeze") == 0) {
             g_cli_smoke_freeze = true;
+        } else if (strcmp(argv[i], "--smoke-nofow") == 0) {
+            g_cli_smoke_nofow = true;
+        } else if (strcmp(argv[i], "--smoke-airstrike") == 0) {
+            g_cli_smoke_airstrike = true;
         } else if (strcmp(argv[i], "--no-audio") == 0) {
             g_cli_no_audio = true;
         }

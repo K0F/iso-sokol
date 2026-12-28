@@ -1,0 +1,70 @@
+#ifndef ISO_RENDER_H
+#define ISO_RENDER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "sokol_gfx.h"
+#include "util/sokol_gl.h"
+
+#include "atlas.h"
+#include "astar.h"
+#include "map.h"
+#include "units.h"
+
+#define RENDER_MAX_INSTANCES 32768
+#define RENDER_MAX_SORT 16384
+
+typedef struct {
+    float x, y, w, h;
+    float u0, v0, u1, v1;
+    uint32_t color;
+} sprite_instance_t;
+
+typedef struct {
+    float depth;
+    uint16_t idx;
+    uint8_t is_rock;
+} render_sort_item_t;
+
+typedef struct {
+    float cam_x, cam_y, zoom;
+    bool show_paths;
+    bool show_grid;
+    bool show_hud;
+    bool paused;
+    int brush_mode; /* 0=select, 1=rock, 2=road, 3=mud */
+    bool drag_active;
+    float drag_x0, drag_y0, drag_x1, drag_y1;
+    float fps;
+    float frame_ms;
+    int visible_tiles;
+    int visible_units;
+} render_view_t;
+
+typedef struct render_state {
+    sg_pipeline pip;
+    sg_buffer quad_vb;
+    sg_buffer quad_ib;
+    sg_buffer inst_vb;
+    sg_image atlas_img;
+    sg_view atlas_view;
+    sg_sampler atlas_smp;
+    sg_pass_action pass_action;
+    sgl_pipeline overlay_pip;
+    sprite_instance_t instances[RENDER_MAX_INSTANCES];
+    render_sort_item_t sort_items[RENDER_MAX_SORT];
+    int inst_count;
+} render_state_t;
+
+void render_init(render_state_t* r, const atlas_t* atlas);
+void render_shutdown(render_state_t* r);
+void render_frame(
+    render_state_t* r,
+    const map_t* m,
+    const unit_world_t* w,
+    const path_queue_t* q,
+    const atlas_t* atlas,
+    render_view_t* view);
+
+#endif

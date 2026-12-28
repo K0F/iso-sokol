@@ -172,13 +172,17 @@ bool map_damage_prop(map_t* m, int tx, int ty, int dmg) {
     if (!map_in_bounds(m, tx, ty) || dmg <= 0) return false;
     int idx = ty * m->w + tx;
     uint8_t p = m->prop_kind[idx];
-    if (p < PROP_BIRCH || p > PROP_WALL) return false;
+    bool destructible = (p >= PROP_BIRCH && p <= PROP_WALL) ||
+                        p == PROP_BUSH || p == PROP_SANDBAGS || p == PROP_POLE || p == PROP_REEDS;
+    if (!destructible) return false;
     if (dmg >= (int)m->prop_hp[idx]) {
         m->prop_hp[idx] = 0u;
-        if (p <= PROP_ALLEY_LINDEN) {
+        if (p >= PROP_BIRCH && p <= PROP_ALLEY_LINDEN) {
             m->prop_kind[idx] = (uint8_t)PROP_STUMP;
-        } else {
+        } else if (p == PROP_FENCE || p == PROP_WALL) {
             m->prop_kind[idx] = (uint8_t)PROP_RUINED_WALL;
+        } else {
+            m->prop_kind[idx] = (uint8_t)PROP_NONE;
         }
         return true;
     }
@@ -193,11 +197,24 @@ void map_add_scrap(map_t* m, int tx, int ty, int amount) {
     if (v > 255) v = 255;
     m->scrap[idx] = (uint8_t)v;
     if (m->bldg_at[idx] < 0 && m->terrain[idx] != TERRAIN_WATER && m->terrain[idx] != TERRAIN_ROCK) {
-        if (m->prop_kind[idx] == PROP_NONE || m->prop_kind[idx] == PROP_STUMP || m->prop_kind[idx] == PROP_RUINED_WALL) {
+        uint8_t pk = m->prop_kind[idx];
+        if (pk == PROP_NONE || pk == PROP_STUMP || pk == PROP_RUINED_WALL ||
+            pk == PROP_CRATER || pk == PROP_BUSH || pk == PROP_REEDS) {
             m->prop_kind[idx] = (uint8_t)PROP_SCRAP;
             m->prop_hp[idx] = 0u;
         }
     }
+}
+
+void map_create_crater(map_t* m, int tx, int ty) {
+    if (!m || !map_in_bounds(m, tx, ty)) return;
+    int idx = ty * m->w + tx;
+    if (m->bldg_at[idx] >= 0) return;
+    terrain_t t = (terrain_t)m->terrain[idx];
+    if (t != TERRAIN_GRASS && t != TERRAIN_SAND && t != TERRAIN_MUD && t != TERRAIN_ROAD) return;
+    if (m->prop_kind[idx] != PROP_NONE && m->prop_kind[idx] != PROP_BUSH && m->prop_kind[idx] != PROP_REEDS) return;
+    m->prop_kind[idx] = (uint8_t)PROP_CRATER;
+    m->prop_hp[idx] = 0u;
 }
 
 bool map_update_temperature(map_t* m, float target_temp_c, float dt) {
@@ -292,30 +309,38 @@ int building_damage_stage(const building_t* b) {
 
 float building_cover_dmg(building_kind_t kind) {
     switch (kind) {
-        case BLDG_HOUSE:     return 0.26f;
-        case BLDG_BUNKER:    return 0.18f;
-        case BLDG_WAREHOUSE: return 0.30f;
-        case BLDG_CANTEEN:   return 0.35f;
-        case BLDG_COTTAGE:   return 0.34f;
+        case BLDG_HOUSE:        return 0.26f;
+        case BLDG_BUNKER:       return 0.18f;
+        case BLDG_WAREHOUSE:    return 0.30f;
+        case BLDG_CANTEEN:      return 0.35f;
+        case BLDG_COTTAGE:      return 0.34f;
+        case BLDG_CHURCH:       return 0.22f;
+        case BLDG_FACTORY:      return 0.26f;
+        case BLDG_BARN:         return 0.34f;
+        case BLDG_CORNER_BLOCK: return 0.25f;
     }
     return 0.30f;
 }
 
 float building_cover_supp(building_kind_t kind) {
     switch (kind) {
-        case BLDG_HOUSE:     return 0.32f;
-        case BLDG_BUNKER:    return 0.25f;
-        case BLDG_WAREHOUSE: return 0.35f;
-        case BLDG_CANTEEN:   return 0.40f;
-        case BLDG_COTTAGE:   return 0.40f;
+        case BLDG_HOUSE:        return 0.32f;
+        case BLDG_BUNKER:       return 0.25f;
+        case BLDG_WAREHOUSE:    return 0.35f;
+        case BLDG_CANTEEN:      return 0.40f;
+        case BLDG_COTTAGE:      return 0.40f;
+        case BLDG_CHURCH:       return 0.26f;
+        case BLDG_FACTORY:      return 0.30f;
+        case BLDG_BARN:         return 0.38f;
+        case BLDG_CORNER_BLOCK: return 0.30f;
     }
     return 0.35f;
 }
 
 int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t faction, uint8_t variant) {
     if (!m || m->building_count >= MAP_MAX_BUILDINGS) return -1;
-    uint8_t bw = (kind == BLDG_WAREHOUSE) ? 2u : 1u;
-    uint8_t bh = (kind == BLDG_WAREHOUSE) ? 2u : 1u;
+    uint8_t bw = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY) ? 2u : 1u;
+    uint8_t bh = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY) ? 2u : 1u;
 
     for (int dy = 0; dy < (int)bh; dy++) {
         for (int dx = 0; dx < (int)bw; dx++) {
@@ -331,11 +356,15 @@ int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t fac
     float hp = 200.0f;
     uint8_t cap = 4u;
     switch (kind) {
-        case BLDG_HOUSE:     hp = 200.0f; cap = 5u; break;
-        case BLDG_BUNKER:    hp = 360.0f; cap = 4u; break;
-        case BLDG_WAREHOUSE: hp = 260.0f; cap = 8u; break;
-        case BLDG_CANTEEN:   hp = 180.0f; cap = 2u; break;
-        case BLDG_COTTAGE:   hp = 120.0f; cap = 3u; break;
+        case BLDG_HOUSE:        hp = 200.0f; cap = 5u; break;
+        case BLDG_BUNKER:       hp = 360.0f; cap = 4u; break;
+        case BLDG_WAREHOUSE:    hp = 260.0f; cap = 8u; break;
+        case BLDG_CANTEEN:      hp = 180.0f; cap = 2u; break;
+        case BLDG_COTTAGE:      hp = 120.0f; cap = 3u; break;
+        case BLDG_CHURCH:       hp = 320.0f; cap = 6u; break;
+        case BLDG_FACTORY:      hp = 340.0f; cap = 10u; break;
+        case BLDG_BARN:         hp = 160.0f; cap = 5u; break;
+        case BLDG_CORNER_BLOCK: hp = 240.0f; cap = 6u; break;
     }
 
     int id = m->building_count++;
@@ -381,7 +410,8 @@ bool map_damage_building(map_t* m, int bldg_id, float dmg) {
         b->active = false;
         b->occupant_count = 0u;
         b->occupant_faction = (uint8_t)DEPOT_FACTION_NEUTRAL;
-        int scrap_amt = (b->kind == BLDG_WAREHOUSE || b->kind == BLDG_BUNKER) ? 55 : 35;
+        int scrap_amt = (b->kind == BLDG_WAREHOUSE || b->kind == BLDG_BUNKER ||
+                         b->kind == BLDG_FACTORY || b->kind == BLDG_CHURCH) ? 55 : 35;
         for (int dy = 0; dy < (int)b->h; dy++) {
             for (int dx = 0; dx < (int)b->w; dx++) {
                 int nx = b->tx + dx;
@@ -485,17 +515,26 @@ float map_tile_cover_dmg(const map_t* m, int tx, int ty, bool is_vehicle, bool i
         case TERRAIN_MUD:    c = map_is_mud_frozen(m) ? 0.95f : 0.75f; break;
         case TERRAIN_WATER:  c = 1.25f; break;
         case TERRAIN_FOREST: c = map_tile_has_standing_tree(m, tx, ty) ? 0.48f : 0.82f; break;
-        case TERRAIN_RUBBLE: c = 0.40f; break;
+        case TERRAIN_RUBBLE: c = 0.45f; break;
         case TERRAIN_TRENCH: c = is_indirect ? 0.75f : 0.28f; break;
         default:             c = 1.00f; break;
     }
 
-    // Intact roadside alley / garden wall / scrap metal cover on otherwise open tiles
-    if (p == PROP_ALLEY_BIRCH || p == PROP_ALLEY_LINDEN || p == PROP_FENCE || p == PROP_WALL) {
-        if (0.75f < c) c = 0.75f;
-    } else if (p == PROP_SCRAP) {
-        if (0.78f < c) c = 0.78f;
+    // Dynamic battle debris, wrecks, craters, sandbags, ruined walls & foliage provide real local cover
+    float pc = 9.0f;
+    switch ((map_prop_t)p) {
+        case PROP_SANDBAGS:    pc = is_indirect ? 0.80f : 0.42f; break;
+        case PROP_SCRAP:       pc = 0.52f; break;
+        case PROP_RUINED_WALL: pc = 0.52f; break;
+        case PROP_CRATER:      pc = is_indirect ? 0.72f : 0.55f; break;
+        case PROP_WALL:        pc = 0.58f; break;
+        case PROP_BUSH:        pc = 0.72f; break;
+        case PROP_ALLEY_BIRCH:
+        case PROP_ALLEY_LINDEN:
+        case PROP_FENCE:       pc = 0.75f; break;
+        default: break;
     }
+    if (pc < c) c = pc;
     return c;
 }
 
@@ -525,13 +564,24 @@ float map_tile_cover_supp(const map_t* m, int tx, int ty, bool is_vehicle) {
         case TERRAIN_MUD:    c = map_is_mud_frozen(m) ? 0.95f : 0.80f; break;
         case TERRAIN_WATER:  c = 1.25f; break;
         case TERRAIN_FOREST: c = map_tile_has_standing_tree(m, tx, ty) ? 0.50f : 0.85f; break;
-        case TERRAIN_RUBBLE: c = 0.45f; break;
+        case TERRAIN_RUBBLE: c = 0.50f; break;
         case TERRAIN_TRENCH: c = 0.30f; break;
         default:             c = 1.00f; break;
     }
-    if (p == PROP_ALLEY_BIRCH || p == PROP_ALLEY_LINDEN || p == PROP_FENCE || p == PROP_WALL || p == PROP_SCRAP) {
-        if (0.78f < c) c = 0.78f;
+    float pc = 9.0f;
+    switch ((map_prop_t)p) {
+        case PROP_SANDBAGS:    pc = 0.48f; break;
+        case PROP_SCRAP:       pc = 0.55f; break;
+        case PROP_RUINED_WALL: pc = 0.55f; break;
+        case PROP_CRATER:      pc = 0.55f; break;
+        case PROP_WALL:        pc = 0.62f; break;
+        case PROP_BUSH:        pc = 0.75f; break;
+        case PROP_ALLEY_BIRCH:
+        case PROP_ALLEY_LINDEN:
+        case PROP_FENCE:       pc = 0.78f; break;
+        default: break;
     }
+    if (pc < c) c = pc;
     return c;
 }
 
@@ -583,7 +633,7 @@ void map_init(map_t* m, int w, int h, terrain_t fill) {
     memset(m->bldg_at, 0xFF, (size_t)n); /* -1 */
     uint32_t rng = 0x12345678u;
     for (int i = 0; i < n; i++) {
-        m->variant[i] = (uint8_t)(xorshift32(&rng) & 3u);
+        m->variant[i] = (uint8_t)(xorshift32(&rng) & 15u);
     }
     if (fill == TERRAIN_FOREST) {
         for (int y = 0; y < h; y++) {
@@ -826,7 +876,7 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
     uint32_t rng = seed ? seed : 42u;
 
     for (int i = 0; i < m->w * m->h; i++) {
-        m->variant[i] = (uint8_t)(xorshift32(&rng) & 3u);
+        m->variant[i] = (uint8_t)(xorshift32(&rng) & 15u);
     }
 
     // 1. Sand plains, muddy suburban village outskirts & mixed birch/pine/oak forests
@@ -880,15 +930,31 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
         }
     }
 
-    // 3. Rocky cliff clusters (placed before roads so roads/bridges carve cleanly through)
-    int n_rocks = (w * h) / 720;
-    if (n_rocks < 6) n_rocks = 6;
+    // 3. Organic small rocky boulder outcrops (replaces large copy-paste rock grids)
+    int n_rocks = (w * h) / 600;
+    if (n_rocks < 8) n_rocks = 8;
     for (int i = 0; i < n_rocks; i++) {
         int cx = 8 + (int)(xorshift32(&rng) % (uint32_t)(w > 16 ? w - 16 : 1));
         int cy = 8 + (int)(xorshift32(&rng) % (uint32_t)(h > 16 ? h - 16 : 1));
-        int rw = 2 + (int)(xorshift32(&rng) % 3u);
-        int rh = 2 + (int)(xorshift32(&rng) % 3u);
-        paint_blob(m, cx, cy, rw, rh, TERRAIN_ROCK, &rng);
+        int rw = 1 + (int)(xorshift32(&rng) % 2u);
+        int rh = 1 + (int)(xorshift32(&rng) % 2u);
+        for (int dy = -rh; dy <= rh; dy++) {
+            for (int dx = -rw; dx <= rw; dx++) {
+                int rx = cx + dx, ry = cy + dy;
+                if (!map_in_bounds(m, rx, ry)) continue;
+                int idx = ry * m->w + rx;
+                if (m->terrain[idx] == TERRAIN_WATER) continue;
+                uint32_t rv = xorshift32(&rng);
+                if (dx * dx + dy * dy <= rw * rh && (rv % 3u) != 0u) {
+                    m->terrain[idx] = (uint8_t)TERRAIN_ROCK;
+                    m->prop_kind[idx] = (uint8_t)PROP_NONE;
+                    m->prop_hp[idx] = 0u;
+                } else if (m->prop_kind[idx] == PROP_NONE && (rv & 3u) == 0u) {
+                    m->prop_kind[idx] = (uint8_t)PROP_BUSH;
+                    m->prop_hp[idx] = 20u;
+                }
+            }
+        }
     }
 
     // 4. West & East depots + road network + 3 bridges over the river
@@ -1028,33 +1094,52 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
         // Re-ensure central bridge road stays clean after suburban mud blobs
         paint_road_line(m, w / 4, mid_y, (3 * w) / 4, mid_y, 1);
 
-        // Central Vinohrady urban perimeter blocks flanking central avenue on both banks
-        static const int k_vino_offsets[14][3] = {
-            /* dx from mid_rx, dy from mid_y, variant */
-            { -11, -4, 0 }, { -9, -4, 1 }, { -7, -4, 2 },
-            { -11,  4, 2 }, { -9,  4, 0 }, { -7,  4, 1 },
-            {   7, -4, 1 }, {  9, -4, 2 }, { 11, -4, 0 },
-            {   7,  4, 0 }, {  9,  4, 1 }, { 11,  4, 2 },
-            {  -9, -7, 1 }, {  9,  7, 0 }
+        // Central Vinohrady urban perimeter blocks (mix of townhouses, corner blocks & church landmark)
+        static const int k_vino_offsets[14][4] = {
+            /* dx from mid_rx, dy from mid_y, building_kind, variant */
+            { -11, -4, BLDG_CORNER_BLOCK, 0 }, { -9, -4, BLDG_HOUSE, 1 },        { -7, -4, BLDG_HOUSE, 2 },
+            { -11,  4, BLDG_HOUSE, 2 },        { -9,  4, BLDG_CORNER_BLOCK, 1 }, { -7,  4, BLDG_HOUSE, 1 },
+            {   7, -4, BLDG_HOUSE, 1 },        {  9, -4, BLDG_CORNER_BLOCK, 0 }, { 11, -4, BLDG_HOUSE, 0 },
+            {   7,  4, BLDG_CORNER_BLOCK, 1 }, {  9,  4, BLDG_HOUSE, 1 },        { 11,  4, BLDG_HOUSE, 2 },
+            {  -9, -7, BLDG_CHURCH, 0 },       {  9,  7, BLDG_CHURCH, 0 }
         };
         for (int i = 0; i < 14; i++) {
             int bx = mid_rx + k_vino_offsets[i][0];
             int by = mid_y + k_vino_offsets[i][1];
-            // Clear a tiny courtyard pad underneath before adding building
             if (map_in_bounds(m, bx, by) && m->terrain[by * m->w + bx] == TERRAIN_ROCK) {
                 m->terrain[by * m->w + bx] = (uint8_t)TERRAIN_GRASS;
             }
-            int bid = map_add_building(m, bx, by, BLDG_HOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)k_vino_offsets[i][2]);
+            int bid = map_add_building(m, bx, by, (building_kind_t)k_vino_offsets[i][2],
+                                       (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)k_vino_offsets[i][3]);
             // Pre-scar two riverfront Vinohrady buildings into Stalingrad skeletal shells!
             if (bid >= 0 && (i == 2 || i == 6)) {
                 m->buildings[bid].hp = m->buildings[bid].hp_max * 0.28f; /* Stage 2 SHELL */
             }
-            // Add low courtyard stone wall / garden fence beside urban houses
+            // Add low courtyard stone wall / garden fence / sandbags beside urban houses
             try_place_prop(m, bx, by + (k_vino_offsets[i][1] < 0 ? -1 : 1),
-                           (i & 1) ? PROP_WALL : PROP_FENCE, (i & 1) ? 75u : 40u);
+                           (i % 3 == 0) ? PROP_SANDBAGS : ((i & 1) ? PROP_WALL : PROP_FENCE),
+                           (i % 3 == 0) ? 45u : ((i & 1) ? 75u : 40u));
         }
 
-        // Pre-battle Stalingrad scrap metal & rubble pockets near central bridgehead
+        // 2 Industrial 2x2 Brick Factories (Stalingrad riverfront/industrial anchors)
+        static const int k_fac_pts[2][3] = {
+            { -15,  7, 0 },
+            {  13, -8, 1 }
+        };
+        for (int f = 0; f < 2; f++) {
+            int fx = mid_rx + k_fac_pts[f][0];
+            int fy = mid_y + k_fac_pts[f][1];
+            for (int dy = 0; dy < 2; dy++) {
+                for (int dx = 0; dx < 2; dx++) {
+                    if (map_in_bounds(m, fx + dx, fy + dy) && m->terrain[(fy + dy) * m->w + (fx + dx)] == TERRAIN_ROCK) {
+                        m->terrain[(fy + dy) * m->w + (fx + dx)] = (uint8_t)TERRAIN_RUBBLE;
+                    }
+                }
+            }
+            (void)map_add_building(m, fx, fy, BLDG_FACTORY, (uint8_t)k_fac_pts[f][2], 0u);
+        }
+
+        // Pre-battle Stalingrad scrap metal, craters & rubble pockets near central bridgehead
         static const int k_scar_pts[6][2] = {
             { -6, -3 }, { -6, 3 }, { 6, -3 }, { 6, 3 }, { 8, -2 }, { -8, 2 }
         };
@@ -1066,8 +1151,10 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
                 map_add_scrap(m, sx, sy, 45);
             }
         }
+        map_create_crater(m, mid_rx - 5, mid_y - 2);
+        map_create_crater(m, mid_rx + 5, mid_y + 2);
 
-        // 6 East concrete bunkers anchoring all 3 bridgeheads (2 per bridge, leaving road open!)
+        // 6 East concrete bunkers anchoring all 3 bridgeheads + sandbag firing revetments!
         for (int b = 0; b < 3; b++) {
             int by = bridges[b];
             int brx = river_center_x(w, h, by);
@@ -1079,22 +1166,28 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
                     m->terrain[yy * m->w + bx] = (uint8_t)TERRAIN_MUD;
                 }
                 (void)map_add_building(m, bx, yy, BLDG_BUNKER, 1u, 0u);
+                try_place_prop(m, bx - 1, yy, PROP_SANDBAGS, 50u);
+                try_place_prop(m, brx - 5, yy, PROP_SANDBAGS, 50u);
             }
         }
 
-        // Muddy suburban rural cottages around north & south bridges
+        // Muddy suburban rural cottages & barns around north & south bridges
         for (int b = 0; b < 3; b += 2) {
             int by = bridges[b];
             int brx = river_center_x(w, h, by);
-            static const int k_cot[4][2] = { { -9, -4 }, { -8, 5 }, { 9, -5 }, { 10, 4 } };
+            static const int k_cot[4][3] = {
+                { -9, -4, BLDG_COTTAGE }, { -8, 5, BLDG_BARN },
+                {  9, -5, BLDG_BARN },    { 10, 4, BLDG_COTTAGE }
+            };
             for (int k = 0; k < 4; k++) {
                 int cx = brx + k_cot[k][0];
                 int cy = by + k_cot[k][1];
                 if (map_in_bounds(m, cx, cy) && m->terrain[cy * m->w + cx] == TERRAIN_ROCK) {
                     m->terrain[cy * m->w + cx] = (uint8_t)TERRAIN_MUD;
                 }
-                (void)map_add_building(m, cx, cy, BLDG_COTTAGE, (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)(k & 1));
+                (void)map_add_building(m, cx, cy, (building_kind_t)k_cot[k][2], (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)(k & 1));
                 try_place_prop(m, cx + 1, cy, PROP_FENCE, 35u);
+                try_place_prop(m, cx - 1, cy + 1, PROP_BUSH, 20u);
             }
         }
 
@@ -1108,29 +1201,52 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
         (void)map_add_building(m, east_dx - 7, mid_y - 6, BLDG_WAREHOUSE, 1u, 0u);
         (void)map_add_building(m, east_dx - 7, mid_y + 5, BLDG_WAREHOUSE, 1u, 0u);
 
-        // Zigzag trench networks along eastern urban/riverfront defense line + western forward trenches
+        // Connected zigzag trench networks (continuous orthogonal/traverse segments!)
         for (int y = 10; y < h - 10; y++) {
             int rx = river_center_x(w, h, y);
-            int zig = ((y / 3) & 1) ? 1 : 0;
-            // East main trench line between bunkers & town
+            int zig = ((y / 4) & 1) ? 1 : 0;
+            int prev_zig = (((y - 1) / 4) & 1) ? 1 : 0;
             try_place_trench(m, rx + 5 + zig, y);
-            if ((y % 5) == 0) try_place_trench(m, rx + 6 + zig, y); // connecting traverse
-            // West forward skirmish trench line near central & southern approaches
+            if (zig != prev_zig) {
+                // Connect zigzag corner orthogonally so trench line stays unbroken!
+                try_place_trench(m, rx + 5 + prev_zig, y);
+            }
+            if ((y % 6) == 0) try_place_trench(m, rx + 6 + zig, y);
             if (y > mid_y - 20 && y < mid_y + 20) {
                 try_place_trench(m, rx - 6 - zig, y);
+                if (zig != prev_zig) try_place_trench(m, rx - 6 - prev_zig, y);
             }
         }
 
-        // Roadside birch & linden alleys flanking the main horizontal bridge avenues
+        // Roadside birch & linden alleys + telegraph poles flanking main horizontal bridge avenues
         for (int b = 0; b < 3; b++) {
             int by = bridges[b];
-            for (int x = w / 4 + 2; x <= (3 * w) / 4 - 2; x += 3) {
+            int step_i = 0;
+            for (int x = w / 4 + 2; x <= (3 * w) / 4 - 2; x += 3, step_i++) {
                 int rx = river_center_x(w, h, by);
-                if (abs(x - rx) <= 4) continue; // keep bridge span clear
+                if (abs(x - rx) <= 4) continue;
                 map_prop_t alley = (b == 1) ? PROP_ALLEY_LINDEN : PROP_ALLEY_BIRCH;
-                try_place_prop(m, x, by - 2, alley, 40u);
-                try_place_prop(m, x, by + 2, alley, 40u);
+                if ((step_i % 3) == 0) {
+                    try_place_prop(m, x, by - 2, PROP_POLE, 25u);
+                    try_place_prop(m, x, by + 2, alley, 40u);
+                } else {
+                    try_place_prop(m, x, by - 2, alley, 40u);
+                    try_place_prop(m, x, by + 2, ((step_i % 4) == 2) ? PROP_POLE : alley, 40u);
+                }
             }
+        }
+
+        // Riverbank reeds & scattered wild bushes across meadows/hills for organic detail & light cover
+        for (int y = 4; y < h - 4; y += 2) {
+            int rx = river_center_x(w, h, y);
+            if ((xorshift32(&rng) % 3u) != 0u) try_place_prop(m, rx - 3, y, PROP_REEDS, 12u);
+            if ((xorshift32(&rng) % 3u) != 0u) try_place_prop(m, rx + 3, y, PROP_REEDS, 12u);
+        }
+        int n_bushes = (w * h) / 140;
+        for (int i = 0; i < n_bushes; i++) {
+            int bx = 4 + (int)(xorshift32(&rng) % (uint32_t)(w - 8));
+            int by = 4 + (int)(xorshift32(&rng) % (uint32_t)(h - 8));
+            try_place_prop(m, bx, by, PROP_BUSH, 20u);
         }
     }
 

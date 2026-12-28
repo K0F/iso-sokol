@@ -39,7 +39,12 @@ typedef enum {
     PROP_WALL = 7,
     PROP_STUMP = 8,
     PROP_RUINED_WALL = 9,
-    PROP_SCRAP = 10
+    PROP_SCRAP = 10,
+    PROP_BUSH = 11,
+    PROP_SANDBAGS = 12,
+    PROP_CRATER = 13,
+    PROP_REEDS = 14,
+    PROP_POLE = 15
 } map_prop_t;
 
 typedef enum {
@@ -47,7 +52,11 @@ typedef enum {
     BLDG_BUNKER = 1,
     BLDG_WAREHOUSE = 2,
     BLDG_CANTEEN = 3,
-    BLDG_COTTAGE = 4
+    BLDG_COTTAGE = 4,
+    BLDG_CHURCH = 5,
+    BLDG_FACTORY = 6,
+    BLDG_BARN = 7,
+    BLDG_CORNER_BLOCK = 8
 } building_kind_t;
 
 typedef struct {
@@ -107,6 +116,7 @@ void map_break_ice(map_t* m, int tx, int ty, float radius);
 bool map_tile_has_standing_tree(const map_t* m, int tx, int ty);
 bool map_damage_prop(map_t* m, int tx, int ty, int dmg);
 void map_add_scrap(map_t* m, int tx, int ty, int amount);
+void map_create_crater(map_t* m, int tx, int ty);
 
 int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t faction, uint8_t variant);
 int building_damage_stage(const building_t* b);

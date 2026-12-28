@@ -2555,6 +2555,89 @@ static void test_m3ap_fix_map_init_continuity_los_and_bldg_range(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_m3app_new_buildings_props_and_debris_cover(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    map_init(m, 32, 32, TERRAIN_GRASS);
+
+    // 1. New building archetypes: Church, 2x2 Factory, Barn, Corner Block
+    map_set_height(m, 6, 6, 2u);
+    int ch = map_add_building(m, 6, 6, BLDG_CHURCH, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+    int fc = map_add_building(m, 10, 6, BLDG_FACTORY, 1u, 0u);
+    int bn = map_add_building(m, 14, 6, BLDG_BARN, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+    int cb = map_add_building(m, 18, 6, BLDG_CORNER_BLOCK, (uint8_t)DEPOT_FACTION_NEUTRAL, 1u);
+    ASSERT_TRUE(ch >= 0 && fc >= 0 && bn >= 0 && cb >= 0);
+    ASSERT_EQ_INT(m->buildings[fc].w, 2);
+    ASSERT_EQ_INT(m->buildings[fc].h, 2);
+    ASSERT_EQ_INT(m->buildings[ch].capacity, 6);
+    ASSERT_EQ_INT(m->buildings[fc].capacity, 10);
+    ASSERT_EQ_INT(m->buildings[bn].capacity, 5);
+    ASSERT_EQ_INT(m->buildings[cb].capacity, 6);
+    ASSERT_NEAR(building_cover_dmg(BLDG_CHURCH), 0.22f, 0.02);
+
+    // Collapse 2x2 factory -> all 4 tiles become passable TERRAIN_RUBBLE + PROP_SCRAP with strong cover
+    ASSERT_TRUE(map_damage_building(m, fc, 400.0f));
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            ASSERT_TRUE(map_is_passable(m, 10 + dx, 6 + dy));
+            ASSERT_EQ_INT(map_get_terrain(m, 10 + dx, 6 + dy), TERRAIN_RUBBLE);
+            ASSERT_EQ_INT(m->prop_kind[(6 + dy) * m->w + (10 + dx)], PROP_SCRAP);
+            ASSERT_NEAR(map_tile_cover_dmg(m, 10 + dx, 6 + dy, false, false), 0.45f, 0.03);
+        }
+    }
+
+    // 2. Micro-cover props & dynamic craters
+    m->prop_kind[12 * m->w + 4] = (uint8_t)PROP_SANDBAGS;
+    m->prop_hp[12 * m->w + 4] = 45u;
+    ASSERT_NEAR(map_tile_cover_dmg(m, 4, 12, false, false), 0.42f, 0.02);
+
+    m->prop_kind[12 * m->w + 6] = (uint8_t)PROP_SCRAP;
+    ASSERT_NEAR(map_tile_cover_dmg(m, 6, 12, false, false), 0.52f, 0.02);
+
+    m->prop_kind[12 * m->w + 8] = (uint8_t)PROP_RUINED_WALL;
+    ASSERT_NEAR(map_tile_cover_dmg(m, 8, 12, false, false), 0.52f, 0.02);
+
+    m->prop_kind[12 * m->w + 10] = (uint8_t)PROP_BUSH;
+    m->prop_hp[12 * m->w + 10] = 20u;
+    ASSERT_NEAR(map_tile_cover_dmg(m, 10, 12, false, false), 0.72f, 0.02);
+    ASSERT_TRUE(map_damage_prop(m, 10, 12, 30));
+    ASSERT_EQ_INT(m->prop_kind[12 * m->w + 10], PROP_NONE);
+
+    // Crater stamped on open grass gives 0.55x cover, never overwrites water/buildings/depots
+    map_create_crater(m, 12, 12);
+    ASSERT_EQ_INT(m->prop_kind[12 * m->w + 12], PROP_CRATER);
+    ASSERT_NEAR(map_tile_cover_dmg(m, 12, 12, false, false), 0.55f, 0.02);
+
+    map_set_terrain(m, 14, 12, TERRAIN_WATER);
+    map_create_crater(m, 14, 12);
+    ASSERT_EQ_INT(m->prop_kind[12 * m->w + 14], PROP_NONE);
+    map_create_crater(m, 6, 6); /* church tile */
+    ASSERT_EQ_INT(m->prop_kind[6 * m->w + 6], PROP_NONE);
+
+    // 3. Demo map spawns varied 0..15 variants, new buildings, and micro-props (anti-copy-paste)
+    map_generate_demo(m, 128, 128, 42u);
+    int max_var = 0, n_church = 0, n_factory = 0, n_barn = 0, n_corner = 0;
+    int n_bush = 0, n_sandbags = 0, n_reeds = 0, n_pole = 0;
+    for (int i = 0; i < m->w * m->h; i++) {
+        if (m->variant[i] > max_var) max_var = m->variant[i];
+        if (m->prop_kind[i] == PROP_BUSH) n_bush++;
+        if (m->prop_kind[i] == PROP_SANDBAGS) n_sandbags++;
+        if (m->prop_kind[i] == PROP_REEDS) n_reeds++;
+        if (m->prop_kind[i] == PROP_POLE) n_pole++;
+    }
+    for (int b = 0; b < m->building_count; b++) {
+        if (!m->buildings[b].active) continue;
+        if (m->buildings[b].kind == BLDG_CHURCH) n_church++;
+        if (m->buildings[b].kind == BLDG_FACTORY) n_factory++;
+        if (m->buildings[b].kind == BLDG_BARN) n_barn++;
+        if (m->buildings[b].kind == BLDG_CORNER_BLOCK) n_corner++;
+    }
+    ASSERT_TRUE(max_var >= 12);
+    ASSERT_TRUE(n_church >= 1 && n_factory >= 1 && n_barn >= 2 && n_corner >= 4);
+    ASSERT_TRUE(n_bush >= 20 && n_sandbags >= 8 && n_reeds >= 10 && n_pole >= 10);
+
+    free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -2673,6 +2756,7 @@ int main(void) {
     RUN_TEST(test_m3ap_demo_height_invariants_and_raycast);
     RUN_TEST(test_m3ap_high_ground_combat_and_slopes);
     RUN_TEST(test_m3ap_fix_map_init_continuity_los_and_bldg_range);
+    RUN_TEST(test_m3app_new_buildings_props_and_debris_cover);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

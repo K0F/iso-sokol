@@ -12,8 +12,8 @@
 #include "map.h"
 #include "units.h"
 
-#define RENDER_MAX_INSTANCES 49152
-#define RENDER_MAX_SORT 16384
+#define RENDER_MAX_INSTANCES 65536
+#define RENDER_MAX_SORT 32768
 
 typedef struct {
     float x, y, w, h;
@@ -24,7 +24,7 @@ typedef struct {
 typedef struct {
     float depth;
     uint16_t idx;
-    uint8_t kind; /* 0=unit, 1=rock, 2=particle */
+    uint8_t kind; /* 0=unit, 1=rock, 2=particle, 3=building, 4=prop */
 } render_sort_item_t;
 
 typedef struct {
@@ -35,9 +35,10 @@ typedef struct {
     bool show_hud;
     bool paused;
     bool audio_enabled;
-    int brush_mode;        /* 0=select, 1=rock, 2=road, 3=mud */
+    int brush_mode;        /* 0=select, 1=rock, 2=road, 3=mud, 4=forest, 5=trench */
     bool drag_active;
     float drag_x0, drag_y0, drag_x1, drag_y1;
+    float anim_time;
     float fps;
     float frame_ms;
     int visible_tiles;

@@ -12,10 +12,27 @@
 #include "iso.h"
 #include "sprite.glsl.h"
 
+#define PI_F 3.14159265358979323846f
 #define TWO_PI_F 6.28318530717958647692f
 
 static inline uint32_t abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+}
+
+static inline uint32_t apply_frost_tint(uint32_t col, float freeze) {
+    if (freeze <= 0.05f) return col;
+    float f = freeze * 0.36f;
+    uint8_t r = (uint8_t)(col & 0xFFu);
+    uint8_t g = (uint8_t)((col >> 8) & 0xFFu);
+    uint8_t b = (uint8_t)((col >> 16) & 0xFFu);
+    uint8_t a = (uint8_t)((col >> 24) & 0xFFu);
+    int rr = (int)((float)r * (1.0f - f) + 216.0f * f);
+    int gg = (int)((float)g * (1.0f - f) + 228.0f * f);
+    int bb = (int)((float)b * (1.0f - f) + 244.0f * f);
+    if (rr > 255) rr = 255;
+    if (gg > 255) gg = 255;
+    if (bb > 255) bb = 255;
+    return abgr((uint8_t)rr, (uint8_t)gg, (uint8_t)bb, a);
 }
 
 static inline void push_sprite(
@@ -207,10 +224,11 @@ void render_init(render_state_t* r, const atlas_t* atlas) {
         .label = "sprite-instanced-pip"
     });
 
+    // Somber overcast slate background (#16191d)
     r->pass_action = (sg_pass_action){
         .colors[0] = {
             .load_action = SG_LOADACTION_CLEAR,
-            .clear_value = { 0.08f, 0.10f, 0.11f, 1.0f }
+            .clear_value = { 0.086f, 0.098f, 0.114f, 1.0f }
         }
     };
 
@@ -243,9 +261,9 @@ void render_shutdown(render_state_t* r) {
 static uint32_t faction_rgb_tint(uint8_t faction, bool low_supply, uint8_t alpha) {
     uint8_t r, g, b;
     if (faction == 0u) {
-        r = 188; g = 214; b = 130;
+        r = 178; g = 198; b = 128; /* muted military olive */
     } else {
-        r = 224; g = 132; b = 124;
+        r = 214; g = 122; b = 114; /* muted crimson-rust */
     }
     if (low_supply) {
         r = (uint8_t)((r * 3) / 4);
@@ -258,38 +276,86 @@ static uint32_t faction_rgb_tint(uint8_t faction, bool low_supply, uint8_t alpha
 static uint32_t track_terrain_tint(uint8_t terrain, uint8_t is_supply_truck) {
     uint8_t a = is_supply_truck ? 115u : 185u;
     switch ((terrain_t)terrain) {
-        case TERRAIN_MUD:   return abgr(34, 24, 16, (uint8_t)(a + 45u > 235u ? 235u : a + 45u));
-        case TERRAIN_SAND:  return abgr(112, 92, 58, a);
-        case TERRAIN_GRASS: return abgr(48, 62, 34, a);
+        case TERRAIN_MUD:    return abgr(34, 24, 16, (uint8_t)(a + 45u > 235u ? 235u : a + 45u));
+        case TERRAIN_SAND:   return abgr(96, 82, 58, a);
+        case TERRAIN_GRASS:
+        case TERRAIN_FOREST: return abgr(42, 52, 32, a);
+        case TERRAIN_RUBBLE: return abgr(48, 44, 42, a);
         case TERRAIN_ROAD:
-        case TERRAIN_DEPOT: return abgr(42, 42, 44, (uint8_t)(a / 2u));
-        default:            return abgr(48, 52, 40, a);
+        case TERRAIN_DEPOT:  return abgr(38, 38, 40, (uint8_t)(a / 2u));
+        default:             return abgr(44, 48, 40, a);
     }
 }
 
 static sprite_id_t flat_tile_sprite(const map_t* m, int tx, int ty, uint32_t* out_tint) {
-    *out_tint = abgr(255, 255, 255, 255);
+    uint32_t tint = abgr(236, 238, 242, 255); /* subtle cool somber wash */
     int idx = ty * m->w + tx;
     terrain_t t = (terrain_t)m->terrain[idx];
     uint8_t var = m->variant[idx];
+    sprite_id_t sid = SPR_TILE_GRASS0;
+
     switch (t) {
-        case TERRAIN_ROAD:  return (var & 1u) ? SPR_TILE_ROAD1 : SPR_TILE_ROAD0;
-        case TERRAIN_DEPOT: {
+        case TERRAIN_ROAD:   sid = (var & 1u) ? SPR_TILE_ROAD1 : SPR_TILE_ROAD0; break;
+        case TERRAIN_DEPOT:
             for (int d = 0; d < m->depot_count; d++) {
                 if (m->depots[d].tx == tx && m->depots[d].ty == ty) {
-                    if (m->depots[d].faction == 0u) *out_tint = abgr(220, 245, 210, 255);
-                    else if (m->depots[d].faction == 1u) *out_tint = abgr(250, 210, 206, 255);
+                    if (m->depots[d].faction == 0u) tint = abgr(206, 228, 198, 255);
+                    else if (m->depots[d].faction == 1u) tint = abgr(236, 196, 192, 255);
                     break;
                 }
             }
-            return SPR_TILE_DEPOT;
-        }
-        case TERRAIN_GRASS: return (var & 1u) ? SPR_TILE_GRASS1 : SPR_TILE_GRASS0;
-        case TERRAIN_SAND:  return SPR_TILE_SAND;
-        case TERRAIN_MUD:   return SPR_TILE_MUD;
-        case TERRAIN_WATER: return SPR_TILE_WATER;
-        case TERRAIN_ROCK:  return (var & 1u) ? SPR_TILE_GRASS1 : SPR_TILE_GRASS0;
-        default:            return SPR_TILE_GRASS0;
+            sid = SPR_TILE_DEPOT;
+            break;
+        case TERRAIN_GRASS:  sid = (var & 1u) ? SPR_TILE_GRASS1 : SPR_TILE_GRASS0; break;
+        case TERRAIN_SAND:   sid = SPR_TILE_SAND; break;
+        case TERRAIN_MUD:    sid = SPR_TILE_MUD; break;
+        case TERRAIN_WATER:
+            if (map_is_river_frozen(m) && m->ice_broken[idx] == 0u) {
+                sid = SPR_TILE_ICE;
+                *out_tint = abgr(240, 246, 255, 255);
+                return sid;
+            }
+            sid = SPR_TILE_WATER;
+            *out_tint = abgr(225, 232, 240, 255);
+            return sid;
+        case TERRAIN_ROCK:   sid = (var & 1u) ? SPR_TILE_GRASS1 : SPR_TILE_GRASS0; break;
+        case TERRAIN_FOREST: sid = SPR_TILE_FOREST_FLOOR; break;
+        case TERRAIN_RUBBLE: sid = SPR_TILE_RUBBLE; break;
+        case TERRAIN_TRENCH: sid = SPR_TILE_TRENCH; break;
+        default:             sid = SPR_TILE_GRASS0; break;
+    }
+
+    *out_tint = apply_frost_tint(tint, m->freeze_level);
+    return sid;
+}
+
+static sprite_id_t building_sprite_id(const building_t* b) {
+    int st = building_damage_stage(b);
+    if (st < 0) st = 0;
+    if (st > 2) st = 2;
+    switch ((building_kind_t)b->kind) {
+        case BLDG_HOUSE:     return (sprite_id_t)(SPR_BLDG_HOUSE0_OK + ((int)(b->variant % 3u)) * 3 + st);
+        case BLDG_COTTAGE:   return (sprite_id_t)(SPR_BLDG_COTTAGE_OK + st);
+        case BLDG_BUNKER:    return (sprite_id_t)(SPR_BLDG_BUNKER_OK + st);
+        case BLDG_CANTEEN:   return (sprite_id_t)(SPR_BLDG_CANTEEN_OK + st);
+        case BLDG_WAREHOUSE: return (sprite_id_t)(SPR_BLDG_WAREHOUSE_OK + st);
+    }
+    return SPR_BLDG_HOUSE0_OK;
+}
+
+static sprite_id_t prop_sprite_id(uint8_t prop, uint8_t var) {
+    switch ((map_prop_t)prop) {
+        case PROP_BIRCH:
+        case PROP_ALLEY_BIRCH:  return SPR_TREE_BIRCH;
+        case PROP_PINE:         return SPR_TREE_PINE;
+        case PROP_OAK:          return SPR_TREE_OAK;
+        case PROP_ALLEY_LINDEN: return SPR_TREE_LINDEN;
+        case PROP_STUMP:        return SPR_TREE_STUMP;
+        case PROP_FENCE:        return SPR_PROP_FENCE;
+        case PROP_WALL:         return SPR_PROP_WALL;
+        case PROP_RUINED_WALL:  return SPR_PROP_WALL_RUINED;
+        case PROP_SCRAP:        return (var & 1u) ? SPR_PROP_SCRAP1 : SPR_PROP_SCRAP0;
+        default:                return SPR_WHITE_PX;
     }
 }
 
@@ -333,7 +399,7 @@ static void draw_overlays(
     // 1. Optional isometric tile grid [G]
     if (view->show_grid) {
         sgl_begin_lines();
-        sgl_c4b(255, 255, 255, 34);
+        sgl_c4b(255, 255, 255, 28);
         for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
             for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
                 iso_vec2_t p0 = world_to_vp((float)tx, (float)ty, view, vp_w, vp_h);
@@ -346,7 +412,7 @@ static void draw_overlays(
         sgl_end();
     }
 
-    // 2. Dimetric 2:1 shooting & supply range ellipses (selected friendly + [E] enemy fire zone)
+    // 2. Dimetric 2:1 shooting, supply, heal & canteen morale auras
     int sel_count = 0;
     for (int i = 0; i < MAX_UNITS; i++) {
         if (w->units[i].active && w->units[i].selected) sel_count++;
@@ -360,45 +426,64 @@ static void draw_overlays(
     }
 
     sgl_begin_lines();
-    // Enemy line firing envelope [E]: draw heavy tank zones first so large armies never clip tank ranges
+    // Subtle warm amber 5.5-tile sanctuary ring around intact/damaged friendly Field Canteens
+    for (int b = 0; b < m->building_count; b++) {
+        const building_t* bl = &m->buildings[b];
+        if (!bl->active || bl->kind != BLDG_CANTEEN || bl->faction != 0u) continue;
+        if (building_damage_stage(bl) >= 2) continue;
+        emit_iso_circle_lines((float)bl->tx + 0.5f, (float)bl->ty + 0.5f, 5.5f, 32, view, vp_w, vp_h, 244, 186, 86, 56);
+    }
+
+    // Enemy line firing envelope [E]: Artillery -> Tanks -> Snipers/MGs/Soldiers
     if (view->show_enemy_ranges) {
         int enemy_drawn = 0;
-        for (int pass = 0; pass < 2 && enemy_drawn < 512; pass++) {
-            uint8_t want_kind = (pass == 0) ? (uint8_t)UNIT_TANK : (uint8_t)UNIT_SOLDIER;
+        for (int pass = 0; pass < 3 && enemy_drawn < 512; pass++) {
             for (int i = 0; i < MAX_UNITS && enemy_drawn < 512; i++) {
                 const unit_t* u = &w->units[i];
-                if (!u->active || u->faction != 1u || u->kind != want_kind) continue;
+                if (!u->active || u->faction != 1u) continue;
                 if (u->state == UNIT_STATE_ROUTED || u->ammo == 0u) continue;
+                bool match = (pass == 0 && u->kind == UNIT_ARTILLERY) ||
+                             (pass == 1 && u->kind == UNIT_TANK) ||
+                             (pass == 2 && u->kind != UNIT_TANK && u->kind != UNIT_ARTILLERY);
+                if (!match) continue;
                 float range = unit_attack_range((unit_kind_t)u->kind);
                 if (range <= 0.0f) continue;
 
-                // Generous margin so off-edge enemy fire zones still project onto screen
-                if (u->x < (float)(bounds.min_tx - 10) || u->x > (float)(bounds.max_tx + 10) ||
-                    u->y < (float)(bounds.min_ty - 10) || u->y > (float)(bounds.max_ty + 10)) continue;
+                if (u->x < (float)(bounds.min_tx - 14) || u->x > (float)(bounds.max_tx + 14) ||
+                    u->y < (float)(bounds.min_ty - 14) || u->y > (float)(bounds.max_ty + 14)) continue;
 
-                uint8_t ea = (u->kind == UNIT_TANK) ? 48u : 28u;
-                emit_iso_circle_lines(u->x, u->y, range, 28, view, vp_w, vp_h, 240, 72, 64, ea);
+                uint8_t ea = (u->kind == UNIT_ARTILLERY) ? 54u : ((u->kind == UNIT_TANK) ? 44u : 26u);
+                uint8_t cr = 235, cg = (u->kind == UNIT_ARTILLERY) ? 112 : 68, cb = 60;
+                emit_iso_circle_lines(u->x, u->y, range, 28, view, vp_w, vp_h, cr, cg, cb, ea);
                 enemy_drawn++;
             }
         }
     }
 
-    // Selected friendly units' shooting / supply aura rings
+    // Selected friendly units' shooting / supply / heal rings
     for (int i = 0; i < MAX_UNITS; i++) {
         const unit_t* u = &w->units[i];
         if (!u->active || !u->selected) continue;
-        float ar = unit_attack_range((unit_kind_t)u->kind);
+        unit_kind_t uk = (unit_kind_t)u->kind;
+        float ar = unit_attack_range(uk);
         if (ar > 0.0f) {
-            if (u->kind == UNIT_TANK) {
+            if (u->garrison_bldg >= 0 && uk != UNIT_ARTILLERY) ar += 1.5f;
+            if (uk == UNIT_ARTILLERY) {
+                emit_iso_circle_lines(u->x, u->y, ar, 40, view, vp_w, vp_h, 255, 148, 68, sel_alpha);
+                emit_iso_circle_lines(u->x, u->y, unit_min_attack_range(uk), 24, view, vp_w, vp_h, 240, 88, 68, (uint8_t)(sel_alpha / 2));
+            } else if (uk == UNIT_TANK) {
                 emit_iso_circle_lines(u->x, u->y, ar, 36, view, vp_w, vp_h, 248, 206, 92, sel_alpha);
+            } else if (uk == UNIT_SNIPER) {
+                emit_iso_circle_lines(u->x, u->y, ar, 36, view, vp_w, vp_h, 158, 236, 250, sel_alpha);
+            } else if (uk == UNIT_MG) {
+                emit_iso_circle_lines(u->x, u->y, ar, 32, view, vp_w, vp_h, 212, 236, 96, sel_alpha);
             } else {
                 emit_iso_circle_lines(u->x, u->y, ar, 32, view, vp_w, vp_h, 130, 242, 132, sel_alpha);
             }
-        } else {
-            float sr = unit_supply_aura_range((unit_kind_t)u->kind);
-            if (sr > 0.0f) {
-                emit_iso_circle_lines(u->x, u->y, sr, 28, view, vp_w, vp_h, 96, 224, 246, (uint8_t)(sel_alpha + 25u > 210u ? 210u : sel_alpha + 25u));
-            }
+        } else if (uk == UNIT_SUPPLY) {
+            emit_iso_circle_lines(u->x, u->y, unit_supply_aura_range(uk), 28, view, vp_w, vp_h, 96, 224, 246, (uint8_t)(sel_alpha + 25u > 210u ? 210u : sel_alpha + 25u));
+        } else if (uk == UNIT_MEDIC) {
+            emit_iso_circle_lines(u->x, u->y, unit_heal_aura_range(uk), 28, view, vp_w, vp_h, 118, 250, 162, (uint8_t)(sel_alpha + 25u > 210u ? 210u : sel_alpha + 25u));
         }
     }
     sgl_end();
@@ -408,14 +493,13 @@ static void draw_overlays(
         sgl_begin_lines();
         for (int i = 0; i < MAX_UNITS; i++) {
             const unit_t* u = &w->units[i];
-            if (!u->active || u->state == UNIT_STATE_IDLE || u->wp_idx >= u->wp_count) continue;
+            if (!u->active || u->garrison_bldg >= 0 || u->state == UNIT_STATE_IDLE || u->wp_idx >= u->wp_count) continue;
 
             float fade = 0.0f;
             if (view->path_mode == 1) {
                 if (!u->selected) continue;
                 fade = 1.0f;
             } else {
-                // FADE mode: show selected or recently ordered Faction-0 units fading smoothly over 2.5s
                 if (!u->selected && u->faction != 0u) continue;
                 if (u->path_fade <= 0.01f) continue;
                 fade = u->path_fade * u->path_fade;
@@ -436,11 +520,10 @@ static void draw_overlays(
         }
         sgl_end();
 
-        // Fading waypoint pips
         sgl_begin_quads();
         for (int i = 0; i < MAX_UNITS; i++) {
             const unit_t* u = &w->units[i];
-            if (!u->active || u->state == UNIT_STATE_IDLE || u->wp_idx >= u->wp_count) continue;
+            if (!u->active || u->garrison_bldg >= 0 || u->state == UNIT_STATE_IDLE || u->wp_idx >= u->wp_count) continue;
             float fade = (view->path_mode == 1) ? (u->selected ? 1.0f : 0.0f)
                        : ((u->selected || u->faction == 0u) ? (u->path_fade * u->path_fade) : 0.0f);
             uint8_t alpha = (uint8_t)(215.0f * fade);
@@ -457,7 +540,7 @@ static void draw_overlays(
         sgl_end();
     }
 
-    // 4. Live weapon tracers, muzzle glints & cannon impact bursts
+    // 4. Live weapon tracers, parabolic artillery arcs & impact blasts
     if (w->tracer_count > 0) {
         sgl_begin_lines();
         for (int i = 0; i < w->tracer_count; i++) {
@@ -465,16 +548,44 @@ static void draw_overlays(
             float prog = 1.0f - (tr->life / (tr->max_life > 1e-4f ? tr->max_life : 0.1f));
             if (prog < 0.0f) prog = 0.0f;
             if (prog > 1.0f) prog = 1.0f;
+
+            iso_vec2_t p0 = world_to_vp(tr->x0, tr->y0, view, vp_w, vp_h);
+            iso_vec2_t p1 = world_to_vp(tr->x1, tr->y1, view, vp_w, vp_h);
+            p0.y -= 3.5f * view->zoom;
+            p1.y -= 3.0f * view->zoom;
+
+            if (tr->kind == 4u) {
+                // Indirect parabolic artillery shell arc!
+                float arc_h = (28.0f + hypotf(tr->x1 - tr->x0, tr->y1 - tr->y0) * 3.2f) * view->zoom;
+                float t0 = prog - 0.35f; if (t0 < 0.0f) t0 = 0.0f;
+                float t1 = prog;
+                const int segs = 8;
+                uint8_t a = (uint8_t)(240.0f * (1.0f - prog * 0.4f));
+                sgl_c4b(255, 168, 72, a);
+                for (int s = 0; s < segs; s++) {
+                    float f0 = t0 + (t1 - t0) * ((float)s / (float)segs);
+                    float f1 = t0 + (t1 - t0) * ((float)(s + 1) / (float)segs);
+                    float x0 = p0.x + (p1.x - p0.x) * f0;
+                    float y0 = p0.y + (p1.y - p0.y) * f0 - sinf(f0 * PI_F) * arc_h;
+                    float x1 = p0.x + (p1.x - p0.x) * f1;
+                    float y1 = p0.y + (p1.y - p0.y) * f1 - sinf(f1 * PI_F) * arc_h;
+                    sgl_v2f(x0, y0); sgl_v2f(x1, y1);
+                }
+                if (prog > 0.72f) {
+                    float rad = (5.0f + (prog - 0.72f) * 26.0f) * view->zoom * 0.6f;
+                    uint8_t ia = (uint8_t)(245.0f * (1.0f - (prog - 0.72f) / 0.28f));
+                    sgl_c4b(255, 132, 44, ia);
+                    sgl_v2f(p1.x - rad, p1.y); sgl_v2f(p1.x + rad, p1.y);
+                    sgl_v2f(p1.x, p1.y - rad * 0.6f); sgl_v2f(p1.x, p1.y + rad * 0.6f);
+                    sgl_v2f(p1.x - rad * 0.7f, p1.y - rad * 0.4f); sgl_v2f(p1.x + rad * 0.7f, p1.y + rad * 0.4f);
+                }
+                continue;
+            }
+
             float tail_t = prog - ((tr->kind == 1u) ? 0.55f : 0.45f);
             if (tail_t < 0.0f) tail_t = 0.0f;
             float head_t = prog + 0.25f;
             if (head_t > 1.0f) head_t = 1.0f;
-
-            iso_vec2_t p0 = world_to_vp(tr->x0, tr->y0, view, vp_w, vp_h);
-            iso_vec2_t p1 = world_to_vp(tr->x1, tr->y1, view, vp_w, vp_h);
-            // Lift muzzle/target slightly above ground
-            p0.y -= 3.5f * view->zoom;
-            p1.y -= 3.0f * view->zoom;
 
             float ax = p0.x + (p1.x - p0.x) * tail_t;
             float ay = p0.y + (p1.y - p0.y) * tail_t;
@@ -483,7 +594,6 @@ static void draw_overlays(
 
             uint8_t a = (uint8_t)(245.0f * (1.0f - prog * 0.65f));
             if (tr->kind == 1u) {
-                // Tank shell: thick double orange-white tracer + impact flash star
                 sgl_c4b(255, 196, 86, a);
                 sgl_v2f(ax, ay); sgl_v2f(bx, by);
                 sgl_v2f(ax, ay + 1.0f); sgl_v2f(bx, by + 1.0f);
@@ -494,8 +604,15 @@ static void draw_overlays(
                     sgl_v2f(p1.x - rad, p1.y); sgl_v2f(p1.x + rad, p1.y);
                     sgl_v2f(p1.x, p1.y - rad * 0.6f); sgl_v2f(p1.x, p1.y + rad * 0.6f);
                 }
+            } else if (tr->kind == 3u) {
+                // Sniper: sharp pale cyan-white supersonic streak
+                sgl_c4b(226, 248, 255, a);
+                sgl_v2f(ax, ay); sgl_v2f(bx, by);
+            } else if (tr->kind == 2u) {
+                // Heavy MG: bright warm amber burst
+                sgl_c4b(255, 214, 118, a);
+                sgl_v2f(ax, ay); sgl_v2f(bx, by);
             } else {
-                // Rifle bullet streak
                 sgl_c4b(255, 245, 175, a);
                 sgl_v2f(ax, ay); sgl_v2f(bx, by);
             }
@@ -503,7 +620,74 @@ static void draw_overlays(
         sgl_end();
     }
 
-    // 5. LMB selection drag marquee box
+    // 5. Somber overcast atmosphere, rain/snow/blizzard streaks, fog veil & storm lightning
+    {
+        bool snow = (m->temperature_c <= 0.0f);
+        weather_kind_t wk = (weather_kind_t)w->weather.kind;
+
+        // Subtle somber overcast screen wash & vignette edges
+        sgl_begin_quads();
+        if (wk == WEATHER_FOG) {
+            sgl_c4b(150, 162, 172, 54);
+            sgl_v2f(0.0f, 0.0f); sgl_v2f(vp_w, 0.0f); sgl_v2f(vp_w, vp_h); sgl_v2f(0.0f, vp_h);
+        } else if (wk == WEATHER_STORM) {
+            sgl_c4b(16, 22, 30, 58);
+            sgl_v2f(0.0f, 0.0f); sgl_v2f(vp_w, 0.0f); sgl_v2f(vp_w, vp_h); sgl_v2f(0.0f, vp_h);
+        } else if (wk == WEATHER_RAIN) {
+            sgl_c4b(22, 28, 36, snow ? 16 : 28);
+            sgl_v2f(0.0f, 0.0f); sgl_v2f(vp_w, 0.0f); sgl_v2f(vp_w, vp_h); sgl_v2f(0.0f, vp_h);
+        }
+        // Lightning flash
+        if (w->weather.lightning_flash > 0.0f) {
+            uint8_t la = (uint8_t)(165.0f * (w->weather.lightning_flash / 0.28f));
+            sgl_c4b(232, 240, 255, la);
+            sgl_v2f(0.0f, 0.0f); sgl_v2f(vp_w, 0.0f); sgl_v2f(vp_w, vp_h); sgl_v2f(0.0f, vp_h);
+        }
+        sgl_end();
+
+        if (wk == WEATHER_RAIN || wk == WEATHER_STORM) {
+            int drops = (wk == WEATHER_STORM) ? 280 : 140;
+            float t = view->anim_time;
+            if (snow) {
+                sgl_begin_quads();
+                sgl_c4b(228, 236, 246, (wk == WEATHER_STORM) ? 185 : 145);
+                float wind = (wk == WEATHER_STORM) ? 185.0f : 55.0f;
+                float fall = (wk == WEATHER_STORM) ? 210.0f : 95.0f;
+                for (int i = 0; i < drops; i++) {
+                    uint32_t h = (uint32_t)i * 2654435761u;
+                    float x0 = (float)(h & 4095u) * (vp_w / 4096.0f);
+                    float y0 = (float)((h >> 12) & 4095u) * (vp_h / 4096.0f);
+                    float sp = 0.75f + (float)((h >> 24) & 63u) / 128.0f;
+                    float sx = fmodf(x0 + t * wind * sp + sinf(t * 2.0f + (float)i) * 8.0f, vp_w);
+                    float sy = fmodf(y0 + t * fall * sp, vp_h);
+                    if (sx < 0.0f) sx += vp_w;
+                    float sz = ((h & 3u) == 0u) ? 2.5f : 1.5f;
+                    sgl_v2f(sx, sy); sgl_v2f(sx + sz, sy); sgl_v2f(sx + sz, sy + sz); sgl_v2f(sx, sy + sz);
+                }
+                sgl_end();
+            } else {
+                sgl_begin_lines();
+                sgl_c4b(168, 186, 206, (wk == WEATHER_STORM) ? 135 : 95);
+                float wind = (wk == WEATHER_STORM) ? 210.0f : 95.0f;
+                float fall = (wk == WEATHER_STORM) ? 540.0f : 380.0f;
+                float dx_len = (wk == WEATHER_STORM) ? 7.0f : 3.5f;
+                float dy_len = (wk == WEATHER_STORM) ? 16.0f : 11.0f;
+                for (int i = 0; i < drops; i++) {
+                    uint32_t h = (uint32_t)i * 2654435761u;
+                    float x0 = (float)(h & 4095u) * (vp_w / 4096.0f);
+                    float y0 = (float)((h >> 12) & 4095u) * (vp_h / 4096.0f);
+                    float sp = 0.8f + (float)((h >> 24) & 63u) / 160.0f;
+                    float sx = fmodf(x0 + t * wind * sp, vp_w);
+                    float sy = fmodf(y0 + t * fall * sp, vp_h);
+                    sgl_v2f(sx, sy);
+                    sgl_v2f(sx + dx_len, sy + dy_len);
+                }
+                sgl_end();
+            }
+        }
+    }
+
+    // 6. LMB selection drag marquee box
     if (view->drag_active) {
         float x0 = (view->drag_x0 < view->drag_x1) ? view->drag_x0 : view->drag_x1;
         float x1 = (view->drag_x0 > view->drag_x1) ? view->drag_x0 : view->drag_x1;
@@ -523,7 +707,6 @@ static void draw_overlays(
         sgl_v2f(x0, y1); sgl_v2f(x0, y0);
         sgl_end();
     }
-    (void)m;
 }
 
 static void emit_hud_batch(
@@ -531,14 +714,14 @@ static void emit_hud_batch(
     const map_t* m, const unit_world_t* w, const path_queue_t* q,
     const atlas_t* atlas, const render_view_t* view, float vp_w, float vp_h)
 {
-    static const char* k_brush[4] = { "SELECT", "BRUSH:ROCK", "BRUSH:ROAD", "BRUSH:MUD" };
+    static const char* k_brush[6] = { "SELECT", "ROCK", "ROAD", "MUD", "FOREST", "TRENCH" };
     static const char* k_pmode[3] = { "FADE", "ALWAYS", "OFF" };
-    int bm = (view->brush_mode >= 0 && view->brush_mode < 4) ? view->brush_mode : 0;
+    int bm = (view->brush_mode >= 0 && view->brush_mode < 6) ? view->brush_mode : 0;
     int pm = (view->path_mode >= 0 && view->path_mode < 3) ? view->path_mode : 0;
 
     int sel_count = 0, first_sel = -1;
-    int sel_soldiers = 0, sel_tanks = 0, sel_supply = 0;
-    int sel_pinned = 0, sel_routed = 0, sel_wounded = 0;
+    int sel_by_kind[UNIT_KIND_COUNT] = { 0 };
+    int sel_pinned = 0, sel_routed = 0, sel_wounded = 0, sel_garrison = 0;
     float sum_hp_pct = 0.0f, sum_sup = 0.0f, sum_mor = 0.0f, sum_supp = 0.0f;
     uint32_t sum_ammo = 0u, sum_ammo_max = 0u;
 
@@ -547,12 +730,11 @@ static void emit_hud_batch(
         if (!u->active || !u->selected) continue;
         if (first_sel < 0) first_sel = i;
         sel_count++;
-        if (u->kind == UNIT_SOLDIER) sel_soldiers++;
-        else if (u->kind == UNIT_TANK) sel_tanks++;
-        else sel_supply++;
+        if (u->kind < UNIT_KIND_COUNT) sel_by_kind[u->kind]++;
         if (u->psych_state == PSYCH_PINNED) sel_pinned++;
         if (u->psych_state == PSYCH_ROUTED) sel_routed++;
         if (unit_injury_level(u) != INJURY_NONE) sel_wounded++;
+        if (u->garrison_bldg >= 0) sel_garrison++;
         sum_hp_pct += (u->hp_max > 0.0f) ? (u->hp / u->hp_max) * 100.0f : 0.0f;
         sum_sup += u->supply;
         sum_mor += u->morale;
@@ -561,67 +743,78 @@ static void emit_hud_batch(
         sum_ammo_max += u->ammo_max;
     }
 
+    const char* ice_tag = map_is_river_frozen(m) ? " [ICE]" : (map_is_mud_frozen(m) ? " [FMUD]" : "");
+
     // Top dark backdrop strip
     float top_h = view->show_hud ? 50.0f : 28.0f;
-    push_rect_px(r, atlas, 0.0f, 0.0f, vp_w, top_h, abgr(10, 14, 16, 195));
-    push_rect_px(r, atlas, 0.0f, top_h, vp_w, 1.0f, abgr(64, 84, 72, 180));
+    push_rect_px(r, atlas, 0.0f, 0.0f, vp_w, top_h, abgr(10, 14, 16, 200));
+    push_rect_px(r, atlas, 0.0f, top_h, vp_w, 1.0f, abgr(64, 78, 72, 185));
 
     char buf[256];
     snprintf(buf, sizeof(buf),
-        "ISO-SOKOL  %dx%d  FPS:%4.0f (%.1fms)  ZOOM:%.1fx  TILES:%d  UNITS:%d  SEL:%d  SHOTS:%llu  KIA:%llu%s",
+        "ISO-SOKOL  %dx%d  FPS:%4.0f (%.1fms)  Z:%.1fx  UNITS:%d  SEL:%d  SHOTS:%llu  KIA:%llu  WTH:%s  TMP:%+.0fC%s%s",
         m->w, m->h, view->fps, view->frame_ms, view->zoom,
-        view->visible_tiles, w->active_count, sel_count,
+        w->active_count, sel_count,
         (unsigned long long)w->total_shots_fired,
         (unsigned long long)w->total_casualties,
-        view->paused ? "  [PAUSED]" : "");
-    push_semplice_text(r, atlas, 8.0f, 6.0f, buf, abgr(226, 246, 206, 255));
+        units_weather_name(w, m), m->temperature_c, ice_tag,
+        view->paused ? " [PAUSED]" : "");
+    push_semplice_text(r, atlas, 8.0f, 6.0f, buf, abgr(220, 236, 208, 255));
 
     snprintf(buf, sizeof(buf),
-        "A* Q:%u  AVG:%.0fus  LAST:%.0fus  DECALS:%d  FX:%d  MODE:%s  PATHS:%s  ERANGE:%s  OSC:%s",
-        q->count, w->avg_astar_us, w->last_astar_us,
+        "A* Q:%u AVG:%.0fus  DECALS:%d  FX:%d  BRUSH:%s  PATHS:%s  ERANGE:%s  OSC:%s",
+        q->count, w->avg_astar_us,
         w->decal_count, w->particle_count,
         k_brush[bm], k_pmode[pm],
         view->show_enemy_ranges ? "ON" : "OFF",
         view->audio_enabled ? "ON" : "MUTE");
-    push_semplice_text(r, atlas, 8.0f, 17.0f, buf, abgr(174, 214, 192, 255));
+    push_semplice_text(r, atlas, 8.0f, 17.0f, buf, abgr(168, 204, 188, 255));
 
     if (view->show_hud) {
         push_semplice_text(r, atlas, 8.0f, 28.0f,
-            "CAM:WASD/MMB/Wheel   SEL:LMB/Drag/DblClick(SameType)/+Shift/Ctrl+A   MOVE:RMB   ARMY:1-4   ASSAULT:T",
-            abgr(168, 188, 180, 255));
+            "CAM:WASD/MMB/Wheel  SEL:LMB/Drag/DblClick/Bldg  RMB:Move/Garrison/AttackBldg  K:EjectBldg  ARMY:1-4  ASSAULT:T",
+            abgr(164, 182, 178, 255));
         push_semplice_text(r, atlas, 8.0f, 39.0f,
-            "TEST(sel): F:Fire+XP  X:Wound  C:Suppress/Rout  V:DrainSupply   TERRAIN:B/R/M   E:EnemyRanges  P:PathFade  G:Grid  U:OSC  H:HUD  SPC/Q",
-            abgr(156, 176, 170, 255));
+            "ENV: O:Weather Z:Temp   BRUSH: B:Rock R:Road M:Mud L:Forest N:Trench   E:EnemyRng P:Paths G:Grid U:OSC H:HUD SPC/Q",
+            abgr(150, 168, 166, 255));
     }
 
     // Bottom-left tactical & psychology inspector
     if (sel_count > 0) {
-        float bot_h = (sel_count == 1 && first_sel >= 0 && w->units[first_sel].kind == UNIT_SUPPLY) ? 42.0f : 32.0f;
+        bool has_cargo = (sel_count == 1 && first_sel >= 0 &&
+                          (w->units[first_sel].kind == UNIT_SUPPLY || w->units[first_sel].kind == UNIT_MEDIC));
+        float bot_h = has_cargo ? 42.0f : 32.0f;
         float by = vp_h - bot_h;
-        push_rect_px(r, atlas, 0.0f, by - 1.0f, vp_w, 1.0f, abgr(64, 84, 72, 180));
-        push_rect_px(r, atlas, 0.0f, by, vp_w, bot_h, abgr(10, 14, 16, 200));
+        push_rect_px(r, atlas, 0.0f, by - 1.0f, vp_w, 1.0f, abgr(64, 78, 72, 185));
+        push_rect_px(r, atlas, 0.0f, by, vp_w, bot_h, abgr(10, 14, 16, 205));
 
         if (sel_count == 1 && first_sel >= 0) {
             const unit_t* u = &w->units[first_sel];
             static const char* k_inj[3] = { "OK", "LIGHT", "HEAVY" };
             static const char* k_st[3]  = { "IDLE", "MOVING", "ROUTED" };
             injury_level_t inj = unit_injury_level(u);
+            float rng = unit_attack_range((unit_kind_t)u->kind);
+            if (u->kind == UNIT_SUPPLY) rng = unit_supply_aura_range(UNIT_SUPPLY);
+            else if (u->kind == UNIT_MEDIC) rng = unit_heal_aura_range(UNIT_MEDIC);
+            else if (u->garrison_bldg >= 0 && u->kind != UNIT_ARTILLERY) rng += 1.5f;
+
+            char gbuf[32] = "";
+            if (u->garrison_bldg >= 0) snprintf(gbuf, sizeof(gbuf), "  [GARRISON #%d]", (int)u->garrison_bldg);
 
             snprintf(buf, sizeof(buf),
-                "[%s #%d]  RANK:%s (XP:%u)  STATE:%s  PSYCH:%s (SUPP:%.0f%%)  RANGE:%.1f",
+                "[%s #%d]  RANK:%s (XP:%u)  STATE:%s  PSYCH:%s (SUPP:%.0f%%)  RNG:%.1f%s",
                 unit_kind_name((unit_kind_t)u->kind), first_sel,
                 unit_rank_name(u->rank), (unsigned)u->xp,
                 k_st[u->state < 3 ? u->state : 0],
-                unit_psych_name(u->psych_state), u->suppression,
-                (u->kind == UNIT_SUPPLY) ? unit_supply_aura_range(UNIT_SUPPLY) : unit_attack_range((unit_kind_t)u->kind));
-            push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(255, 240, 170, 255));
+                unit_psych_name(u->psych_state), u->suppression, rng, gbuf);
+            push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(248, 232, 164, 255));
 
             snprintf(buf, sizeof(buf),
                 "HP:%3.0f/%3.0f (%s)   AMMO:%u/%u   SUPPLY:%3.0f/%3.0f   MORALE:%3.0f/100",
                 u->hp, u->hp_max, k_inj[inj],
                 (unsigned)u->ammo, (unsigned)u->ammo_max,
                 u->supply, u->supply_max, u->morale);
-            push_semplice_text(r, atlas, 8.0f, by + 18.0f, buf, abgr(218, 234, 224, 255));
+            push_semplice_text(r, atlas, 8.0f, by + 18.0f, buf, abgr(214, 230, 220, 255));
 
             if (u->kind == UNIT_SUPPLY) {
                 snprintf(buf, sizeof(buf),
@@ -629,12 +822,19 @@ static void emit_hud_batch(
                     u->cargo_supply, u->cargo_supply_max,
                     (unsigned)u->cargo_ammo, (unsigned)u->cargo_ammo_max);
                 push_semplice_text(r, atlas, 8.0f, by + 29.0f, buf, abgr(130, 232, 248, 255));
+            } else if (u->kind == UNIT_MEDIC) {
+                snprintf(buf, sizeof(buf),
+                    "MEDKIT: %.0f/%.0f   HEAL AURA: 2.5 TILES (+14 HP/s, -12 SUPP/s)",
+                    u->cargo_supply, u->cargo_supply_max);
+                push_semplice_text(r, atlas, 8.0f, by + 29.0f, buf, abgr(126, 248, 164, 255));
             }
         } else {
             snprintf(buf, sizeof(buf),
-                "[GROUP: %d]  SOLDIERS:%d  TANKS:%d  SUPPLY:%d   WOUNDED:%d  PINNED:%d  ROUTED:%d",
-                sel_count, sel_soldiers, sel_tanks, sel_supply, sel_wounded, sel_pinned, sel_routed);
-            push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(255, 240, 170, 255));
+                "[GRP:%d] INF:%d MG:%d SNP:%d MED:%d TNK:%d ART:%d SUP:%d  GAR:%d WND:%d PIN:%d RT:%d",
+                sel_count, sel_by_kind[UNIT_SOLDIER], sel_by_kind[UNIT_MG], sel_by_kind[UNIT_SNIPER],
+                sel_by_kind[UNIT_MEDIC], sel_by_kind[UNIT_TANK], sel_by_kind[UNIT_ARTILLERY],
+                sel_by_kind[UNIT_SUPPLY], sel_garrison, sel_wounded, sel_pinned, sel_routed);
+            push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(248, 232, 164, 255));
 
             snprintf(buf, sizeof(buf),
                 "AVG HP:%3.0f%%   AMMO:%u/%u   AVG SUPPLY:%3.0f   AVG MORALE:%3.0f   AVG SUPP:%3.0f%%",
@@ -643,7 +843,7 @@ static void emit_hud_batch(
                 sum_sup / (float)sel_count,
                 sum_mor / (float)sel_count,
                 sum_supp / (float)sel_count);
-            push_semplice_text(r, atlas, 8.0f, by + 18.0f, buf, abgr(218, 234, 224, 255));
+            push_semplice_text(r, atlas, 8.0f, by + 18.0f, buf, abgr(214, 230, 220, 255));
         }
     }
 }
@@ -662,25 +862,32 @@ void render_frame(
 
     r->inst_count = 0;
 
-    // 1. Frustum-culled flat terrain batch + collect elevated rock props
+    // 1. Frustum-culled flat terrain batch + collect elevated rock & destructible tree/wall/scrap props
     iso_tile_bounds_t bounds = iso_visible_tile_bounds(
-        view->cam_x, view->cam_y, view->zoom, vp_w, vp_h, m->w, m->h, 2);
+        view->cam_x, view->cam_y, view->zoom, vp_w, vp_h, m->w, m->h, 3);
 
     int sort_count = 0;
     int vis_tiles = 0;
     for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
         for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
+            int idx = ty * m->w + tx;
             uint32_t tint = 0;
             sprite_id_t sid = flat_tile_sprite(m, tx, ty, &tint);
             iso_vec2_t p = iso_world_to_screen((float)tx + 0.5f, (float)ty + 0.5f);
             push_sprite(r, atlas, sid, p.x, p.y, tint);
             vis_tiles++;
 
-            if ((terrain_t)m->terrain[ty * m->w + tx] == TERRAIN_ROCK && sort_count < RENDER_MAX_SORT) {
+            if ((terrain_t)m->terrain[idx] == TERRAIN_ROCK && sort_count < RENDER_MAX_SORT) {
                 r->sort_items[sort_count++] = (render_sort_item_t){
                     .depth = iso_depth_key((float)tx + 0.5f, (float)ty + 0.5f),
-                    .idx = (uint16_t)(ty * m->w + tx),
+                    .idx = (uint16_t)idx,
                     .kind = 1u
+                };
+            } else if (m->prop_kind[idx] != PROP_NONE && m->bldg_at[idx] < 0 && sort_count < RENDER_MAX_SORT) {
+                r->sort_items[sort_count++] = (render_sort_item_t){
+                    .depth = iso_depth_key((float)tx + 0.5f, (float)ty + 0.5f) + 0.02f,
+                    .idx = (uint16_t)idx,
+                    .kind = 4u
                 };
             }
         }
@@ -688,8 +895,7 @@ void render_frame(
     const int terrain_end = r->inst_count;
     view->visible_tiles = vis_tiles;
 
-    // 2. Ground decals batch (tracks, expanding blood pools, 4-frame collapsing/fallen corpses, charred wrecks)
-    // Drawn strictly UNDER shadows and living units in ring order (oldest -> newest)
+    // 2. Ground decals batch (tracks, expanding blood pools, 4-frame corpses, charred wrecks)
     int start_idx = (w->decal_count == UNIT_MAX_DECALS) ? w->decal_head : 0;
     for (int k = 0; k < w->decal_count; k++) {
         int di = (start_idx + k) % UNIT_MAX_DECALS;
@@ -717,24 +923,37 @@ void render_frame(
             sprite_id_t sid = (sprite_id_t)(SPR_CORPSE_ANIM0 + frame);
             push_sprite(r, atlas, sid, p.x, p.y, faction_rgb_tint(d->faction, true, 255));
         } else if (d->kind == DECAL_WRECK) {
-            sprite_id_t sid = (d->subtype == 0u) ? SPR_WRECK_TANK : SPR_WRECK_SUPPLY;
+            sprite_id_t sid = (d->subtype == 0u) ? SPR_WRECK_TANK
+                            : ((d->subtype == 2u) ? SPR_WRECK_ARTY : SPR_WRECK_SUPPLY);
             push_sprite(r, atlas, sid, p.x, p.y, abgr(255, 255, 255, 255));
         }
     }
     const int decal_end = r->inst_count;
 
-    // 3. Shadows, selection rings, and active move marker
+    // 3. Shadows, selection rings, active move marker & collect buildings/units/particles for depth sort
+    for (int b = 0; b < m->building_count && sort_count < RENDER_MAX_SORT; b++) {
+        const building_t* bl = &m->buildings[b];
+        if (!bl->active) continue;
+        if (bl->tx + bl->w < bounds.min_tx || bl->tx > bounds.max_tx ||
+            bl->ty + bl->h < bounds.min_ty || bl->ty > bounds.max_ty) continue;
+        r->sort_items[sort_count++] = (render_sort_item_t){
+            .depth = iso_depth_key((float)bl->tx + (float)bl->w * 0.5f, (float)bl->ty + (float)bl->h * 0.5f) + 0.04f,
+            .idx = (uint16_t)b,
+            .kind = 3u
+        };
+    }
+
     int vis_units = 0;
     for (int i = 0; i < MAX_UNITS; i++) {
         const unit_t* u = &w->units[i];
-        if (!u->active) continue;
+        if (!u->active || u->garrison_bldg >= 0) continue;
         int tx = (int)floorf(u->x);
         int ty = (int)floorf(u->y);
         if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
 
         vis_units++;
         iso_vec2_t p = iso_world_to_screen(u->x, u->y);
-        bool small = (u->kind == UNIT_SOLDIER);
+        bool small = !unit_is_vehicle((unit_kind_t)u->kind);
         push_sprite(r, atlas, small ? SPR_SHADOW_SMALL : SPR_SHADOW_LARGE, p.x, p.y + 1.0f, abgr(255, 255, 255, 255));
         if (u->selected) {
             push_sprite(r, atlas, small ? SPR_SELECT_SMALL : SPR_SELECT_LARGE, p.x, p.y, abgr(255, 255, 255, 255));
@@ -748,18 +967,19 @@ void render_frame(
             };
         }
     }
-    // Collect visible airborne particles (blood droplets, sparks, smoke) into depth sort
+
     for (int i = 0; i < w->particle_count && sort_count < RENDER_MAX_SORT; i++) {
         const particle_t* pt = &w->particles[i];
         int tx = (int)floorf(pt->x);
         int ty = (int)floorf(pt->y);
         if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
         r->sort_items[sort_count++] = (render_sort_item_t){
-            .depth = iso_depth_key(pt->x, pt->y) + 0.05f,
+            .depth = iso_depth_key(pt->x, pt->y) + 0.08f,
             .idx = (uint16_t)i,
             .kind = 2u
         };
     }
+
     if (w->move_marker_timer > 0.0f) {
         iso_vec2_t mp = iso_world_to_screen(w->move_marker_x, w->move_marker_y);
         uint8_t alpha = (uint8_t)(255.0f * (w->move_marker_timer / 0.85f));
@@ -768,7 +988,7 @@ void render_frame(
     const int shadow_end = r->inst_count;
     view->visible_units = vis_units;
 
-    // 4. Depth-sorted entities (living units + elevated rocks + airborne gore/spark/smoke + micro indicators)
+    // 4. Depth-sorted entities (living units, rocks, trees/props/scrap, 3-stage buildings, particles)
     shell_sort_items(r->sort_items, sort_count);
 
     for (int si = 0; si < sort_count; si++) {
@@ -777,7 +997,43 @@ void render_frame(
             int tx = it->idx % m->w;
             int ty = it->idx / m->w;
             iso_vec2_t p = iso_world_to_screen((float)tx + 0.5f, (float)ty + 0.5f);
-            push_sprite(r, atlas, SPR_TILE_ROCK, p.x, p.y, abgr(255, 255, 255, 255));
+            push_sprite(r, atlas, SPR_TILE_ROCK, p.x, p.y, apply_frost_tint(abgr(236, 238, 242, 255), m->freeze_level));
+            continue;
+        }
+        if (it->kind == 4u) {
+            int tx = it->idx % m->w;
+            int ty = it->idx / m->w;
+            iso_vec2_t p = iso_world_to_screen((float)tx + 0.5f, (float)ty + 0.5f);
+            sprite_id_t psid = prop_sprite_id(m->prop_kind[it->idx], m->variant[it->idx]);
+            push_sprite(r, atlas, psid, p.x, p.y, apply_frost_tint(abgr(240, 242, 245, 255), m->freeze_level));
+            continue;
+        }
+        if (it->kind == 3u) {
+            const building_t* bl = &m->buildings[it->idx];
+            iso_vec2_t p = iso_world_to_screen((float)bl->tx + (float)bl->w * 0.5f, (float)bl->ty + (float)bl->h * 0.5f);
+            sprite_id_t bsid = building_sprite_id(bl);
+            uint32_t btint = apply_frost_tint(abgr(244, 244, 246, 255), m->freeze_level * 0.65f);
+            push_sprite(r, atlas, bsid, p.x, p.y, btint);
+
+            // Micro HP bar on damaged / shell buildings
+            const sprite_rect_t* sr = &atlas->rects[bsid];
+            float top_y = p.y - sr->pivot_y - 3.0f;
+            if (bl->hp < bl->hp_max && bl->hp_max > 0.0f) {
+                float bw = (bl->w > 1u) ? 26.0f : 16.0f;
+                float frac = bl->hp / bl->hp_max;
+                uint32_t hc = (frac > 0.55f) ? abgr(236, 198, 72, 235) : abgr(236, 84, 58, 240);
+                push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw, 2.0f, abgr(18, 18, 20, 210));
+                push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw * frac, 2.0f, hc);
+                top_y -= 4.0f;
+            }
+            // Garrison badge & tiny unit-count pips on occupied buildings
+            if (bl->occupant_count > 0u) {
+                uint32_t ft = (bl->occupant_faction == 0u) ? abgr(140, 236, 120, 255) : abgr(242, 102, 92, 255);
+                push_sprite(r, atlas, SPR_ICON_GARRISON, p.x - 5.0f, top_y - 1.0f, ft);
+                for (int oc = 0; oc < (int)bl->occupant_count && oc < 8; oc++) {
+                    push_rect_px(r, atlas, p.x - 1.0f + (float)oc * 2.0f, top_y - 2.0f, 1.5f, 2.0f, ft);
+                }
+            }
             continue;
         }
         if (it->kind == 2u) {
@@ -786,7 +1042,8 @@ void render_frame(
             float life_frac = pt->life / (pt->max_life > 1e-4f ? pt->max_life : 0.5f);
             if (life_frac < 0.0f) life_frac = 0.0f;
             if (life_frac > 1.0f) life_frac = 1.0f;
-            float sz = (pt->kind == PARTICLE_SMOKE) ? (2.2f + (1.0f - life_frac) * 3.0f) : 1.5f;
+            float sz = (pt->kind == PARTICLE_SMOKE) ? (2.2f + (1.0f - life_frac) * 3.0f)
+                     : ((pt->kind == PARTICLE_DEBRIS) ? 2.0f : 1.5f);
             uint32_t col = pt->color;
             uint8_t a = (uint8_t)(((col >> 24) & 0xFFu) * life_frac);
             col = (col & 0x00FFFFFFu) | ((uint32_t)a << 24);
@@ -798,20 +1055,29 @@ void render_frame(
         iso_vec2_t p = iso_world_to_screen(u->x, u->y);
         injury_level_t inj = unit_injury_level(u);
         uint32_t tint = faction_rgb_tint(u->faction, u->supply <= 0.0f, 255);
+        bool is_veh = unit_is_vehicle((unit_kind_t)u->kind);
 
         sprite_id_t sid;
         float top_y;
-        if (u->kind == UNIT_SOLDIER) {
+        if (!is_veh) {
             int dir = u->facing & 7;
-            if (inj == INJURY_HEAVY || u->psych_state == PSYCH_PINNED) {
-                sid = (sprite_id_t)(SPR_SOLDIER_CRAWL_BASE + dir);
+            int step = ((int)floorf(u->anim_phase)) & 1;
+            bool prone = (inj == INJURY_HEAVY || u->psych_state == PSYCH_PINNED);
+            if (u->kind == UNIT_MG) {
+                sid = (sprite_id_t)((prone ? SPR_MG_CRAWL_BASE : (step ? SPR_MG_WALK1_BASE : SPR_MG_WALK0_BASE)) + dir);
+            } else if (u->kind == UNIT_SNIPER) {
+                sid = (sprite_id_t)((prone ? SPR_SNIPER_CRAWL_BASE : (step ? SPR_SNIPER_WALK1_BASE : SPR_SNIPER_WALK0_BASE)) + dir);
+            } else if (u->kind == UNIT_MEDIC) {
+                sid = (sprite_id_t)((prone ? SPR_MEDIC_CRAWL_BASE : (step ? SPR_MEDIC_WALK1_BASE : SPR_MEDIC_WALK0_BASE)) + dir);
             } else {
-                int step = ((int)floorf(u->anim_phase)) & 1;
-                sid = (sprite_id_t)((step ? SPR_SOLDIER_WALK1_BASE : SPR_SOLDIER_WALK0_BASE) + dir);
+                sid = (sprite_id_t)((prone ? SPR_SOLDIER_CRAWL_BASE : (step ? SPR_SOLDIER_WALK1_BASE : SPR_SOLDIER_WALK0_BASE)) + dir);
             }
             top_y = p.y - 9.0f;
         } else if (u->kind == UNIT_TANK) {
             sid = (sprite_id_t)(SPR_TANK_BASE + (u->facing & 15));
+            top_y = p.y - 12.0f;
+        } else if (u->kind == UNIT_ARTILLERY) {
+            sid = (sprite_id_t)(SPR_ARTY_BASE + (u->facing & 15));
             top_y = p.y - 12.0f;
         } else {
             sid = (sprite_id_t)(SPR_SUPPLY_BASE + (u->facing & 15));
@@ -820,20 +1086,24 @@ void render_frame(
 
         push_sprite(r, atlas, sid, p.x, p.y, tint);
 
-        // Micro 3x3 tactical/psychology status indicator
+        // Micro 3x3 tactical/psychology/heal/cold status indicator
         if (u->psych_state == PSYCH_ROUTED) {
             push_sprite(r, atlas, SPR_ICON_ROUTED, p.x, top_y - 2.0f, abgr(255, 255, 255, 255));
         } else if (inj == INJURY_HEAVY) {
             push_sprite(r, atlas, SPR_ICON_INJURED, p.x, top_y - 2.0f, abgr(255, 255, 255, 255));
+        } else if (u->heal_fx_timer > 0.0f) {
+            push_sprite(r, atlas, SPR_ICON_HEAL, p.x, top_y - 2.0f, abgr(255, 255, 255, 255));
         } else if (u->psych_state == PSYCH_PINNED) {
             push_sprite(r, atlas, SPR_ICON_PINNED, p.x, top_y - 2.0f, abgr(255, 255, 255, 255));
         } else if (u->supply <= 0.0f || (u->ammo_max > 0u && u->ammo == 0u)) {
             push_sprite(r, atlas, SPR_ICON_LOW_SUPPLY, p.x, top_y - 2.0f, abgr(255, 255, 255, 255));
+        } else if (!is_veh && m->temperature_c <= -8.0f && u->selected) {
+            push_sprite(r, atlas, SPR_ICON_COLD, p.x, top_y - 2.0f, abgr(255, 255, 255, 255));
         }
 
         // Micro 1px HP bar ONLY for selected units
         if (u->selected && u->hp_max > 0.0f) {
-            float bar_w = (u->kind == UNIT_SOLDIER) ? 6.0f : 14.0f;
+            float bar_w = (!is_veh) ? 6.0f : 14.0f;
             float frac = u->hp / u->hp_max;
             if (frac < 0.0f) frac = 0.0f;
             if (frac > 1.0f) frac = 1.0f;
@@ -853,7 +1123,6 @@ void render_frame(
     emit_hud_batch(r, m, w, q, atlas, view, vp_w, vp_h);
     const int total_end = r->inst_count;
 
-    // Single transient GPU upload per frame BEFORE pass
     if (total_end > 0) {
         sg_write_buffer_transient(&(sg_write_buffer_desc){
             .src.data = {
@@ -906,10 +1175,10 @@ void render_frame(
         }
     }
 
-    // Draw vector overlays (ranges, fading paths, tracers, selection box) on top of world
+    // Draw vector overlays (ranges, fading paths, parabolic artillery, rain/snow/fog/lightning)
     sgl_draw();
 
-    // Draw 1:1 screen-space Semplice Regular 8px HUD on top of everything
+    // Draw 1:1 screen-space Semplice Regular 8px HUD on top
     int hud_count = total_end - world_end;
     if (hud_count > 0) {
         sg_apply_pipeline(r->pip);

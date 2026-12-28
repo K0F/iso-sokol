@@ -2413,6 +2413,92 @@ static void test_m3ap_demo_height_invariants_and_raycast(void) {
 
     free(astar); free(m);
 }
+
+static void test_m3ap_high_ground_combat_and_slopes(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. High-ground range advantage: h=2 soldier shoots h=0 enemy at d=7.0 (> flat 5.5), enemy cannot return fire
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_set_height(m, 10, 10, 2u);
+    map_set_height(m, 11, 10, 1u);
+    int hi = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 10.5f);
+    int lo = units_spawn(w, m, UNIT_SOLDIER, 1u, 17.5f, 10.5f); /* d = 7.0 */
+    ASSERT_TRUE(hi >= 0 && lo >= 0);
+    w->units[hi].fire_cd = 0.0f;
+    w->units[lo].fire_cd = 0.0f;
+    for (int t = 0; t < 20; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[lo].hp < w->units[lo].hp_max);   /* high-ground soldier hit low enemy at 7.0! */
+    ASSERT_TRUE(fabsf(w->units[hi].hp - w->units[hi].hp_max) < 1e-3f); /* low enemy out of range! */
+
+    // 2. High-ground lethality: downhill hit deals strictly more dmg & suppression than uphill hit at equal d=3.0
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_set_height(m, 10, 10, 2u);
+    map_set_height(m, 11, 10, 1u);
+    int s_hi = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 10.5f);
+    int s_lo = units_spawn(w, m, UNIT_SOLDIER, 1u, 13.5f, 10.5f); /* d = 3.0, dh = +2 / -2 */
+    ASSERT_TRUE(s_hi >= 0 && s_lo >= 0);
+    w->units[s_hi].fire_cd = 0.0f;
+    w->units[s_lo].fire_cd = 0.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    float dmg_down = w->units[s_lo].hp_max - w->units[s_lo].hp;
+    float dmg_up   = w->units[s_hi].hp_max - w->units[s_hi].hp;
+    ASSERT_TRUE(dmg_down > 0.0f && dmg_up > 0.0f);
+    ASSERT_TRUE(dmg_down > dmg_up * 1.4f); /* 1.30x vs 0.70x => 1.857x ratio */
+    ASSERT_TRUE(w->units[s_lo].suppression > w->units[s_hi].suppression * 1.4f);
+
+    // 3. Ridge blocks direct riflemen, while indirect UNIT_ARTILLERY fires cleanly over the h=2 ridge
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    for (int y = 4; y <= 24; y++) {
+        map_set_height(m, 14, y, 1u);
+        map_set_height(m, 15, y, 2u);
+        map_set_height(m, 16, y, 1u);
+    }
+    int r0 = units_spawn(w, m, UNIT_SOLDIER, 0u, 12.5f, 12.5f);
+    int r1 = units_spawn(w, m, UNIT_SOLDIER, 1u, 17.5f, 12.5f); /* d=5.0 <= 5.5, separated by h=2 ridge */
+    ASSERT_TRUE(r0 >= 0 && r1 >= 0);
+    w->units[r0].fire_cd = 0.0f;
+    w->units[r1].fire_cd = 0.0f;
+    for (int t = 0; t < 20; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT((int)w->total_shots_fired, 0);
+
+    int art = units_spawn(w, m, UNIT_ARTILLERY, 0u, 8.5f, 12.5f); /* d=9.0 over ridge */
+    ASSERT_TRUE(art >= 0);
+    w->units[art].fire_cd = 0.0f;
+    for (int t = 0; t < 20 && w->total_shots_fired == 0u; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->total_shots_fired > 0u);
+
+    // 4. Slope movement physics: tank climbing 0->1->2 ramp covers less distance than flat grass
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    for (int x = 10; x <= 12; x++) map_set_height(m, x, 10, 1u);
+    for (int x = 13; x <= 18; x++) map_set_height(m, x, 10, 2u);
+    int t_up   = units_spawn(w, m, UNIT_TANK, 0u, 8.5f, 10.5f);
+    int t_flat = units_spawn(w, m, UNIT_TANK, 0u, 8.5f, 16.5f);
+    ASSERT_TRUE(t_up >= 0 && t_flat >= 0);
+    w->units[t_up].selected = true;
+    units_order_move(w, m, astar, q, 16, 10);
+    w->units[t_up].selected = false;
+    w->units[t_flat].selected = true;
+    units_order_move(w, m, astar, q, 16, 16);
+    for (int t = 0; t < 150; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[t_flat].x > w->units[t_up].x + 0.15f);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -2529,6 +2615,7 @@ int main(void) {
     RUN_TEST(test_m3a_fix_osc_shutdown_process_group);
     RUN_TEST(test_m3ap_elevation_astar_cliffs_and_los);
     RUN_TEST(test_m3ap_demo_height_invariants_and_raycast);
+    RUN_TEST(test_m3ap_high_ground_combat_and_slopes);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

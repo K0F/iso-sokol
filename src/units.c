@@ -977,7 +977,7 @@ static void resolve_obstacles(const map_t* m, unit_t* u, float r) {
         for (int ox = -1; ox <= 1; ox++) {
             int ntx = tx + ox;
             int nty = ty + oy;
-            if (map_is_passable(m, ntx, nty)) continue;
+            if (map_is_passable(m, ntx, nty) && map_step_traversable(m, tx, ty, ntx, nty)) continue;
 
             float min_x = (float)ntx;
             float max_x = (float)(ntx + 1);
@@ -1650,13 +1650,14 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         float eff_range = is_indirect ? base_range : (base_range * w_range_mult);
         if (u->garrison_bldg >= 0 && !is_indirect) eff_range += 1.5f;
 
-        float range2 = eff_range * eff_range;
+        int shooter_h = (int)map_get_height(m, (int)floorf(u->x), (int)floorf(u->y));
+        float max_scan_range = is_indirect ? eff_range : (eff_range + 2.5f);
         float min_r2 = min_range * min_range;
         uint8_t enemy_f = (u->faction == 0u) ? 1u : 0u;
 
         int best_e = -1;
         int fire_bldg = -1;
-        float best_d2 = range2 + 1.0f;
+        float best_d2 = max_scan_range * max_scan_range + 1.0f;
 
         // 4a. Explicit target_bldg priority when in range & LOS (never fire on friendly-owned/occupied building)
         if (u->target_bldg >= 0 && u->target_bldg < m->building_count && m->buildings[u->target_bldg].active) {
@@ -1668,7 +1669,16 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 float bcy = (float)tb->ty + (float)tb->h * 0.5f;
                 float dx = bcx - u->x, dy = bcy - u->y;
                 float d2 = dx * dx + dy * dy;
-                if (d2 >= min_r2 && d2 <= range2) {
+                float b_rng = eff_range;
+                if (!is_indirect) {
+                    int th = (int)map_get_height(m, tb->tx, tb->ty);
+                    float bonus = (float)(shooter_h - th);
+                    if (bonus < -1.5f) bonus = -1.5f;
+                    if (bonus > 2.5f) bonus = 2.5f;
+                    b_rng += bonus;
+                    if (b_rng < 1.5f) b_rng = 1.5f;
+                }
+                if (d2 >= min_r2 && d2 <= b_rng * b_rng) {
                     if (is_indirect || astar_los_clear_ex(m, u->x, u->y, bcx, bcy, u->garrison_bldg, u->target_bldg)) {
                         fire_bldg = u->target_bldg;
                         // Stop approaching once in firing range of explicit building target & cancel queued path
@@ -1693,7 +1703,17 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 float dx = e->x - u->x;
                 float dy = e->y - u->y;
                 float d2 = dx * dx + dy * dy;
-                if (d2 >= min_r2 && d2 <= range2 && d2 < best_d2) {
+                if (d2 < min_r2 || d2 >= best_d2) continue;
+                float e_rng = eff_range;
+                if (!is_indirect) {
+                    int th = (int)map_get_height(m, (int)floorf(e->x), (int)floorf(e->y));
+                    float bonus = (float)(shooter_h - th);
+                    if (bonus < -1.5f) bonus = -1.5f;
+                    if (bonus > 2.5f) bonus = 2.5f;
+                    e_rng += bonus;
+                    if (e_rng < 1.5f) e_rng = 1.5f;
+                }
+                if (d2 <= e_rng * e_rng) {
                     if (is_indirect || astar_los_clear_ex(m, u->x, u->y, e->x, e->y, u->garrison_bldg, e->garrison_bldg)) {
                         best_d2 = d2;
                         best_e = j;
@@ -1704,7 +1724,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
 
         // 4c. Tanks & Artillery auto-target hostile faction buildings when no enemy unit in range
         if (fire_bldg < 0 && best_e < 0 && (uk == UNIT_TANK || uk == UNIT_ARTILLERY)) {
-            float bd2_best = range2 + 1.0f;
+            float bd2_best = max_scan_range * max_scan_range + 1.0f;
             for (int b = 0; b < m->building_count; b++) {
                 const building_t* bl = &m->buildings[b];
                 if (!bl->active) continue;
@@ -1713,7 +1733,17 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 float bcy = (float)bl->ty + (float)bl->h * 0.5f;
                 float dx = bcx - u->x, dy = bcy - u->y;
                 float d2 = dx * dx + dy * dy;
-                if (d2 >= min_r2 && d2 <= range2 && d2 < bd2_best) {
+                if (d2 < min_r2 || d2 >= bd2_best) continue;
+                float b_rng = eff_range;
+                if (!is_indirect) {
+                    int th = (int)map_get_height(m, bl->tx, bl->ty);
+                    float bonus = (float)(shooter_h - th);
+                    if (bonus < -1.5f) bonus = -1.5f;
+                    if (bonus > 2.5f) bonus = 2.5f;
+                    b_rng += bonus;
+                    if (b_rng < 1.5f) b_rng = 1.5f;
+                }
+                if (d2 <= b_rng * b_rng) {
                     if (is_indirect || astar_los_clear_ex(m, u->x, u->y, bcx, bcy, u->garrison_bldg, b)) {
                         bd2_best = d2;
                         fire_bldg = b;
@@ -1771,9 +1801,17 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         push_audio_event(w, u->x, u->y, AUDIO_EVT_FIRE, wkind, 0u);
 
         float r_bonus = 1.0f + 0.08f * (float)u->rank;
-        float dmg_inf = unit_dmg_inf(uk) * r_bonus;
-        float dmg_veh = unit_dmg_veh(uk) * r_bonus;
-        float supp_hit = unit_supp_hit(uk);
+        float elev_mult = 1.0f;
+        if (!is_indirect) {
+            int target_h = (int)map_get_height(m, (int)floorf(tx_pos), (int)floorf(ty_pos));
+            int dh_fire = shooter_h - target_h;
+            if (dh_fire < -2) dh_fire = -2;
+            if (dh_fire >  2) dh_fire =  2;
+            elev_mult = 1.0f + 0.15f * (float)dh_fire;
+        }
+        float dmg_inf = unit_dmg_inf(uk) * r_bonus * elev_mult;
+        float dmg_veh = unit_dmg_veh(uk) * r_bonus * elev_mult;
+        float supp_hit = unit_supp_hit(uk) * elev_mult;
         float mor_hit = unit_morale_hit(uk);
 
         int direct_hit_bldg = -1;
@@ -2271,8 +2309,24 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         float psych_mult = 1.0f;
         if (u->psych_state == PSYCH_ROUTED) psych_mult = 1.15f;
         else if (u->psych_state == PSYCH_PINNED) psych_mult = (!is_veh) ? 0.32f : 0.65f;
+        float slope_mult = 1.0f;
+        if (u->state != UNIT_STATE_IDLE && u->wp_idx < u->wp_count) {
+            float sdx = u->wps[u->wp_idx].x - u->x;
+            float sdy = u->wps[u->wp_idx].y - u->y;
+            float sdist = sqrtf(sdx * sdx + sdy * sdy);
+            if (sdist > 1e-3f) {
+                float probe = (sdist < 0.75f) ? sdist : 0.75f;
+                int atx = (int)floorf(u->x + (sdx / sdist) * probe);
+                int aty = (int)floorf(u->y + (sdy / sdist) * probe);
+                int cur_h = (int)map_get_height(m, tx, ty);
+                int ahead_h = (int)map_get_height(m, atx, aty);
+                int dh_move = ahead_h - cur_h;
+                if (dh_move > 0) slope_mult = is_veh ? 0.68f : 0.80f;
+                else if (dh_move < 0) slope_mult = 1.08f;
+            }
+        }
         float rank_mult = 1.0f + 0.04f * (float)u->rank;
-        float eff_speed = unit_base_speed(uk) * t_speed * wet_mult * cold_speed * inj_mult * sup_mult * psych_mult * rank_mult;
+        float eff_speed = unit_base_speed(uk) * t_speed * wet_mult * cold_speed * slope_mult * inj_mult * sup_mult * psych_mult * rank_mult;
 
         // Waypoint steering
         float des_vx = 0.0f, des_vy = 0.0f;
@@ -2354,6 +2408,14 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         float prev_x = u->x, prev_y = u->y;
         u->x += u->vx * dt;
         u->y += u->vy * dt;
+        {
+            int ntx = (int)floorf(u->x);
+            int nty = (int)floorf(u->y);
+            if ((ntx != tx || nty != ty) && !map_step_traversable(m, tx, ty, ntx, nty)) {
+                u->x = prev_x;
+                u->y = prev_y;
+            }
+        }
         resolve_obstacles(m, u, ri);
 
         float moved = sqrtf((u->x - prev_x) * (u->x - prev_x) + (u->y - prev_y) * (u->y - prev_y));

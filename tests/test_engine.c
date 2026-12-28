@@ -12,6 +12,7 @@
 #include "map.h"
 #include "astar.h"
 #include "units.h"
+#include "atlas.h"
 
 #ifndef BENCH_MODE
 static int g_tests_run = 0;
@@ -753,6 +754,69 @@ static void test_500_unit_simulation_stability(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+static void test_atlas_integrity(void) {
+    atlas_t* a = calloc(1, sizeof(atlas_t));
+    ASSERT_TRUE(a != NULL);
+    atlas_generate(a);
+
+    for (int i = 0; i < SPR_COUNT; i++) {
+        const sprite_rect_t* r = &a->rects[i];
+        ASSERT_TRUE(r->pw > 0 && r->ph > 0);
+        ASSERT_TRUE(r->px >= 0 && r->py >= 0);
+        ASSERT_TRUE(r->px + r->pw <= ATLAS_W && r->py + r->ph <= ATLAS_H);
+        ASSERT_TRUE(r->u0 >= 0.0f && r->u0 < r->u1 && r->u1 <= 1.0f);
+        ASSERT_TRUE(r->v0 >= 0.0f && r->v0 < r->v1 && r->v1 <= 1.0f);
+
+        int opaque = 0;
+        for (int y = r->py; y < r->py + r->ph; y++) {
+            for (int x = r->px; x < r->px + r->pw; x++) {
+                if ((a->pixels[y * ATLAS_W + x] >> 24) > 0u) opaque++;
+            }
+        }
+        ASSERT_TRUE(opaque > 0);
+    }
+
+    // Verify exact native sprite dimensions from spec
+    ASSERT_EQ_INT(a->rects[SPR_TILE_GRASS0].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_GRASS0].ph, 16);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_DEPOT].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_DEPOT].ph, 16);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_ROCK].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_ROCK].ph, 24);
+    for (int d = 0; d < 8; d++) {
+        ASSERT_EQ_INT(a->rects[SPR_SOLDIER_WALK0_BASE + d].pw, 6);
+        ASSERT_EQ_INT(a->rects[SPR_SOLDIER_WALK0_BASE + d].ph, 8);
+        ASSERT_EQ_INT(a->rects[SPR_SOLDIER_WALK1_BASE + d].pw, 6);
+        ASSERT_EQ_INT(a->rects[SPR_SOLDIER_WALK1_BASE + d].ph, 8);
+        ASSERT_EQ_INT(a->rects[SPR_SOLDIER_CRAWL_BASE + d].pw, 6);
+        ASSERT_EQ_INT(a->rects[SPR_SOLDIER_CRAWL_BASE + d].ph, 8);
+    }
+    for (int d = 0; d < 16; d++) {
+        ASSERT_EQ_INT(a->rects[SPR_TANK_BASE + d].pw, 20);
+        ASSERT_EQ_INT(a->rects[SPR_TANK_BASE + d].ph, 16);
+        ASSERT_EQ_INT(a->rects[SPR_SUPPLY_BASE + d].pw, 18);
+        ASSERT_EQ_INT(a->rects[SPR_SUPPLY_BASE + d].ph, 14);
+    }
+    ASSERT_EQ_INT(a->rects[SPR_ICON_LOW_SUPPLY].pw, 3);
+    ASSERT_EQ_INT(a->rects[SPR_ICON_LOW_SUPPLY].ph, 3);
+    ASSERT_EQ_INT(a->rects[SPR_ICON_ROUTED].pw, 3);
+    ASSERT_EQ_INT(a->rects[SPR_ICON_ROUTED].ph, 3);
+    ASSERT_EQ_INT(a->rects[SPR_ICON_INJURED].pw, 3);
+    ASSERT_EQ_INT(a->rects[SPR_ICON_INJURED].ph, 3);
+
+    // Verify pairwise non-overlap of all sprite rectangles
+    for (int i = 0; i < SPR_COUNT; i++) {
+        const sprite_rect_t* ri = &a->rects[i];
+        for (int j = i + 1; j < SPR_COUNT; j++) {
+            const sprite_rect_t* rj = &a->rects[j];
+            bool sep = (ri->px + ri->pw <= rj->px) || (rj->px + rj->pw <= ri->px) ||
+                       (ri->py + ri->ph <= rj->py) || (rj->py + rj->ph <= ri->py);
+            ASSERT_TRUE(sep);
+        }
+    }
+
+    free(a);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -839,6 +903,7 @@ int main(void) {
     RUN_TEST(test_unit_truncated_path_continuation);
     RUN_TEST(test_live_obstacle_repath_and_pushout);
     RUN_TEST(test_500_unit_simulation_stability);
+    RUN_TEST(test_atlas_integrity);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

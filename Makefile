@@ -15,7 +15,8 @@ endif
 SOKOL_INCS := -I$(SOKOL) -I$(SOKOL)/util
 APP_LIBS := $(GL_LIBS) -lX11 -lXi -lXcursor -ldl -lm -lpthread
 
-CORE_SRCS := src/map.c src/astar.c src/units.c
+CORE_SRCS := src/map.c src/astar.c src/units.c src/atlas.c
+CORE_HDRS := $(wildcard src/*.h)
 APP_SRCS := $(CORE_SRCS) src/render.c src/main.c
 
 all: iso-sokol
@@ -23,16 +24,16 @@ all: iso-sokol
 shader: src/sprite.glsl
 	$(SHDC) -i src/sprite.glsl -o src/sprite.glsl.h -l glsl410:glsl300es -f sokol --ifdef
 
-iso-sokol: $(APP_SRCS) src/sprite.glsl.h
+iso-sokol: $(APP_SRCS) $(CORE_HDRS) src/sprite.glsl.h
 	$(CC) -O2 $(CFLAGS_COMMON) $(BACKEND_DEFS) $(SOKOL_INCS) $(APP_SRCS) -o $@ $(APP_LIBS)
 
-test_engine: tests/test_engine.c $(CORE_SRCS)
+test_engine: tests/test_engine.c $(CORE_SRCS) $(CORE_HDRS)
 	$(CC) -O1 -g $(CFLAGS_COMMON) -fsanitize=address,undefined tests/test_engine.c $(CORE_SRCS) -o $@ -lm
 
 test: test_engine
 	./test_engine
 
-bench_engine: tests/test_engine.c $(CORE_SRCS)
+bench_engine: tests/test_engine.c $(CORE_SRCS) $(CORE_HDRS)
 	$(CC) -O2 -DNDEBUG -DBENCH_MODE $(CFLAGS_COMMON) tests/test_engine.c $(CORE_SRCS) -o $@ -lm
 
 bench: bench_engine

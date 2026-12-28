@@ -3105,6 +3105,114 @@ static void test_m3app_fix_scrap_double_dip_psych_throttle_and_ai_pinned(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_m3b1_combined_arms_and_recon_drone(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. Class metadata, armor & air classification, speed hierarchy & vision ranges
+    ASSERT_TRUE(!unit_is_vehicle(UNIT_GRENADIER) && !unit_is_vehicle(UNIT_SCOUT) && !unit_is_vehicle(UNIT_AT));
+    ASSERT_TRUE(unit_is_vehicle(UNIT_LIGHT_TANK) && unit_is_vehicle(UNIT_HEAVY_TANK) && unit_is_vehicle(UNIT_HEAVY_ARTY));
+    ASSERT_TRUE(!unit_is_vehicle(UNIT_DRONE) && unit_is_air(UNIT_DRONE) && !unit_is_air(UNIT_SCOUT));
+    ASSERT_TRUE(unit_is_armored(UNIT_LIGHT_TANK) && unit_is_armored(UNIT_TANK) && unit_is_armored(UNIT_HEAVY_TANK));
+    ASSERT_TRUE(!unit_is_armored(UNIT_SOLDIER) && !unit_is_armored(UNIT_SUPPLY));
+    ASSERT_TRUE(unit_base_speed(UNIT_LIGHT_TANK) > unit_base_speed(UNIT_TANK));
+    ASSERT_TRUE(unit_base_speed(UNIT_TANK) > unit_base_speed(UNIT_HEAVY_TANK));
+    ASSERT_TRUE(unit_vision_range(UNIT_DRONE) > unit_vision_range(UNIT_SCOUT));
+    ASSERT_TRUE(unit_vision_range(UNIT_SCOUT) > unit_vision_range(UNIT_SOLDIER));
+    ASSERT_NEAR(unit_attack_range(UNIT_HEAVY_ARTY), 19.0f, 1e-3);
+
+    // 2. Grenadier flushes dug-in trench infantry (>= 0.85x cover bypass) and splashes nearby soldier
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_set_terrain(m, 14, 10, TERRAIN_TRENCH);
+    int grn = units_spawn(w, m, UNIT_GRENADIER, 0u, 10.5f, 10.5f);
+    int e_tr = units_spawn(w, m, UNIT_SOLDIER, 1u, 14.5f, 10.5f);
+    int e_sp = units_spawn(w, m, UNIT_SOLDIER, 1u, 15.6f, 10.5f);
+    ASSERT_TRUE(grn >= 0 && e_tr >= 0 && e_sp >= 0);
+    w->units[e_tr].ammo = 0u; w->units[e_sp].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(100.0f - w->units[e_tr].hp >= 28.0f); /* trench flushing! */
+    ASSERT_TRUE(w->units[e_sp].hp < 100.0f);          /* grenade splash! */
+    ASSERT_EQ_INT(w->tracers[w->tracer_count - 1].kind, 5);
+
+    // 3. AT (Bazooka) prioritizes Heavy Tank over closer rifleman & punches heavy armor (>= 90 dmg),
+    //    while rifleman bounces off Heavy Tank (<= 3 dmg)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int at   = units_spawn(w, m, UNIT_AT, 0u, 10.5f, 10.5f);
+    int e_rf = units_spawn(w, m, UNIT_SOLDIER, 1u, 13.5f, 10.5f);    /* closer: d=3.0 */
+    int e_ht = units_spawn(w, m, UNIT_HEAVY_TANK, 1u, 15.5f, 10.5f); /* farther: d=5.0, armored! */
+    ASSERT_TRUE(at >= 0 && e_rf >= 0 && e_ht >= 0);
+    w->units[e_rf].ammo = 0u; w->units[e_ht].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[e_ht].hp_max - w->units[e_ht].hp >= 90.0f); /* bazooka prioritized & punched heavy tank! */
+    ASSERT_NEAR(w->units[e_rf].hp, 100.0f, 1e-3);                    /* ignored closer rifleman */
+
+    int rif = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 20.5f);
+    int ht2 = units_spawn(w, m, UNIT_HEAVY_TANK, 1u, 13.5f, 20.5f);
+    ASSERT_TRUE(rif >= 0 && ht2 >= 0);
+    w->units[ht2].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[ht2].hp_max - w->units[ht2].hp <= 2.0f); /* 0.05x bounce! */
+
+    // 4. Heavy Artillery fires indirectly at 17.5 tiles over rock wall & blasts wide r=4.2 area
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 0; y < 32; y++) map_set_terrain(m, 14, y, TERRAIN_ROCK);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int hart = units_spawn(w, m, UNIT_HEAVY_ARTY, 0u, 4.5f, 16.5f);
+    int et1  = units_spawn(w, m, UNIT_SOLDIER, 1u, 22.0f, 16.5f); /* d=17.5 */
+    int et2  = units_spawn(w, m, UNIT_SOLDIER, 1u, 25.5f, 16.5f); /* 3.5 from impact <= 4.2 blast! */
+    ASSERT_TRUE(hart >= 0 && et1 >= 0 && et2 >= 0);
+    w->units[et1].ammo = 0u; w->units[et2].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[et1].hp < 100.0f);
+    ASSERT_TRUE(w->units[et2].hp < 100.0f);
+
+    // 5. Flying Recon Drone crosses impassable water + h=3 cliff directly without A* blockage,
+    //    and Scout/Drone spotting extends friendly Sniper range (+1.5 beyond 10.5 -> hits at 11.5!)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 0; y < 32; y++) {
+        map_set_terrain(m, 12, y, TERRAIN_WATER);
+        map_set_height(m, 13, y, 3u);
+    }
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int drn = units_spawn(w, m, UNIT_DRONE, 0u, 8.5f, 16.5f);
+    ASSERT_TRUE(drn >= 0);
+    w->units[drn].selected = true;
+    units_order_move(w, m, astar, q, 20, 16);
+    w->units[drn].selected = false;
+    for (int t = 0; t < 240; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[drn].x > 18.0f); /* flew right over river & h=3 cliff! */
+
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int snp = units_spawn(w, m, UNIT_SNIPER, 0u, 6.5f, 16.5f);
+    int e_far = units_spawn(w, m, UNIT_SOLDIER, 1u, 18.0f, 16.5f); /* d=11.5 > 10.5 base sniper range! */
+    ASSERT_TRUE(snp >= 0 && e_far >= 0);
+    w->units[e_far].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(w->units[e_far].hp, 100.0f, 1e-3); /* out of unspotted sniper range */
+    int sct = units_spawn(w, m, UNIT_SCOUT, 0u, 14.5f, 16.5f); /* spots e_far at d=3.5 <= 8.5! */
+    ASSERT_TRUE(sct >= 0);
+    w->units[sct].ammo = 0u; /* only sniper fires */
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[e_far].hp < 100.0f); /* spotted sniper hit at d=11.5! */
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -3228,6 +3336,7 @@ int main(void) {
     RUN_TEST(test_m3app_ms_reload_frag_xp_and_collateral_shots);
     RUN_TEST(test_m3app_full_fight_sonification_events);
     RUN_TEST(test_m3app_fix_scrap_double_dip_psych_throttle_and_ai_pinned);
+    RUN_TEST(test_m3b1_combined_arms_and_recon_drone);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

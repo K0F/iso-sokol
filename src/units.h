@@ -23,7 +23,14 @@ typedef enum {
     UNIT_SNIPER = 4,
     UNIT_ARTILLERY = 5,
     UNIT_MEDIC = 6,
-    UNIT_KIND_COUNT = 7
+    UNIT_GRENADIER = 7,
+    UNIT_SCOUT = 8,
+    UNIT_AT = 9,
+    UNIT_LIGHT_TANK = 10,
+    UNIT_HEAVY_TANK = 11,
+    UNIT_HEAVY_ARTY = 12,
+    UNIT_DRONE = 13,
+    UNIT_KIND_COUNT = 14
 } unit_kind_t;
 
 typedef enum {
@@ -213,6 +220,9 @@ typedef struct {
 } unit_world_t;
 
 bool unit_is_vehicle(unit_kind_t k);
+bool unit_is_air(unit_kind_t k);
+bool unit_is_armored(unit_kind_t k);
+float unit_vision_range(unit_kind_t k);
 injury_level_t unit_injury_level(const unit_t* u);
 uint8_t unit_rank_from_xp(uint16_t xp);
 float unit_radius(unit_kind_t k);

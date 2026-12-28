@@ -147,15 +147,45 @@ static float wrap_angle(float a) {
     return a;
 }
 
+static int audio_event_priority(audio_evt_kind_t kind, uint8_t subtype, uint8_t flag) {
+    switch (kind) {
+        case AUDIO_EVT_STEP:  return flag ? 1 : 0; /* tank tread > infantry step */
+        case AUDIO_EVT_FIRE:  return (subtype == 1u) ? 3 : 2; /* cannon > rifle */
+        case AUDIO_EVT_HIT:   return (flag || subtype == 1u) ? 3 : 2; /* kill/wreck > flesh hit */
+        case AUDIO_EVT_PSYCH: return 3;
+    }
+    return 0;
+}
+
 static void push_audio_event(unit_world_t* w, float wx, float wy, audio_evt_kind_t kind, uint8_t subtype, uint8_t flag) {
-    if (w->audio_event_count >= UNIT_MAX_AUDIO_EVENTS) return;
-    w->audio_events[w->audio_event_count++] = (audio_event_t){
+    audio_event_t ev = (audio_event_t){
         .wx = wx,
         .wy = wy,
         .kind = (uint8_t)kind,
         .subtype = subtype,
         .flag = flag
     };
+    if (w->audio_event_count < UNIT_MAX_AUDIO_EVENTS) {
+        w->audio_events[w->audio_event_count++] = ev;
+        return;
+    }
+    int prio = audio_event_priority(kind, subtype, flag);
+    if (prio <= 0) return;
+    int victim_idx = -1;
+    int victim_prio = prio;
+    for (int i = 0; i < UNIT_MAX_AUDIO_EVENTS; i++) {
+        int p = audio_event_priority((audio_evt_kind_t)w->audio_events[i].kind,
+                                     w->audio_events[i].subtype,
+                                     w->audio_events[i].flag);
+        if (p < victim_prio) {
+            victim_prio = p;
+            victim_idx = i;
+            if (p == 0) break;
+        }
+    }
+    if (victim_idx >= 0) {
+        w->audio_events[victim_idx] = ev;
+    }
 }
 
 void units_clear_audio_events(unit_world_t* w) {
@@ -169,20 +199,21 @@ static void push_decal(unit_world_t* w, decal_t d) {
 }
 
 static void push_particle(unit_world_t* w, particle_t p) {
-    if (w->particle_count >= UNIT_MAX_PARTICLES) {
-        // Overwrite oldest slot in-place by swapping index 0
-        w->particles[0] = p;
+    if (w->particle_count < UNIT_MAX_PARTICLES) {
+        w->particles[w->particle_count++] = p;
         return;
     }
-    w->particles[w->particle_count++] = p;
+    w->particles[w->particle_head] = p;
+    w->particle_head = (w->particle_head + 1) % UNIT_MAX_PARTICLES;
 }
 
 static void push_tracer(unit_world_t* w, tracer_t tr) {
-    if (w->tracer_count >= UNIT_MAX_TRACERS) {
-        w->tracers[0] = tr;
+    if (w->tracer_count < UNIT_MAX_TRACERS) {
+        w->tracers[w->tracer_count++] = tr;
         return;
     }
-    w->tracers[w->tracer_count++] = tr;
+    w->tracers[w->tracer_head] = tr;
+    w->tracer_head = (w->tracer_head + 1) % UNIT_MAX_TRACERS;
 }
 
 static void spawn_blood_burst(unit_world_t* w, float x, float y, float dir_x, float dir_y, int count, float power) {
@@ -638,7 +669,7 @@ static void kill_unit(
         push_audio_event(w, vx, vy, AUDIO_EVT_HIT, 1u, 1u);
     }
 
-    // Psychological fallout: witnessing ally death drops nearby friendly morale (mitigated by tank/veteran)
+    // Psychological fallout: witnessing ally death drops nearby friendly morale (mitigated by rank, tank & veteran aura)
     for (int j = 0; j < MAX_UNITS; j++) {
         unit_t* o = &w->units[j];
         if (!o->active) continue;
@@ -648,8 +679,22 @@ static void kill_unit(
         if (o->faction == vf && d2 <= 4.5f * 4.5f) {
             float shock = 11.0f * (1.0f - 0.15f * (float)o->rank);
             if (o->kind == UNIT_TANK) shock *= 0.5f;
+            bool supported = false;
+            for (int k = 0; k < MAX_UNITS; k++) {
+                if (k == j) continue;
+                const unit_t* s = &w->units[k];
+                if (!s->active || s->faction != vf || s->state == UNIT_STATE_ROUTED) continue;
+                if (s->kind != UNIT_TANK && s->rank < 2u) continue;
+                float sdx = s->x - o->x;
+                float sdy = s->y - o->y;
+                if (sdx * sdx + sdy * sdy <= 4.5f * 4.5f) {
+                    supported = true;
+                    break;
+                }
+            }
+            if (supported) shock *= 0.55f;
             o->morale -= shock;
-            o->suppression += 14.0f;
+            o->suppression += supported ? 9.0f : 14.0f;
             if (o->morale < 0.0f) o->morale = 0.0f;
             if (o->suppression > 100.0f) o->suppression = 100.0f;
         } else if (o->faction != vf && d2 <= 3.5f * 3.5f) {
@@ -744,6 +789,7 @@ static void update_fx(unit_world_t* w, float dt) {
         }
     }
     w->tracer_count = tw;
+    if (tw < UNIT_MAX_TRACERS) w->tracer_head = 0;
 
     // 2. Age decals (expanding blood pools, 4-frame falling corpses, smoldering wrecks)
     for (int i = 0; i < w->decal_count; i++) {
@@ -795,6 +841,7 @@ static void update_fx(unit_world_t* w, float dt) {
         w->particles[pw++] = p;
     }
     w->particle_count = pw;
+    if (pw < UNIT_MAX_PARTICLES) w->particle_head = 0;
 }
 
 void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_t* q, float dt) {
@@ -872,6 +919,8 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
     int fac_cnt[2] = { 0, 0 };
     uint16_t tank_ids[2][MAX_UNITS];
     int tank_cnt[2] = { 0, 0 };
+    uint16_t vet_ids[2][MAX_UNITS];
+    int vet_cnt[2] = { 0, 0 };
 
     for (int i = 0; i < MAX_UNITS; i++) {
         w->unit_next[i] = -1;
@@ -881,6 +930,7 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
         fac_ids[f][fac_cnt[f]++] = (uint16_t)i;
         if (u->kind == UNIT_SUPPLY) supply_trucks[supply_truck_count++] = (uint16_t)i;
         if (u->kind == UNIT_TANK) tank_ids[f][tank_cnt[f]++] = (uint16_t)i;
+        if (u->rank >= 2u && u->state != UNIT_STATE_ROUTED) vet_ids[f][vet_cnt[f]++] = (uint16_t)i;
 
         int tx = (int)floorf(u->x);
         int ty = (int)floorf(u->y);
@@ -1084,8 +1134,9 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
             }
         }
 
-        // Friendly tank courage aura (radius 4.5 tiles)
+        // Friendly tank & veteran (rank >= 2) courage aura (exact radius 4.5 tiles)
         bool near_friendly_tank = false;
+        bool near_veteran = false;
         uint8_t uf = (u->faction < 2u) ? u->faction : 0u;
         for (int ti = 0; ti < tank_cnt[uf]; ti++) {
             int tid = tank_ids[uf][ti];
@@ -1099,19 +1150,30 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
                 break;
             }
         }
+        for (int vi = 0; vi < vet_cnt[uf]; vi++) {
+            int vid = vet_ids[uf][vi];
+            if (vid == i) continue;
+            const unit_t* vt = &w->units[vid];
+            if (!vt->active || vt->state == UNIT_STATE_ROUTED) continue;
+            float dx = u->x - vt->x;
+            float dy = u->y - vt->y;
+            if (dx * dx + dy * dy <= 4.5f * 4.5f) {
+                near_veteran = true;
+                break;
+            }
+        }
 
-        // Scan +/-2 spatial neighborhood for ally morale aura, veterans, and separation
+        // Scan +/-4 spatial neighborhood for 3.5-tile ally aura/isolation & close-range separation
         float sep_x = 0.0f, sep_y = 0.0f;
         int nearby_healthy_allies = 0;
-        bool near_veteran = false;
         int nearby_settled_blockers = 0;
         float ri = unit_radius((unit_kind_t)u->kind);
         float mi = unit_mass((unit_kind_t)u->kind);
 
-        int min_cx = (tx - 2 < 0) ? 0 : tx - 2;
-        int max_cx = (tx + 2 >= m->w) ? m->w - 1 : tx + 2;
-        int min_cy = (ty - 2 < 0) ? 0 : ty - 2;
-        int max_cy = (ty + 2 >= m->h) ? m->h - 1 : ty + 2;
+        int min_cx = (tx - 4 < 0) ? 0 : tx - 4;
+        int max_cx = (tx + 4 >= m->w) ? m->w - 1 : tx + 4;
+        int min_cy = (ty - 4 < 0) ? 0 : ty - 4;
+        int max_cy = (ty + 4 >= m->h) ? m->h - 1 : ty + 4;
 
         for (int cy = min_cy; cy <= max_cy; cy++) {
             for (int cx = min_cx; cx <= max_cx; cx++) {
@@ -1124,12 +1186,13 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
                     float dy = u->y - o->y;
                     float d2 = dx * dx + dy * dy;
 
-                    if (o->faction == u->faction && d2 <= 4.0f) {
+                    if (o->faction == u->faction && d2 <= 3.5f * 3.5f) {
                         if (o->state != UNIT_STATE_ROUTED && unit_injury_level(o) != INJURY_HEAVY) {
                             nearby_healthy_allies++;
-                            if (o->rank >= 2u) near_veteran = true;
                         }
                     }
+
+                    if (d2 >= 2.25f) continue; /* fast skip separation beyond max (ri+rj)*1.12 */
 
                     float rj = unit_radius((unit_kind_t)o->kind);
                     float min_sep = (ri + rj) * 1.12f;
@@ -1161,21 +1224,30 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
         }
 
         // Psychology: suppression decay, morale & STEADY/PINNED/ROUTED transitions
-        float supp_decay = 8.0f + 1.5f * (float)u->rank + (near_friendly_tank ? 3.0f : 0.0f);
+        float supp_decay = 8.0f + 1.5f * (float)u->rank + ((near_friendly_tank || near_veteran) ? 3.0f : 0.0f);
         u->suppression -= supp_decay * dt;
         if (u->suppression < 0.0f) u->suppression = 0.0f;
 
         injury_level_t inj = unit_injury_level(u);
         float ally_bonus = (float)nearby_healthy_allies * 0.5f;
         if (ally_bonus > 3.0f) ally_bonus = 3.0f;
-        float morale_rate = 1.2f + ally_bonus + 0.4f * (float)u->rank;
+        float morale_rate = 1.2f + 0.4f * (float)u->rank;
         if (near_friendly_depot) morale_rate += 6.0f;
-        if (near_friendly_tank || near_veteran) morale_rate += 1.8f;
-        if (u->supply <= 0.0f) morale_rate -= 2.0f;
+        if (u->supply > 0.0f) {
+            morale_rate += ally_bonus;
+            if (near_friendly_tank || near_veteran) morale_rate += 1.8f;
+        } else {
+            morale_rate -= 2.0f;
+        }
         if (inj == INJURY_HEAVY) morale_rate -= 2.5f;
         if (u->suppression >= 40.0f) morale_rate -= 3.5f;
-        if (u->suppression > 15.0f && nearby_healthy_allies == 0 && !near_friendly_tank) {
-            morale_rate -= 1.8f; // isolation penalty under fire
+
+        bool isolated_under_fire = (u->suppression > 15.0f && nearby_healthy_allies == 0 && !near_friendly_tank && !near_veteran);
+        if (isolated_under_fire) {
+            if (morale_rate < 0.0f) morale_rate *= 1.5f;
+            else morale_rate -= 1.5f;
+        } else if (morale_rate < 0.0f && (near_friendly_tank || near_veteran) && u->suppression > 0.0f) {
+            morale_rate *= 0.75f; // courage aura steadies morale loss under fire
         }
 
         if (morale_rate < 0.0f) {
@@ -1329,12 +1401,16 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
 
         float moved = sqrtf((u->x - prev_x) * (u->x - prev_x) + (u->y - prev_y) * (u->y - prev_y));
 
-        // Tank & supply truck persistent tread tracks
+        // Tank & supply truck persistent tread tracks (oriented strictly along movement vector)
         if (u->kind != UNIT_SOLDIER && moved > 1e-4f && cur_t != TERRAIN_WATER && cur_t != TERRAIN_ROCK) {
             u->track_accum += moved;
             if (u->track_accum >= 0.22f) {
                 u->track_accum -= 0.22f;
-                uint8_t tdir = angle_to_facing(u->theta, 8);
+                float mdx = u->x - prev_x;
+                float mdy = u->y - prev_y;
+                float miso_x = (mdx - mdy) * ISO_HALF_W;
+                float miso_y = (mdx + mdy) * ISO_HALF_H;
+                uint8_t tdir = angle_to_facing(atan2f(miso_y, miso_x), 8);
                 push_decal(w, (decal_t){
                     .x = u->x, .y = u->y, .age = 0.0f, .smoke_timer = 0.0f,
                     .kind = DECAL_TRACK, .dir = tdir, .faction = u->faction,

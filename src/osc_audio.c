@@ -41,7 +41,9 @@ size_t osc_encode_iff(uint8_t* buf, size_t cap, const char* addr, int32_t a, flo
     pos = osc_put_str(buf, pos, cap, ",iff");
     if (!pos) return 0u;
     pos = osc_put_i32(buf, pos, cap, a);
+    if (!pos) return 0u;
     pos = osc_put_f32(buf, pos, cap, b);
+    if (!pos) return 0u;
     pos = osc_put_f32(buf, pos, cap, c);
     return pos;
 }
@@ -52,22 +54,36 @@ size_t osc_encode_iffi(uint8_t* buf, size_t cap, const char* addr, int32_t a, fl
     pos = osc_put_str(buf, pos, cap, ",iffi");
     if (!pos) return 0u;
     pos = osc_put_i32(buf, pos, cap, a);
+    if (!pos) return 0u;
     pos = osc_put_f32(buf, pos, cap, b);
+    if (!pos) return 0u;
     pos = osc_put_f32(buf, pos, cap, c);
+    if (!pos) return 0u;
     pos = osc_put_i32(buf, pos, cap, d);
     return pos;
+}
+
+static bool osc_open_socket(osc_audio_t* a) {
+    if (a->sock_fd >= 0) return true;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    a->sock_fd = fd;
+    return true;
 }
 
 void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enabled) {
     memset(a, 0, sizeof(*a));
     a->sock_fd = -1;
     a->port = port ? port : (uint16_t)ISO_OSC_DEFAULT_PORT;
-    a->enabled = enabled;
+    a->enabled = false;
     a->last_step_t = -10.0;
     a->last_tread_t = -10.0;
     a->last_rifle_t = -10.0;
     a->last_cannon_t = -10.0;
-    a->last_hit_t = -10.0;
+    a->last_gore_t = -10.0;
+    a->last_wreck_t = -10.0;
     a->last_psych_t = -10.0;
 
     struct in_addr ia;
@@ -76,14 +92,23 @@ void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enable
     }
     a->addr_be = ia.s_addr;
 
-    if (!enabled) return;
-
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd >= 0) {
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        a->sock_fd = fd;
+    if (enabled) {
+        a->enabled = osc_open_socket(a);
     }
+}
+
+bool osc_audio_set_enabled(osc_audio_t* a, bool enabled) {
+    if (!a) return false;
+    if (!enabled) {
+        a->enabled = false;
+        return false;
+    }
+    if (!osc_open_socket(a)) {
+        a->enabled = false;
+        return false;
+    }
+    a->enabled = true;
+    return true;
 }
 
 void osc_audio_shutdown(osc_audio_t* a) {
@@ -178,8 +203,13 @@ void osc_audio_emit_events(
                 break;
 
             case AUDIO_EVT_HIT:
-                if (now_sec - a->last_hit_t < 0.045) continue;
-                a->last_hit_t = now_sec;
+                if (e->subtype != 0u) {
+                    if (now_sec - a->last_wreck_t < 0.065) continue;
+                    a->last_wreck_t = now_sec;
+                } else {
+                    if (now_sec - a->last_gore_t < 0.045) continue;
+                    a->last_gore_t = now_sec;
+                }
                 len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/hit", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
                 break;
 

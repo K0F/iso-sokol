@@ -101,6 +101,8 @@ static iso_vec2_t world_to_screen_px(float wx, float wy) {
 static void reset_army(int count) {
     path_queue_init(&g_app->queue);
     units_spawn_demo_army(&g_app->world, &g_app->map, count, 1337u + (uint32_t)count);
+    g_app->last_click_unit_id = -1;
+    g_app->last_click_tick = 0u;
 }
 
 static void clear_selection(void) {
@@ -162,6 +164,7 @@ static void handle_lmb_click(float sx, float sy, bool additive) {
     float cdx = sx - g_app->last_click_x;
     float cdy = sy - g_app->last_click_y;
     bool is_dbl = (hit_id >= 0 && g_app->last_click_unit_id >= 0 &&
+                   g_app->world.units[g_app->last_click_unit_id].active &&
                    dt_click <= 0.35 && (cdx * cdx + cdy * cdy) <= 100.0f &&
                    g_app->world.units[hit_id].kind == g_app->world.units[g_app->last_click_unit_id].kind);
 
@@ -254,7 +257,7 @@ static void init(void) {
         .show_grid = false,
         .show_hud = true,
         .paused = false,
-        .audio_enabled = audio_on,
+        .audio_enabled = (g_app->audio.enabled && g_app->audio.sock_fd >= 0),
         .brush_mode = 0
     };
 
@@ -397,8 +400,8 @@ static void event(const sapp_event* ev) {
                     g_app->view.path_mode = (g_app->view.path_mode + 1) % 3;
                     break;
                 case SAPP_KEYCODE_U:
-                    g_app->audio.enabled = !g_app->audio.enabled;
-                    g_app->view.audio_enabled = g_app->audio.enabled;
+                    osc_audio_set_enabled(&g_app->audio, !g_app->audio.enabled);
+                    g_app->view.audio_enabled = (g_app->audio.enabled && g_app->audio.sock_fd >= 0);
                     break;
                 case SAPP_KEYCODE_G:
                     g_app->view.show_grid = !g_app->view.show_grid;

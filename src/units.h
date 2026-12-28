@@ -144,11 +144,13 @@ typedef struct {
     int32_t unit_next[MAX_UNITS];
 
     tracer_t tracers[UNIT_MAX_TRACERS];
+    int tracer_head;
     int tracer_count;
     decal_t decals[UNIT_MAX_DECALS];
     int decal_head;
     int decal_count;
     particle_t particles[UNIT_MAX_PARTICLES];
+    int particle_head;
     int particle_count;
     audio_event_t audio_events[UNIT_MAX_AUDIO_EVENTS];
     int audio_event_count;

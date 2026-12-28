@@ -360,23 +360,26 @@ static void draw_overlays(
     }
 
     sgl_begin_lines();
-    // Enemy line firing envelope [E]
+    // Enemy line firing envelope [E]: draw heavy tank zones first so large armies never clip tank ranges
     if (view->show_enemy_ranges) {
         int enemy_drawn = 0;
-        for (int i = 0; i < MAX_UNITS && enemy_drawn < 160; i++) {
-            const unit_t* u = &w->units[i];
-            if (!u->active || u->faction != 1u) continue;
-            if (u->state == UNIT_STATE_ROUTED || u->ammo == 0u) continue;
-            float range = unit_attack_range((unit_kind_t)u->kind);
-            if (range <= 0.0f) continue;
+        for (int pass = 0; pass < 2 && enemy_drawn < 512; pass++) {
+            uint8_t want_kind = (pass == 0) ? (uint8_t)UNIT_TANK : (uint8_t)UNIT_SOLDIER;
+            for (int i = 0; i < MAX_UNITS && enemy_drawn < 512; i++) {
+                const unit_t* u = &w->units[i];
+                if (!u->active || u->faction != 1u || u->kind != want_kind) continue;
+                if (u->state == UNIT_STATE_ROUTED || u->ammo == 0u) continue;
+                float range = unit_attack_range((unit_kind_t)u->kind);
+                if (range <= 0.0f) continue;
 
-            // Generous margin so off-edge enemy fire zones still project onto screen
-            if (u->x < (float)(bounds.min_tx - 10) || u->x > (float)(bounds.max_tx + 10) ||
-                u->y < (float)(bounds.min_ty - 10) || u->y > (float)(bounds.max_ty + 10)) continue;
+                // Generous margin so off-edge enemy fire zones still project onto screen
+                if (u->x < (float)(bounds.min_tx - 10) || u->x > (float)(bounds.max_tx + 10) ||
+                    u->y < (float)(bounds.min_ty - 10) || u->y > (float)(bounds.max_ty + 10)) continue;
 
-            uint8_t ea = (u->kind == UNIT_TANK) ? 48u : 28u;
-            emit_iso_circle_lines(u->x, u->y, range, 28, view, vp_w, vp_h, 240, 72, 64, ea);
-            enemy_drawn++;
+                uint8_t ea = (u->kind == UNIT_TANK) ? 48u : 28u;
+                emit_iso_circle_lines(u->x, u->y, range, 28, view, vp_w, vp_h, 240, 72, 64, ea);
+                enemy_drawn++;
+            }
         }
     }
 

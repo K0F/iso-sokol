@@ -1363,8 +1363,270 @@ static void test_osc_packet_encoding_and_throttle(void) {
     osc_audio_emit_events(&audio, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 11.0);
     ASSERT_EQ_INT(audio.packets_sent, 1);
 
+    // /iso/hit and /iso/psych encoding + short-buffer rejection
+    size_t hlen = osc_encode_iffi(buf, sizeof(buf), "/iso/hit", 1, 0.25f, 0.9f, 1);
+    ASSERT_EQ_INT(hlen, 36); // "/iso/hit\0" = 9 -> 12; ",iffi\0" = 6 -> 8; 16 bytes -> 36
+    ASSERT_EQ_INT(hlen % 4, 0);
+    size_t plen = osc_encode_iff(buf, sizeof(buf), "/iso/psych", 0, -0.75f, 0.8f);
+    ASSERT_EQ_INT(plen, 32); // "/iso/psych\0" = 11 -> 12; ",iff\0" = 5 -> 8; 12 bytes -> 32
+    ASSERT_EQ_INT(plen % 4, 0);
+    ASSERT_EQ_INT(osc_encode_iff(buf, 10, "/iso/fire", 0, 0.0f, 1.0f), 0);
+    ASSERT_EQ_INT(osc_encode_iffi(buf, 20, "/iso/hit", 1, 0.0f, 1.0f, 1), 0);
+
+    // Independent hit throttle: soldier flesh hit must NOT suppress tank wreck explosion at same timestamp
+    uint64_t sent_before = audio.packets_sent;
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 64.0f, .wy = 64.0f, .kind = AUDIO_EVT_HIT, .subtype = 0u, .flag = 0u
+    };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 64.0f, .wy = 64.0f, .kind = AUDIO_EVT_HIT, .subtype = 1u, .flag = 1u
+    };
+    osc_audio_emit_events(&audio, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 20.0);
+    ASSERT_EQ_INT(audio.packets_sent, sent_before + 2u);
+
+    // Throttle re-allows another step after 65ms window elapses
+    sent_before = audio.packets_sent;
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 64.0f, .wy = 64.0f, .kind = AUDIO_EVT_STEP, .subtype = TERRAIN_ROAD, .flag = 0u
+    };
+    osc_audio_emit_events(&audio, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 20.2);
+    ASSERT_EQ_INT(audio.packets_sent, sent_before + 1u);
+
+    // Near-edge event within earshot clamps pan and emits cleanly
+    sent_before = audio.packets_sent;
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 74.0f, .wy = 54.0f, .kind = AUDIO_EVT_PSYCH, .subtype = 0u, .flag = 0u
+    };
+    osc_audio_emit_events(&audio, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 21.0);
+    ASSERT_EQ_INT(audio.packets_sent, sent_before + 1u);
+
+    // Enabling audio lazily after disabled init (--no-audio + [U]) opens a live UDP socket
+    osc_audio_t lazy;
+    osc_audio_init(&lazy, "127.0.0.1", 57120, false);
+    ASSERT_TRUE(!lazy.enabled && lazy.sock_fd < 0);
+    ASSERT_TRUE(osc_audio_set_enabled(&lazy, true));
+    ASSERT_TRUE(lazy.enabled && lazy.sock_fd >= 0);
+    ASSERT_TRUE(!osc_audio_set_enabled(&lazy, false));
+    ASSERT_TRUE(!lazy.enabled);
+    osc_audio_shutdown(&lazy);
+
     osc_audio_shutdown(&audio);
     free(w);
+}
+
+static void test_fix_audio_event_priority_over_steps(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // Pre-fill the entire audio queue with low-priority footsteps (simulating off-screen march)
+    for (int i = 0; i < UNIT_MAX_AUDIO_EVENTS; i++) {
+        w->audio_events[w->audio_event_count++] = (audio_event_t){
+            .wx = 1.0f, .wy = 1.0f, .kind = AUDIO_EVT_STEP, .subtype = TERRAIN_GRASS, .flag = 0u
+        };
+    }
+
+    // Trigger cannon fire + soldier kill (HIT) + ally rout (PSYCH) while queue is full of STEP
+    int killer = units_spawn(w, m, UNIT_TANK, 0, 10.5f, 15.5f);
+    int victim = units_spawn(w, m, UNIT_SOLDIER, 1, 14.5f, 15.5f);
+    int panicker = units_spawn(w, m, UNIT_SOLDIER, 1, 24.5f, 24.5f);
+    ASSERT_TRUE(killer >= 0 && victim >= 0 && panicker >= 0);
+    w->units[victim].hp = 10.0f;
+    w->units[victim].ammo = 0;
+    w->units[panicker].morale = 12.0f;
+    w->units[panicker].ammo = 0;
+
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+
+    bool has_fire = false, has_hit = false, has_psych = false;
+    for (int i = 0; i < w->audio_event_count; i++) {
+        if (w->audio_events[i].kind == AUDIO_EVT_FIRE) has_fire = true;
+        if (w->audio_events[i].kind == AUDIO_EVT_HIT) has_hit = true;
+        if (w->audio_events[i].kind == AUDIO_EVT_PSYCH) has_psych = true;
+    }
+    ASSERT_TRUE(has_fire);
+    ASSERT_TRUE(has_hit);
+    ASSERT_TRUE(has_psych);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_fix_psychology_aura_isolation_and_pinned_cadence(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 48, 48, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // A. Tank & veteran proximity (<= 4.5 tiles) mitigate ally death shock (-11)
+    int v1 = units_spawn(w, m, UNIT_SOLDIER, 0, 12.5f, 8.5f);
+    int w1 = units_spawn(w, m, UNIT_SOLDIER, 0, 9.5f, 8.5f);
+    int k1 = units_spawn(w, m, UNIT_TANK, 1, 16.5f, 8.5f);
+
+    int v2 = units_spawn(w, m, UNIT_SOLDIER, 0, 12.5f, 22.5f);
+    int w2 = units_spawn(w, m, UNIT_SOLDIER, 0, 9.5f, 22.5f);
+    int ally_tk = units_spawn(w, m, UNIT_TANK, 0, 6.5f, 22.5f);
+    int k2 = units_spawn(w, m, UNIT_TANK, 1, 16.5f, 22.5f);
+
+    int v3 = units_spawn(w, m, UNIT_SOLDIER, 0, 12.5f, 36.5f);
+    int w3 = units_spawn(w, m, UNIT_SOLDIER, 0, 9.5f, 36.5f);
+    int ally_vet = units_spawn(w, m, UNIT_SOLDIER, 0, 6.0f, 36.5f); // 3.5 tiles away (> old 2.0 radius!)
+    int k3 = units_spawn(w, m, UNIT_TANK, 1, 16.5f, 36.5f);
+
+    ASSERT_TRUE(v1 >= 0 && w1 >= 0 && k1 >= 0);
+    ASSERT_TRUE(v2 >= 0 && w2 >= 0 && ally_tk >= 0 && k2 >= 0);
+    ASSERT_TRUE(v3 >= 0 && w3 >= 0 && ally_vet >= 0 && k3 >= 0);
+
+    w->units[v1].hp = 10.0f; w->units[v1].ammo = 0; w->units[w1].ammo = 0; w->units[w1].morale = 80.0f;
+    w->units[v2].hp = 10.0f; w->units[v2].ammo = 0; w->units[w2].ammo = 0; w->units[w2].morale = 80.0f; w->units[ally_tk].ammo = 0;
+    w->units[v3].hp = 10.0f; w->units[v3].ammo = 0; w->units[w3].ammo = 0; w->units[w3].morale = 80.0f;
+    w->units[ally_vet].ammo = 0; w->units[ally_vet].xp = 2000; w->units[ally_vet].rank = unit_rank_from_xp(2000);
+
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[v1].active && !w->units[v2].active && !w->units[v3].active);
+    // Both tank-supported and veteran-supported witnesses must suffer noticeably less shock than lone witness
+    ASSERT_TRUE(w->units[w2].morale > w->units[w1].morale + 3.0f);
+    ASSERT_TRUE(w->units[w3].morale > w->units[w1].morale + 3.0f);
+
+    // B. 3.5-tile ally radius & 1.5x isolation morale-loss multiplier under fire
+    units_init(w);
+    int iso = units_spawn(w, m, UNIT_SOLDIER, 0, 8.5f, 8.5f);
+    int grp = units_spawn(w, m, UNIT_SOLDIER, 0, 30.5f, 30.5f);
+    int buddy = units_spawn(w, m, UNIT_SOLDIER, 0, 33.5f, 30.5f); // 3.0 tiles away (<= 3.5, > old 2.0!)
+    ASSERT_TRUE(iso >= 0 && grp >= 0 && buddy >= 0);
+    w->units[iso].suppression = 70.0f; w->units[iso].supply = 0.0f; w->units[iso].morale = 70.0f;
+    w->units[grp].suppression = 70.0f; w->units[grp].supply = 0.0f; w->units[grp].morale = 70.0f;
+
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    float loss_iso = 70.0f - w->units[iso].morale;
+    float loss_grp = 70.0f - w->units[grp].morale;
+    // iso loses 1.5 * 4.3 = 6.45/s; grp has buddy (+0.5) & no 1.5x = 3.8/s -> ratio > 1.55
+    ASSERT_TRUE(loss_iso > loss_grp * 1.45f);
+
+    // C. Pinned soldier fires at 1.7x slower cooldown than steady soldier
+    units_init(w);
+    int st = units_spawn(w, m, UNIT_SOLDIER, 0, 10.5f, 10.5f);
+    int et1 = units_spawn(w, m, UNIT_SOLDIER, 1, 13.5f, 10.5f);
+    int pn = units_spawn(w, m, UNIT_SOLDIER, 0, 10.5f, 25.5f);
+    int et2 = units_spawn(w, m, UNIT_SOLDIER, 1, 13.5f, 25.5f);
+    ASSERT_TRUE(st >= 0 && et1 >= 0 && pn >= 0 && et2 >= 0);
+    w->units[et1].ammo = 0; w->units[et2].ammo = 0;
+    w->units[pn].suppression = 85.0f;
+    w->units[pn].psych_state = PSYCH_PINNED;
+
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[st].fire_cd > 0.5f);
+    ASSERT_NEAR(w->units[pn].fire_cd / w->units[st].fire_cd, 1.7f, 0.05);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_fix_track_orientation_water_and_fx_rings(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 32, TERRAIN_MUD);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // A. Tank moving East (+x) while firing South (+y) must orient track along East motion, NOT South target
+    int tk = units_spawn(w, m, UNIT_TANK, 0, 6.5f, 10.5f);
+    int tgt = units_spawn(w, m, UNIT_TANK, 1, 8.5f, 17.5f); // broadside (~7.28 tiles <= 9.0)
+    ASSERT_TRUE(tk >= 0 && tgt >= 0);
+    w->units[tgt].ammo = 0;
+    w->units[tgt].hp = 500.0f;
+    w->units[tgt].hp_max = 500.0f;
+    w->units[tk].selected = true;
+    units_order_move(w, m, astar, q, 24, 10);
+
+    // Let tank accelerate East for 20 ticks, then force broadside shot + track emission on same tick
+    w->units[tk].fire_cd = 5.0f;
+    for (int t = 0; t < 20; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    int tracks_before = w->decal_count;
+    ASSERT_TRUE(tracks_before > 0);
+    uint8_t move_dir = w->decals[tracks_before - 1].dir;
+
+    w->units[tk].fire_cd = 0.0f;
+    w->units[tk].track_accum = 0.219f;
+    uint64_t shots_before = w->total_shots_fired;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->total_shots_fired, shots_before + 1u);
+    ASSERT_TRUE(w->decal_count > tracks_before);
+    // Track emitted on the broadside firing tick MUST keep movement direction, not perpendicular firing angle
+    ASSERT_EQ_INT(w->decals[w->decal_count - 1].kind, DECAL_TRACK);
+    ASSERT_EQ_INT(w->decals[w->decal_count - 1].dir, move_dir);
+
+    // B. No tracks emitted on TERRAIN_WATER (spawn on grass, then flood tile underneath)
+    units_init(w);
+    map_init(m, 16, 16, TERRAIN_GRASS);
+    int wtk = units_spawn(w, m, UNIT_TANK, 0, 8.5f, 8.5f);
+    ASSERT_TRUE(wtk >= 0);
+    map_set_terrain(m, 8, 8, TERRAIN_WATER);
+    w->units[wtk].vx = 3.0f;
+    w->units[wtk].track_accum = 0.21f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->decal_count, 0);
+
+    // C. Ring-buffer wraparound for decals[4096], particles[1024], and tracers[512]
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    units_init(w);
+    for (int i = 0; i < UNIT_MAX_DECALS; i++) {
+        w->decals[i] = (decal_t){ .kind = DECAL_TRACK, .age = 9.0f };
+    }
+    w->decal_count = UNIT_MAX_DECALS;
+    w->decal_head = UNIT_MAX_DECALS - 1;
+
+    for (int i = 0; i < UNIT_MAX_PARTICLES; i++) {
+        w->particles[i] = (particle_t){ .life = 5.0f, .max_life = 5.0f, .kind = PARTICLE_SMOKE, .color = 0x11111111u };
+    }
+    w->particle_count = UNIT_MAX_PARTICLES;
+
+    for (int i = 0; i < UNIT_MAX_TRACERS; i++) {
+        w->tracers[i] = (tracer_t){ .life = 5.0f, .max_life = 5.0f, .faction = 9u };
+    }
+    w->tracer_count = UNIT_MAX_TRACERS;
+
+    // Two attackers fire & kill two soldiers in 1 tick -> spawns >= 2 tracers, >= 16 blood particles, >= 4 decals
+    int a1 = units_spawn(w, m, UNIT_TANK, 0, 8.5f, 8.5f);
+    int b1 = units_spawn(w, m, UNIT_SOLDIER, 1, 12.5f, 8.5f);
+    int a2 = units_spawn(w, m, UNIT_TANK, 0, 8.5f, 18.5f);
+    int b2 = units_spawn(w, m, UNIT_SOLDIER, 1, 12.5f, 18.5f);
+    ASSERT_TRUE(a1 >= 0 && b1 >= 0 && a2 >= 0 && b2 >= 0);
+    w->units[b1].hp = 10.0f; w->units[b1].ammo = 0;
+    w->units[b2].hp = 10.0f; w->units[b2].ammo = 0;
+
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+
+    ASSERT_EQ_INT(w->decal_count, UNIT_MAX_DECALS);
+    ASSERT_TRUE(w->decal_head >= 1 && w->decal_head < 16); // wrapped cleanly past 0
+    ASSERT_EQ_INT(w->particle_count, UNIT_MAX_PARTICLES);
+    int replaced_p = 0;
+    for (int i = 0; i < 16; i++) {
+        if (w->particles[i].color != 0x11111111u) replaced_p++;
+    }
+    ASSERT_TRUE(replaced_p >= 6); // advanced around ring, not clobbering only slot 0!
+
+    ASSERT_EQ_INT(w->tracer_count, UNIT_MAX_TRACERS);
+    ASSERT_TRUE(w->tracers[0].faction != 9u);
+    ASSERT_TRUE(w->tracers[1].faction != 9u); // slot 1 overwritten too, not only slot 0!
+
+    free(w); free(q); free(astar); free(m);
 }
 #endif
 
@@ -1465,6 +1727,9 @@ int main(void) {
     RUN_TEST(test_tracks_and_animated_gore_pools);
     RUN_TEST(test_motion_line_fadeout);
     RUN_TEST(test_osc_packet_encoding_and_throttle);
+    RUN_TEST(test_fix_audio_event_priority_over_steps);
+    RUN_TEST(test_fix_psychology_aura_isolation_and_pinned_cadence);
+    RUN_TEST(test_fix_track_orientation_water_and_fx_rings);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

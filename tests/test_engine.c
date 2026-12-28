@@ -2029,6 +2029,51 @@ static void test_m3a_weather_cold_thaw_and_prop_crush(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_m3a_osc_new_events_and_no_test_spawn(void) {
+    uint8_t buf[128];
+    // /iso/collapse ,iff (16 + 8 + 12 = 36 bytes)
+    size_t clen = osc_encode_iff(buf, sizeof(buf), "/iso/collapse", 0, 0.25f, 0.9f);
+    ASSERT_EQ_INT(clen, 36);
+    ASSERT_EQ_INT(clen % 4, 0);
+
+    // /iso/weather ,ifi -> use osc_encode_iffi or custom; spec uses [int kind, float intensity, int thunder]
+    osc_audio_t audio;
+    osc_audio_init(&audio, "127.0.0.1", 57120, false);
+    ASSERT_EQ_INT(audio.sc_pid, -1); // init must NEVER spawn sclang
+    audio.enabled = true;            // dry-count mode (sock_fd == -1)
+
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(w != NULL);
+    units_init(w);
+    iso_vec2_t cam = iso_world_to_screen(64.0f, 64.0f);
+
+    // Emit all 5 fire weapon kinds (rifle/cannon/mg/sniper/arty) + collapse + thunder at same timestamp
+    for (uint8_t wk = 0; wk < 5u; wk++) {
+        w->audio_events[w->audio_event_count++] = (audio_event_t){
+            .wx = 64.0f, .wy = 64.0f, .kind = AUDIO_EVT_FIRE, .subtype = wk, .flag = 0u
+        };
+    }
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 64.0f, .wy = 64.0f, .kind = AUDIO_EVT_COLLAPSE, .subtype = 0u, .flag = 1u
+    };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 64.0f, .wy = 64.0f, .kind = AUDIO_EVT_WEATHER, .subtype = WEATHER_STORM, .flag = 1u
+    };
+
+    osc_audio_emit_events(&audio, w, cam.x, cam.y, 2.0f, 1280.0f, 720.0f, 30.0);
+    ASSERT_EQ_INT(w->audio_event_count, 0);
+    // All 7 distinct event categories (5 weapons + collapse + weather thunder) emit independently!
+    ASSERT_EQ_INT(audio.packets_sent, 7);
+
+    // Direct weather helper emits cleanly without spawning sclang
+    osc_audio_send_weather(&audio, WEATHER_RAIN, 0.7f, 0);
+    ASSERT_EQ_INT(audio.packets_sent, 8);
+    ASSERT_EQ_INT(audio.sc_pid, -1);
+
+    osc_audio_shutdown(&audio);
+    free(w);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -2138,6 +2183,7 @@ int main(void) {
     RUN_TEST(test_m3a_new_unit_classes_and_ballistics);
     RUN_TEST(test_m3a_garrison_capture_collapse_and_mixed_rmb);
     RUN_TEST(test_m3a_weather_cold_thaw_and_prop_crush);
+    RUN_TEST(test_m3a_osc_new_events_and_no_test_spawn);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

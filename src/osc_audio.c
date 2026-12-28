@@ -3,11 +3,17 @@
 #include "iso.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static size_t osc_put_str(uint8_t* buf, size_t pos, size_t cap, const char* s) {
@@ -48,6 +54,19 @@ size_t osc_encode_iff(uint8_t* buf, size_t cap, const char* addr, int32_t a, flo
     return pos;
 }
 
+size_t osc_encode_ifi(uint8_t* buf, size_t cap, const char* addr, int32_t a, float b, int32_t c) {
+    size_t pos = osc_put_str(buf, 0u, cap, addr);
+    if (!pos) return 0u;
+    pos = osc_put_str(buf, pos, cap, ",ifi");
+    if (!pos) return 0u;
+    pos = osc_put_i32(buf, pos, cap, a);
+    if (!pos) return 0u;
+    pos = osc_put_f32(buf, pos, cap, b);
+    if (!pos) return 0u;
+    pos = osc_put_i32(buf, pos, cap, c);
+    return pos;
+}
+
 size_t osc_encode_iffi(uint8_t* buf, size_t cap, const char* addr, int32_t a, float b, float c, int32_t d) {
     size_t pos = osc_put_str(buf, 0u, cap, addr);
     if (!pos) return 0u;
@@ -73,51 +92,6 @@ static bool osc_open_socket(osc_audio_t* a) {
     return true;
 }
 
-void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enabled) {
-    memset(a, 0, sizeof(*a));
-    a->sock_fd = -1;
-    a->port = port ? port : (uint16_t)ISO_OSC_DEFAULT_PORT;
-    a->enabled = false;
-    a->last_step_t = -10.0;
-    a->last_tread_t = -10.0;
-    a->last_rifle_t = -10.0;
-    a->last_cannon_t = -10.0;
-    a->last_gore_t = -10.0;
-    a->last_wreck_t = -10.0;
-    a->last_psych_t = -10.0;
-
-    struct in_addr ia;
-    if (!host || inet_pton(AF_INET, host, &ia) != 1) {
-        ia.s_addr = htonl(INADDR_LOOPBACK);
-    }
-    a->addr_be = ia.s_addr;
-
-    if (enabled) {
-        a->enabled = osc_open_socket(a);
-    }
-}
-
-bool osc_audio_set_enabled(osc_audio_t* a, bool enabled) {
-    if (!a) return false;
-    if (!enabled) {
-        a->enabled = false;
-        return false;
-    }
-    if (!osc_open_socket(a)) {
-        a->enabled = false;
-        return false;
-    }
-    a->enabled = true;
-    return true;
-}
-
-void osc_audio_shutdown(osc_audio_t* a) {
-    if (a->sock_fd >= 0) {
-        close(a->sock_fd);
-        a->sock_fd = -1;
-    }
-}
-
 static void osc_send_packet(osc_audio_t* a, const uint8_t* buf, size_t len) {
     if (len == 0u) return;
     if (a->sock_fd >= 0) {
@@ -131,6 +105,177 @@ static void osc_send_packet(osc_audio_t* a, const uint8_t* buf, size_t len) {
     a->packets_sent++;
 }
 
+void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enabled) {
+    memset(a, 0, sizeof(*a));
+    a->sock_fd = -1;
+    a->sc_pid = -1;
+    a->port = port ? port : (uint16_t)ISO_OSC_DEFAULT_PORT;
+    a->enabled = false;
+    a->last_step_t = -10.0;
+    a->last_tread_t = -10.0;
+    for (int i = 0; i < 5; i++) a->last_fire_t[i] = -10.0;
+    a->last_gore_t = -10.0;
+    a->last_wreck_t = -10.0;
+    a->last_psych_t = -10.0;
+    a->last_collapse_t = -10.0;
+    a->last_weather_sent_kind = -1;
+    a->last_weather_sent_int = -1.0f;
+
+    struct in_addr ia;
+    if (!host || inet_pton(AF_INET, host, &ia) != 1) {
+        ia.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    a->addr_be = ia.s_addr;
+
+    if (enabled) {
+        a->enabled = osc_open_socket(a);
+    }
+}
+
+void osc_audio_send_weather(osc_audio_t* a, int weather_kind, float intensity, int thunder_flag) {
+    if (!a) return;
+    if (!a->enabled && intensity > 0.0f) return;
+    uint8_t pkt[128];
+    size_t len = osc_encode_ifi(pkt, sizeof(pkt), "/iso/weather", (int32_t)weather_kind, intensity, (int32_t)thunder_flag);
+    if (len > 0u) {
+        osc_send_packet(a, pkt, len);
+        a->last_weather_sent_kind = weather_kind;
+        a->last_weather_sent_int = intensity;
+    }
+}
+
+bool osc_audio_set_enabled(osc_audio_t* a, bool enabled) {
+    if (!a) return false;
+    if (!enabled) {
+        if (a->sock_fd >= 0) {
+            osc_audio_send_weather(a, 0, 0.0f, 0);
+        }
+        a->enabled = false;
+        return false;
+    }
+    if (!osc_open_socket(a)) {
+        a->enabled = false;
+        return false;
+    }
+    a->enabled = true;
+    a->last_weather_sent_kind = -1;
+    return true;
+}
+
+static bool port_already_bound(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool in_use = (bind(fd, (const struct sockaddr*)&addr, sizeof(addr)) != 0 && errno == EADDRINUSE);
+    close(fd);
+    return in_use;
+}
+
+bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path) {
+    if (!a || !a->enabled) return false;
+
+    // Already running our own child?
+    if (a->sc_pid > 0) {
+        int st = 0;
+        if (waitpid((pid_t)a->sc_pid, &st, WNOHANG) == 0) {
+            return true;
+        }
+        a->sc_pid = -1;
+    }
+
+    // External SuperCollider already bound on this port?
+    if (port_already_bound(a->port)) {
+        return true;
+    }
+
+    char resolved[512];
+    const char* use_path = NULL;
+    if (script_path && access(script_path, R_OK) == 0) {
+        use_path = script_path;
+    } else {
+        char exe_buf[448];
+        ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1u);
+        if (n > 0) {
+            exe_buf[n] = '\0';
+            char* slash = strrchr(exe_buf, '/');
+            if (slash) {
+                *slash = '\0';
+                snprintf(resolved, sizeof(resolved), "%s/audio/iso_sokol_audio.scd", exe_buf);
+                if (access(resolved, R_OK) == 0) use_path = resolved;
+            }
+        }
+    }
+    if (!use_path) return false;
+
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)a->port);
+
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        setenv("PIPEWIRE_LATENCY", "1024/48000", 1);
+        setenv("QT_QPA_PLATFORM", "offscreen", 1);
+
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
+        int logfd = open("/tmp/iso_sokol_sc.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (logfd >= 0) {
+            dup2(logfd, STDOUT_FILENO);
+            dup2(logfd, STDERR_FILENO);
+            close(logfd);
+        }
+
+        if (a->port != ISO_OSC_DEFAULT_PORT) {
+            char* argv_pw[] = { "pw-jack", "sclang", "-u", port_str, (char*)use_path, NULL };
+            execvp("pw-jack", argv_pw);
+            execvp("sclang", argv_pw + 1);
+        } else {
+            char* argv_pw[] = { "pw-jack", "sclang", (char*)use_path, NULL };
+            execvp("pw-jack", argv_pw);
+            execvp("sclang", argv_pw + 1);
+        }
+        _exit(127);
+    }
+
+    (void)setpgid(pid, pid);
+    a->sc_pid = (int)pid;
+    return true;
+}
+
+void osc_audio_shutdown(osc_audio_t* a) {
+    if (!a) return;
+    if (a->sock_fd >= 0) {
+        osc_audio_send_weather(a, 0, 0.0f, 0);
+        close(a->sock_fd);
+        a->sock_fd = -1;
+    }
+    if (a->sc_pid > 0) {
+        pid_t pg = (pid_t)a->sc_pid;
+        (void)kill(-pg, SIGTERM);
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000000L }; /* 10 ms */
+        bool exited = false;
+        for (int tries = 0; tries < 25; tries++) {
+            int st = 0;
+            if (waitpid(pg, &st, WNOHANG) != 0) {
+                exited = true;
+                break;
+            }
+            nanosleep(&ts, NULL);
+        }
+        if (!exited) {
+            (void)kill(-pg, SIGKILL);
+            (void)waitpid(pg, NULL, 0);
+        }
+        a->sc_pid = -1;
+    }
+    a->enabled = false;
+}
+
 static bool spatialize(
     float wx, float wy,
     float cam_x, float cam_y, float zoom, float vp_w, float vp_h,
@@ -142,7 +287,7 @@ static bool spatialize(
     float nx = sx / (vp_w > 1.0f ? vp_w * 0.5f : 640.0f);
     float ny = sy / (vp_h > 1.0f ? vp_h * 0.5f : 360.0f);
     float dist = sqrtf(nx * nx + ny * ny);
-    if (dist > 1.35f) return false; // off-screen / out of earshot
+    if (dist > 1.35f) return false;
 
     float pan = nx;
     if (pan < -1.0f) pan = -1.0f;
@@ -172,9 +317,20 @@ void osc_audio_emit_events(
         return;
     }
 
+    static const double k_fire_cd[5] = { 0.032, 0.080, 0.026, 0.090, 0.120 };
+
     uint8_t pkt[128];
     for (int i = 0; i < w->audio_event_count; i++) {
         const audio_event_t* e = &w->audio_events[i];
+
+        if ((audio_evt_kind_t)e->kind == AUDIO_EVT_WEATHER) {
+            float inten = (e->subtype == WEATHER_CLEAR) ? 0.18f
+                        : ((e->subtype == WEATHER_FOG) ? 0.35f
+                        : ((e->subtype == WEATHER_RAIN) ? 0.65f : 1.0f));
+            osc_audio_send_weather(a, (int)e->subtype, inten, (int)e->flag);
+            continue;
+        }
+
         float pan = 0.0f, amp = 0.0f;
         if (!spatialize(e->wx, e->wy, cam_x, cam_y, zoom, vp_w, vp_h, &pan, &amp)) continue;
 
@@ -191,16 +347,13 @@ void osc_audio_emit_events(
                 len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/step", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
                 break;
 
-            case AUDIO_EVT_FIRE:
-                if (e->subtype == 1u) {
-                    if (now_sec - a->last_cannon_t < 0.080) continue;
-                    a->last_cannon_t = now_sec;
-                } else {
-                    if (now_sec - a->last_rifle_t < 0.032) continue;
-                    a->last_rifle_t = now_sec;
-                }
-                len = osc_encode_iff(pkt, sizeof(pkt), "/iso/fire", (int32_t)e->subtype, pan, amp);
+            case AUDIO_EVT_FIRE: {
+                int wk = (e->subtype < 5u) ? (int)e->subtype : 0;
+                if (now_sec - a->last_fire_t[wk] < k_fire_cd[wk]) continue;
+                a->last_fire_t[wk] = now_sec;
+                len = osc_encode_iff(pkt, sizeof(pkt), "/iso/fire", (int32_t)wk, pan, amp);
                 break;
+            }
 
             case AUDIO_EVT_HIT:
                 if (e->subtype != 0u) {
@@ -220,6 +373,11 @@ void osc_audio_emit_events(
                 break;
 
             case AUDIO_EVT_COLLAPSE:
+                if (now_sec - a->last_collapse_t < 0.15) continue;
+                a->last_collapse_t = now_sec;
+                len = osc_encode_iff(pkt, sizeof(pkt), "/iso/collapse", (int32_t)e->subtype, pan, amp);
+                break;
+
             case AUDIO_EVT_WEATHER:
                 break;
         }

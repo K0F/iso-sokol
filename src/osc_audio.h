@@ -11,24 +11,30 @@
 
 typedef struct {
     int sock_fd;
+    int sc_pid;
     bool enabled;
     uint16_t port;
     uint32_t addr_be;
     double last_step_t;
     double last_tread_t;
-    double last_rifle_t;
-    double last_cannon_t;
+    double last_fire_t[5];
     double last_gore_t;
     double last_wreck_t;
     double last_psych_t;
+    double last_collapse_t;
+    int last_weather_sent_kind;
+    float last_weather_sent_int;
     uint64_t packets_sent;
 } osc_audio_t;
 
 size_t osc_encode_iff(uint8_t* buf, size_t cap, const char* addr, int32_t a, float b, float c);
+size_t osc_encode_ifi(uint8_t* buf, size_t cap, const char* addr, int32_t a, float b, int32_t c);
 size_t osc_encode_iffi(uint8_t* buf, size_t cap, const char* addr, int32_t a, float b, float c, int32_t d);
 
 void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enabled);
 bool osc_audio_set_enabled(osc_audio_t* a, bool enabled);
+bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path);
+void osc_audio_send_weather(osc_audio_t* a, int weather_kind, float intensity, int thunder_flag);
 void osc_audio_shutdown(osc_audio_t* a);
 void osc_audio_emit_events(
     osc_audio_t* a, unit_world_t* w,

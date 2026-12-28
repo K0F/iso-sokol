@@ -135,6 +135,7 @@ typedef struct {
     float track_accum;
     float blood_drip_accum;
     float heal_fx_timer;
+    float cover_seek_cd;
     float post_x, post_y;
     float hp, hp_max;
     float supply, supply_max;
@@ -187,6 +188,8 @@ typedef struct {
     int audio_event_count;
 
     weather_state_t weather;
+    bool ai_enabled;
+    float ai_attack_timer;
 
     uint32_t fx_rng;
     uint64_t total_astar_queries;

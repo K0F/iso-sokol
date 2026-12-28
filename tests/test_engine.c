@@ -2638,6 +2638,113 @@ static void test_m3app_new_buildings_props_and_debris_cover(void) {
 
     free(m);
 }
+
+static void test_m3app_less_panic_prone_and_inplace_cover(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. Destroyed tank drops PROP_SCRAP debris giving incoming infantry <= 0.55x cover;
+    //    artillery shell on open grass stamps PROP_CRATER giving <= 0.55x cover
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int etnk = units_spawn(w, m, UNIT_TANK, 1u, 16.5f, 10.5f);
+    int fatk = units_spawn(w, m, UNIT_TANK, 0u, 11.5f, 10.5f);
+    ASSERT_TRUE(etnk >= 0 && fatk >= 0);
+    w->units[etnk].hp = 10.0f;
+    w->units[etnk].ammo = 0u;
+    w->units[fatk].fire_cd = 0.0f;
+    for (int t = 0; t < 20 && w->units[etnk].active; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[etnk].active);
+    ASSERT_EQ_INT(m->prop_kind[10 * m->w + 16], PROP_SCRAP);
+    ASSERT_TRUE(map_tile_cover_dmg(m, 16, 10, false, false) <= 0.55f);
+
+    int arty = units_spawn(w, m, UNIT_ARTILLERY, 0u, 6.5f, 20.5f);
+    int esol = units_spawn(w, m, UNIT_SOLDIER, 1u, 16.5f, 20.5f);
+    ASSERT_TRUE(arty >= 0 && esol >= 0);
+    w->units[esol].ammo = 0u;
+    w->units[arty].fire_cd = 0.0f;
+    uint64_t sh0 = w->total_shots_fired;
+    for (int t = 0; t < 20 && w->total_shots_fired == sh0; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(m->prop_kind[20 * m->w + 16], PROP_CRATER);
+    ASSERT_TRUE(map_tile_cover_dmg(m, 16, 20, false, false) <= 0.55f);
+
+    // 2. Less panic: soldier in trench/rubble holds line at morale=12 (PINNED, NOT ROUTED),
+    //    while open-field morale=10 still routs; PINNED prone soldier takes less dmg than STEADY
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_add_depot(m, 4, 10, 0u);
+    map_set_terrain(m, 12, 10, TERRAIN_TRENCH);
+    int s_cov = units_spawn(w, m, UNIT_SOLDIER, 0u, 12.5f, 10.5f);
+    int s_opn = units_spawn(w, m, UNIT_SOLDIER, 0u, 12.5f, 16.5f);
+    w->units[s_cov].morale = 12.0f;
+    w->units[s_cov].suppression = 55.0f;
+    w->units[s_opn].morale = 10.0f;
+    w->units[s_opn].suppression = 55.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[s_cov].state != UNIT_STATE_ROUTED);
+    ASSERT_EQ_INT(w->units[s_cov].psych_state, PSYCH_PINNED);
+    ASSERT_EQ_INT(w->units[s_opn].state, UNIT_STATE_ROUTED);
+
+    // Prone PINNED takes strictly less direct damage than standing STEADY on open grass
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int st = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 8.5f);
+    int pn = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 16.5f);
+    int e1 = units_spawn(w, m, UNIT_SOLDIER, 1u, 14.5f, 8.5f);
+    int e2 = units_spawn(w, m, UNIT_SOLDIER, 1u, 14.5f, 16.5f);
+    w->units[st].ammo = 0u; w->units[pn].ammo = 0u;
+    w->units[pn].suppression = 75.0f;
+    w->units[pn].psych_state = PSYCH_PINNED;
+    w->units[e1].fire_cd = 0.0f; w->units[e2].fire_cd = 0.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    float d_steady = w->units[st].hp_max - w->units[st].hp;
+    float d_pinned = w->units[pn].hp_max - w->units[pn].hp;
+    ASSERT_TRUE(d_steady > 0.0f && d_pinned > 0.0f && d_pinned < d_steady * 0.82f);
+
+    // 3. In-place cover seeking: IDLE exposed suppressed infantry moves into nearby crater/debris (r <= 3),
+    //    while player-ordered moving infantry is NOT hijacked
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_create_crater(m, 12, 10);
+    int s_idle = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 10.5f);
+    int s_mov  = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 16.5f);
+    map_create_crater(m, 12, 16);
+    w->units[s_idle].suppression = 45.0f;
+    w->units[s_mov].suppression = 45.0f;
+    w->units[s_mov].selected = true;
+    units_order_move(w, m, astar, q, 24, 16);
+    w->units[s_mov].selected = false;
+    for (int t = 0; t < 120; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT((int)floorf(w->units[s_idle].x), 12);
+    ASSERT_EQ_INT((int)floorf(w->units[s_idle].y), 10);
+    ASSERT_EQ_INT(w->units[s_mov].goal_tx, 24); /* player order NOT hijacked */
+
+    // 4. Enemy AI actively launches attack waves when ai_enabled == true
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->ai_enabled = true;
+    w->ai_attack_timer = 0.05f;
+    int blue = units_spawn(w, m, UNIT_SOLDIER, 0u, 6.5f, 16.5f);
+    int red  = units_spawn(w, m, UNIT_SOLDIER, 1u, 24.5f, 16.5f);
+    ASSERT_TRUE(blue >= 0 && red >= 0);
+    float red_x0 = w->units[red].x;
+    for (int t = 0; t < 120; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[red].x < red_x0 - 1.0f); /* red AI actively advanced toward blue! */
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -2757,6 +2864,7 @@ int main(void) {
     RUN_TEST(test_m3ap_high_ground_combat_and_slopes);
     RUN_TEST(test_m3ap_fix_map_init_continuity_los_and_bldg_range);
     RUN_TEST(test_m3app_new_buildings_props_and_debris_cover);
+    RUN_TEST(test_m3app_less_panic_prone_and_inplace_cover);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

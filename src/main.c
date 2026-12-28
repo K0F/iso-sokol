@@ -13,6 +13,7 @@
 #include "astar.h"
 #include "iso.h"
 #include "map.h"
+#include "osc_audio.h"
 #include "render.h"
 #include "units.h"
 
@@ -26,9 +27,6 @@
 #define SOKOL_GL_IMPL
 #include "util/sokol_gl.h"
 
-#define SOKOL_DEBUGTEXT_IMPL
-#include "util/sokol_debugtext.h"
-
 typedef struct {
     map_t map;
     astar_ctx_t astar;
@@ -37,7 +35,9 @@ typedef struct {
     atlas_t atlas;
     render_state_t render;
     render_view_t view;
+    osc_audio_t audio;
 
+    uint64_t start_tick;
     uint64_t last_tick;
     double sim_accum;
     double fps_accum;
@@ -53,15 +53,21 @@ typedef struct {
     float mmb_last_x, mmb_last_y;
     terrain_t active_paint_terrain;
 
+    uint64_t last_click_tick;
+    float last_click_x, last_click_y;
+    int last_click_unit_id;
+
     int smoke_frames;
     int rendered_frames;
     bool smoke_march;
+    bool cli_no_audio;
     int slog_errors;
 } app_state_t;
 
 static app_state_t* g_app = NULL;
 static int g_cli_smoke_frames = 0;
 static bool g_cli_smoke_march = false;
+static bool g_cli_no_audio = false;
 
 static void app_log_func(
     const char* tag, uint32_t log_level, uint32_t log_item_id,
@@ -103,19 +109,23 @@ static void clear_selection(void) {
     }
 }
 
-static void select_click(float sx, float sy, bool additive) {
-    if (!additive) clear_selection();
+static void pulse_selected_path_fade(unit_t* u) {
+    if (u->state != UNIT_STATE_IDLE && u->path_fade < 0.85f) {
+        u->path_fade = 0.85f;
+    }
+}
+
+static int pick_friendly_unit(float sx, float sy) {
     int best_id = -1;
     float best_depth = -1e30f;
 
     for (int i = 0; i < MAX_UNITS; i++) {
         const unit_t* u = &g_app->world.units[i];
-        if (!u->active) continue;
+        if (!u->active || u->faction != 0u) continue;
         iso_vec2_t sp = world_to_screen_px(u->x, u->y);
         float base_r = (u->kind == UNIT_SOLDIER) ? 6.0f : 14.0f;
         float hit_r = base_r * g_app->view.zoom * 0.7f;
         if (hit_r < 12.0f) hit_r = 12.0f;
-        // Center hit box slightly upward over unit sprite body
         float dx = sx - sp.x;
         float dy = sy - (sp.y - 3.0f * g_app->view.zoom);
         if (dx * dx + dy * dy <= hit_r * hit_r) {
@@ -126,8 +136,49 @@ static void select_click(float sx, float sy, bool additive) {
             }
         }
     }
-    if (best_id >= 0) {
-        g_app->world.units[best_id].selected = true;
+    return best_id;
+}
+
+static void select_same_visible_kind(uint8_t kind, bool additive) {
+    if (!additive) clear_selection();
+    float vp_w = (float)sapp_width();
+    float vp_h = (float)sapp_height();
+    for (int i = 0; i < MAX_UNITS; i++) {
+        unit_t* u = &g_app->world.units[i];
+        if (!u->active || u->faction != 0u || u->kind != kind) continue;
+        iso_vec2_t sp = world_to_screen_px(u->x, u->y);
+        if (sp.x >= 0.0f && sp.x <= vp_w && sp.y >= 0.0f && sp.y <= vp_h) {
+            u->selected = true;
+            pulse_selected_path_fade(u);
+        }
+    }
+}
+
+static void handle_lmb_click(float sx, float sy, bool additive) {
+    uint64_t now = stm_now();
+    int hit_id = pick_friendly_unit(sx, sy);
+
+    double dt_click = (g_app->last_click_tick != 0u) ? stm_sec(stm_diff(now, g_app->last_click_tick)) : 99.0;
+    float cdx = sx - g_app->last_click_x;
+    float cdy = sy - g_app->last_click_y;
+    bool is_dbl = (hit_id >= 0 && g_app->last_click_unit_id >= 0 &&
+                   dt_click <= 0.35 && (cdx * cdx + cdy * cdy) <= 100.0f &&
+                   g_app->world.units[hit_id].kind == g_app->world.units[g_app->last_click_unit_id].kind);
+
+    if (is_dbl) {
+        select_same_visible_kind(g_app->world.units[hit_id].kind, additive);
+        g_app->last_click_unit_id = -1;
+        g_app->last_click_tick = 0u;
+    } else {
+        if (!additive) clear_selection();
+        if (hit_id >= 0) {
+            g_app->world.units[hit_id].selected = true;
+            pulse_selected_path_fade(&g_app->world.units[hit_id]);
+        }
+        g_app->last_click_unit_id = hit_id;
+        g_app->last_click_tick = now;
+        g_app->last_click_x = sx;
+        g_app->last_click_y = sy;
     }
 }
 
@@ -138,12 +189,14 @@ static void select_box(float x0, float y0, float x1, float y1, bool additive) {
 
     for (int i = 0; i < MAX_UNITS; i++) {
         unit_t* u = &g_app->world.units[i];
-        if (!u->active) continue;
+        if (!u->active || u->faction != 0u) continue;
         iso_vec2_t sp = world_to_screen_px(u->x, u->y);
         if (sp.x >= x0 && sp.x <= x1 && sp.y >= y0 && sp.y <= y1) {
             u->selected = true;
+            pulse_selected_path_fade(u);
         }
     }
+    g_app->last_click_unit_id = -1;
 }
 
 static void paint_at_screen(float sx, float sy, terrain_t t) {
@@ -165,12 +218,23 @@ static void init(void) {
     }
     g_app->smoke_frames = g_cli_smoke_frames;
     g_app->smoke_march = g_cli_smoke_march;
+    g_app->cli_no_audio = g_cli_no_audio;
+    g_app->last_click_unit_id = -1;
 
     stm_setup();
+    g_app->start_tick = stm_now();
     sg_setup(&(sg_desc){
         .environment = sglue_environment(),
         .logger.func = app_log_func
     });
+
+    uint16_t osc_port = (uint16_t)ISO_OSC_DEFAULT_PORT;
+    const char* env_port = getenv("ISO_SOKOL_OSC_PORT");
+    if (env_port && atoi(env_port) > 0 && atoi(env_port) <= 65535) {
+        osc_port = (uint16_t)atoi(env_port);
+    }
+    bool audio_on = !g_app->cli_no_audio && (g_app->smoke_frames <= 0);
+    osc_audio_init(&g_app->audio, "127.0.0.1", osc_port, audio_on);
 
     map_generate_demo(&g_app->map, 128, 128, 42u);
     astar_ctx_init(&g_app->astar);
@@ -179,24 +243,26 @@ static void init(void) {
     atlas_generate(&g_app->atlas);
     render_init(&g_app->render, &g_app->atlas);
 
-    // Start camera focused on west depot, staging army, road, and central river bridge
-    iso_vec2_t focus = iso_world_to_screen(38.0f, 64.0f);
+    // Frame central bridge, west vanguard, and red east defensive line with shooting ranges
+    iso_vec2_t focus = iso_world_to_screen(58.0f, 64.0f);
     g_app->view = (render_view_t){
         .cam_x = focus.x,
         .cam_y = focus.y,
-        .zoom = 2.0f,
-        .show_paths = true,
+        .zoom = 1.85f,
+        .path_mode = 0,          /* FADE default */
+        .show_enemy_ranges = true,
         .show_grid = false,
         .show_hud = true,
         .paused = false,
+        .audio_enabled = audio_on,
         .brush_mode = 0
     };
 
-    // Select a small starter squad near the west depot so the tactical inspector is immediately active
+    // Select a mixed starter vanguard near the central bridge
     int pre_sel = 0;
-    for (int i = 0; i < MAX_UNITS && pre_sel < 8; i++) {
+    for (int i = 0; i < MAX_UNITS && pre_sel < 10; i++) {
         unit_t* u = &g_app->world.units[i];
-        if (u->active && u->faction == 0u) {
+        if (u->active && u->faction == 0u && fabsf(u->y - 64.0f) < 12.0f) {
             u->selected = true;
             pre_sel++;
         }
@@ -225,16 +291,15 @@ static void frame(void) {
         g_app->fps_frames = 0;
     }
 
-    // Keyboard camera pan
     float pan_speed = (420.0f / g_app->view.zoom) * (float)frame_sec;
     if (g_app->keys[SAPP_KEYCODE_W] || g_app->keys[SAPP_KEYCODE_UP])    g_app->view.cam_y -= pan_speed;
     if (g_app->keys[SAPP_KEYCODE_S] || g_app->keys[SAPP_KEYCODE_DOWN])  g_app->view.cam_y += pan_speed;
     if (g_app->keys[SAPP_KEYCODE_A] || g_app->keys[SAPP_KEYCODE_LEFT])  g_app->view.cam_x -= pan_speed;
     if (g_app->keys[SAPP_KEYCODE_D] || g_app->keys[SAPP_KEYCODE_RIGHT]) g_app->view.cam_x += pan_speed;
 
-    // Fixed 60 Hz simulation step
     if (!g_app->view.paused) {
         g_app->sim_accum += frame_sec;
+        if (g_app->sim_accum > 0.1) g_app->sim_accum = 0.1;
         int substeps = 0;
         while (g_app->sim_accum >= (double)UNIT_FIXED_DT && substeps < 4) {
             units_tick(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, UNIT_FIXED_DT);
@@ -243,14 +308,23 @@ static void frame(void) {
         }
     }
 
+    // Drain & spatialize SuperCollider OSC audio events once per frame
+    double now_sec = stm_sec(stm_since(g_app->start_tick));
+    osc_audio_emit_events(
+        &g_app->audio, &g_app->world,
+        g_app->view.cam_x, g_app->view.cam_y, g_app->view.zoom,
+        (float)sapp_width(), (float)sapp_height(), now_sec);
+
     render_frame(&g_app->render, &g_app->map, &g_app->world, &g_app->queue, &g_app->atlas, &g_app->view);
 
     g_app->rendered_frames++;
     if (g_app->smoke_frames > 0 && g_app->rendered_frames >= g_app->smoke_frames) {
-        printf("SMOKE OK frames=%d units=%d vis_tiles=%d vis_units=%d astar_q=%u avg_astar_us=%.1f slog_errors=%d\n",
+        printf("SMOKE OK frames=%d units=%d shots=%llu kia=%llu decals=%d fx=%d vis_tiles=%d avg_astar_us=%.1f slog_errors=%d\n",
             g_app->rendered_frames, g_app->world.active_count,
-            g_app->view.visible_tiles, g_app->view.visible_units,
-            g_app->queue.count, g_app->world.avg_astar_us, g_app->slog_errors);
+            (unsigned long long)g_app->world.total_shots_fired,
+            (unsigned long long)g_app->world.total_casualties,
+            g_app->world.decal_count, g_app->world.particle_count,
+            g_app->view.visible_tiles, g_app->world.avg_astar_us, g_app->slog_errors);
         fflush(stdout);
         sapp_request_quit();
     }
@@ -263,17 +337,29 @@ static void event(const sapp_event* ev) {
     g_app->ctrl_down  = (ev->modifiers & SAPP_MODIFIER_CTRL) != 0u;
 
     switch (ev->type) {
-        case SAPP_EVENTTYPE_KEY_DOWN: {
-            int kc = (int)ev->key_code;
-            if (kc >= 0 && kc < 512) g_app->keys[kc] = true;
-            if (ev->key_repeat) break;
+        case SAPP_EVENTTYPE_UNFOCUSED:
+            memset(g_app->keys, 0, sizeof(g_app->keys));
+            g_app->mmb_down = false;
+            g_app->lmb_down = false;
+            g_app->rmb_down = false;
+            g_app->view.drag_active = false;
+            break;
 
+        case SAPP_EVENTTYPE_KEY_DOWN: {
             if (g_app->ctrl_down && ev->key_code == SAPP_KEYCODE_A) {
                 for (int i = 0; i < MAX_UNITS; i++) {
-                    if (g_app->world.units[i].active) g_app->world.units[i].selected = true;
+                    unit_t* u = &g_app->world.units[i];
+                    if (u->active && u->faction == 0u) {
+                        u->selected = true;
+                        pulse_selected_path_fade(u);
+                    }
                 }
                 break;
             }
+
+            int kc = (int)ev->key_code;
+            if (kc >= 0 && kc < 512) g_app->keys[kc] = true;
+            if (ev->key_repeat) break;
 
             switch (ev->key_code) {
                 case SAPP_KEYCODE_1: reset_army(100); break;
@@ -304,8 +390,15 @@ static void event(const sapp_event* ev) {
                 case SAPP_KEYCODE_M:
                     g_app->view.brush_mode = (g_app->view.brush_mode == 3) ? 0 : 3;
                     break;
+                case SAPP_KEYCODE_E:
+                    g_app->view.show_enemy_ranges = !g_app->view.show_enemy_ranges;
+                    break;
                 case SAPP_KEYCODE_P:
-                    g_app->view.show_paths = !g_app->view.show_paths;
+                    g_app->view.path_mode = (g_app->view.path_mode + 1) % 3;
+                    break;
+                case SAPP_KEYCODE_U:
+                    g_app->audio.enabled = !g_app->audio.enabled;
+                    g_app->view.audio_enabled = g_app->audio.enabled;
                     break;
                 case SAPP_KEYCODE_G:
                     g_app->view.show_grid = !g_app->view.show_grid;
@@ -387,7 +480,7 @@ static void event(const sapp_event* ev) {
                     float dx = fabsf(ev->mouse_x - g_app->view.drag_x0);
                     float dy = fabsf(ev->mouse_y - g_app->view.drag_y0);
                     if (dx < 6.0f && dy < 6.0f) {
-                        select_click(ev->mouse_x, ev->mouse_y, g_app->shift_down);
+                        handle_lmb_click(ev->mouse_x, ev->mouse_y, g_app->shift_down);
                     } else {
                         select_box(g_app->view.drag_x0, g_app->view.drag_y0, ev->mouse_x, ev->mouse_y, g_app->shift_down);
                     }
@@ -441,6 +534,7 @@ static void cleanup(void) {
     int err_exit = 0;
     if (g_app) {
         err_exit = g_app->slog_errors;
+        osc_audio_shutdown(&g_app->audio);
         render_shutdown(&g_app->render);
         free(g_app);
         g_app = NULL;
@@ -457,6 +551,8 @@ sapp_desc sokol_main(int argc, char* argv[]) {
             g_cli_smoke_frames = atoi(argv[i] + 15);
         } else if (strcmp(argv[i], "--smoke-march") == 0) {
             g_cli_smoke_march = true;
+        } else if (strcmp(argv[i], "--no-audio") == 0) {
+            g_cli_no_audio = true;
         }
     }
 

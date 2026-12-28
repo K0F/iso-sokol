@@ -603,18 +603,518 @@ static void blit_semplice8_font(atlas_t* a, int start_x, int start_y) {
     }
 }
 
+static void draw_m3a_flat_tile(atlas_t* a, sprite_id_t id, int ox, int oy, int mode, uint32_t salt) {
+    register_rect(a, id, ox, oy, 32, 16, 16.0f, 8.0f);
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 32; x++) {
+            if (!in_diamond_32x16(x, y)) continue;
+            uint32_t h = hash2d(x, y, salt);
+            int d = ((int)(h % 13u)) - 6;
+            if (mode == 0) {
+                // Dark mossy mixed-forest floor with fallen russet leaves
+                if ((h & 15u) == 0u) put_px(a, ox, oy, x, y, 32, 16, shade_rgb(96, 78, 52, d));
+                else put_px(a, ox, oy, x, y, 32, 16, shade_rgb(52, 62, 44, d + (on_diamond_edge(x, y) ? -5 : 0)));
+            } else if (mode == 1) {
+                // Brick-strewn urban rubble & charred crater dust
+                if ((h % 9u) == 0u) put_px(a, ox, oy, x, y, 32, 16, shade_rgb(118, 66, 52, d));
+                else if ((h % 7u) == 0u) put_px(a, ox, oy, x, y, 32, 16, shade_rgb(44, 42, 40, d));
+                else put_px(a, ox, oy, x, y, 32, 16, shade_rgb(80, 76, 72, d));
+            } else if (mode == 2) {
+                // Sunken dark timber-lined trench with mud parapet
+                int dist = abs(x - 16) / 2 + abs(y - 8);
+                if (dist <= 3) {
+                    put_px(a, ox, oy, x, y, 32, 16, shade_rgb(38, 34, 28, d / 2)); /* dark trench floor */
+                } else if (dist == 4) {
+                    put_px(a, ox, oy, x, y, 32, 16, shade_rgb(104, 86, 62, d)); /* timber revetment planks */
+                } else {
+                    put_px(a, ox, oy, x, y, 32, 16, shade_rgb(72, 62, 48, d)); /* churned parapet */
+                }
+            } else {
+                // Cracked cold steel-blue frozen river ice
+                int crack = (((x * 3 + y * 5) & 15) == 0 && (h & 1u)) ? 26 : 0;
+                int drift = ((x - y) & 7) == 0 ? 10 : 0;
+                put_px(a, ox, oy, x, y, 32, 16, shade_rgb(154, 174, 190, d / 2 + crack + drift));
+            }
+        }
+    }
+}
+
+static void draw_tree_sprite(atlas_t* a, sprite_id_t id, int ox, int oy, int kind) {
+    // 22x26 realistic Central-European somber trees; pivot at trunk base (11, 23)
+    const int sw = 22, sh = 26;
+    register_rect(a, id, ox, oy, sw, sh, 11.0f, 23.0f);
+
+    if (kind == 0) {
+        // BIRCH (Briza): unmistakable pale silvery-white trunk with black horizontal bark flecks + airy olive-ochre canopy
+        for (int y = 10; y <= 23; y++) {
+            uint32_t col = ((y % 3) == 0) ? rgba(36, 38, 38, 255) : rgba(212, 212, 204, 255);
+            put_px(a, ox, oy, 10, y, sw, sh, col);
+            put_px(a, ox, oy, 11, y, sw, sh, ((y % 4) == 1) ? rgba(44, 46, 46, 255) : rgba(182, 184, 176, 255));
+        }
+        put_px(a, ox, oy, 9, 23, sw, sh, rgba(64, 60, 52, 255));
+        put_px(a, ox, oy, 12, 23, sw, sh, rgba(64, 60, 52, 255));
+        // Wispy delicate foliage clusters (muted birch olive-gold)
+        for (int y = 2; y <= 15; y++) {
+            for (int x = 3; x <= 18; x++) {
+                float dx = ((float)x - 10.5f) / 7.2f;
+                float dy = ((float)y - 8.2f) / 6.6f;
+                uint32_t h = hash2d(x, y, 401u);
+                float d2 = dx * dx + dy * dy;
+                if (d2 > 0.92f + ((float)(h & 7u) * 0.04f)) continue;
+                if (d2 > 0.55f && (h % 3u) == 0u) continue; /* airy birch gaps! */
+                int shade = (x < 11 ? 10 : -10) + ((int)(h % 13u) - 6);
+                uint32_t leaf = ((h % 5u) == 0u) ? shade_rgb(122, 114, 68, shade) : shade_rgb(84, 96, 60, shade);
+                put_px(a, ox, oy, x, y, sw, sh, leaf);
+            }
+        }
+        // White trunk peeking through lower foliage
+        put_px(a, ox, oy, 10, 11, sw, sh, rgba(210, 210, 202, 255));
+        put_px(a, ox, oy, 10, 13, sw, sh, rgba(38, 40, 40, 255));
+    } else if (kind == 1) {
+        // PINE / SPRUCE (Smrk): dark cold layered coniferous silhouette
+        for (int y = 18; y <= 23; y++) {
+            put_px(a, ox, oy, 10, y, sw, sh, rgba(68, 52, 40, 255));
+            put_px(a, ox, oy, 11, y, sw, sh, rgba(48, 36, 28, 255));
+        }
+        for (int y = 1; y <= 19; y++) {
+            int tier_w = (y * 9) / 18 + ((y % 4 == 0) ? 2 : 0);
+            if (tier_w > 9) tier_w = 9;
+            for (int x = 11 - tier_w; x <= 10 + tier_w; x++) {
+                uint32_t h = hash2d(x, y, 419u);
+                if (abs(x - 10) == tier_w && (h & 1u)) continue;
+                int shade = (x < 11 ? 8 : -10) + ((int)(h % 11u) - 5);
+                put_px(a, ox, oy, x, y, sw, sh, shade_rgb(42, 60, 48, shade));
+            }
+        }
+    } else if (kind == 2) {
+        // OAK (Dub): gnarled dark trunk + broad somber russet-olive mixed canopy
+        for (int y = 14; y <= 23; y++) {
+            put_px(a, ox, oy, 9, y, sw, sh, rgba(64, 52, 42, 255));
+            put_px(a, ox, oy, 10, y, sw, sh, rgba(78, 64, 50, 255));
+            put_px(a, ox, oy, 11, y, sw, sh, rgba(50, 40, 32, 255));
+        }
+        for (int y = 3; y <= 17; y++) {
+            for (int x = 1; x <= 20; x++) {
+                float dx = ((float)x - 10.5f) / 9.2f;
+                float dy = ((float)y - 9.8f) / 6.8f;
+                uint32_t h = hash2d(x, y, 433u);
+                if (dx * dx + dy * dy > 0.96f + ((float)(h & 7u) * 0.03f)) continue;
+                int shade = (y < 9 ? 10 : -8) + (x < 11 ? 6 : -8) + ((int)(h % 11u) - 5);
+                uint32_t c = ((h % 4u) == 0u) ? shade_rgb(92, 72, 46, shade) : shade_rgb(60, 74, 48, shade);
+                put_px(a, ox, oy, x, y, sw, sh, c);
+            }
+        }
+    } else {
+        // LINDEN (Lipa — roadside avenue tree): neat straight dark trunk + rounded somber green-sage crown
+        for (int y = 13; y <= 23; y++) {
+            put_px(a, ox, oy, 10, y, sw, sh, rgba(74, 66, 56, 255));
+            put_px(a, ox, oy, 11, y, sw, sh, rgba(52, 46, 40, 255));
+        }
+        for (int y = 2; y <= 15; y++) {
+            for (int x = 3; x <= 18; x++) {
+                float dx = ((float)x - 10.5f) / 7.0f;
+                float dy = ((float)y - 8.5f) / 6.5f;
+                uint32_t h = hash2d(x, y, 449u);
+                if (dx * dx + dy * dy > 0.95f) continue;
+                int shade = (y < 8 ? 10 : -8) + (x < 11 ? 8 : -8) + ((int)(h % 9u) - 4);
+                put_px(a, ox, oy, x, y, sw, sh, shade_rgb(68, 86, 62, shade));
+            }
+        }
+    }
+}
+
+static void draw_stump_and_props(atlas_t* a, int ox_stump, int oy) {
+    // 1. Splintered tree stump + fallen log (18x12)
+    register_rect(a, SPR_TREE_STUMP, ox_stump, oy, 18, 12, 9.0f, 9.0f);
+    for (int y = 4; y <= 9; y++) {
+        put_px(a, ox_stump, oy, 7, y, 18, 12, rgba(74, 60, 46, 255));
+        put_px(a, ox_stump, oy, 8, y, 18, 12, rgba(96, 78, 58, 255));
+        put_px(a, ox_stump, oy, 9, y, 18, 12, rgba(58, 46, 36, 255));
+    }
+    put_px(a, ox_stump, oy, 7, 3, 18, 12, rgba(168, 146, 114, 255)); /* splintered pale core */
+    put_px(a, ox_stump, oy, 8, 4, 18, 12, rgba(154, 132, 102, 255));
+    for (int x = 10; x <= 15; x++) {
+        put_px(a, ox_stump, oy, x, 8 + (x - 10) / 3, 18, 12, rgba(64, 52, 40, 255));
+        put_px(a, ox_stump, oy, x, 9 + (x - 10) / 3, 18, 12, rgba(44, 36, 28, 255));
+    }
+
+    // 2. Wooden suburban fence (24x14)
+    int ox = ox_stump + 20;
+    register_rect(a, SPR_PROP_FENCE, ox, oy, 24, 14, 12.0f, 10.0f);
+    for (int i = 0; i < 4; i++) {
+        int px = 4 + i * 5;
+        int py = 4 + i;
+        for (int k = 0; k < 6; k++) put_px(a, ox, oy, px, py + k, 24, 14, rgba(94, 78, 58, 255));
+    }
+    for (int x = 4; x <= 19; x++) {
+        int y = 5 + (x - 4) / 5;
+        put_px(a, ox, oy, x, y, 24, 14, rgba(112, 94, 70, 255));
+        put_px(a, ox, oy, x, y + 3, 24, 14, rgba(84, 70, 52, 255));
+    }
+
+    // 3. Weathered brick/plaster stone garden wall (24x14)
+    ox += 26;
+    register_rect(a, SPR_PROP_WALL, ox, oy, 24, 14, 12.0f, 10.0f);
+    for (int x = 3; x <= 20; x++) {
+        int y0 = 3 + (x - 3) / 4;
+        put_px(a, ox, oy, x, y0, 24, 14, rgba(132, 126, 118, 255));
+        for (int k = 1; k <= 5; k++) {
+            uint32_t h = hash2d(x, y0 + k, 501u);
+            put_px(a, ox, oy, x, y0 + k, 24, 14, ((h & 3u) == 0u) ? rgba(116, 76, 62, 255) : rgba(98, 92, 86, 255));
+        }
+    }
+
+    // 4. Ruined breached wall (24x14)
+    ox += 26;
+    register_rect(a, SPR_PROP_WALL_RUINED, ox, oy, 24, 14, 12.0f, 10.0f);
+    for (int x = 3; x <= 20; x++) {
+        if (x >= 9 && x <= 14) {
+            if ((x & 1) == 0) put_px(a, ox, oy, x, 9, 24, 14, rgba(112, 72, 58, 255));
+            continue;
+        }
+        int y0 = 5 + (x - 3) / 4;
+        for (int k = 0; k <= 3; k++) put_px(a, ox, oy, x, y0 + k, 24, 14, rgba(84, 78, 74, 255));
+    }
+
+    // 5. Twisted Stalingrad scrap metal heaps (24x14 x 2)
+    for (int v = 0; v < 2; v++) {
+        ox += 26;
+        sprite_id_t sid = (v == 0) ? SPR_PROP_SCRAP0 : SPR_PROP_SCRAP1;
+        register_rect(a, sid, ox, oy, 24, 14, 12.0f, 10.0f);
+        // Dark blackened armor plates & twisted steel I-beam girders
+        for (int k = 0; k < 10; k++) {
+            int gx = 5 + k + v * 2;
+            int gy = 9 - (k / 2);
+            put_px(a, ox, oy, gx, gy, 24, 14, rgba(92, 98, 104, 255));
+            put_px(a, ox, oy, gx, gy + 1, 24, 14, rgba(46, 48, 52, 255));
+        }
+        for (int k = 0; k < 8; k++) {
+            int bx = 6 + k * 2 - v;
+            int by = 6 + (k % 3);
+            uint32_t c = (k & 1) ? rgba(112, 68, 48, 255) : rgba(68, 72, 78, 255); /* rusted iron + steel */
+            put_px(a, ox, oy, bx, by, 24, 14, c);
+            put_px(a, ox, oy, bx + 1, by, 24, 14, rgba(40, 42, 44, 255));
+        }
+        put_px(a, ox, oy, 11 + v, 5, 24, 14, rgba(164, 170, 176, 255)); /* metallic glint */
+    }
+}
+
+static void draw_m3a_icons(atlas_t* a, int ox, int oy) {
+    // SPR_ICON_HEAL (3x3 bright green cross)
+    register_rect(a, SPR_ICON_HEAL, ox, oy, 3, 3, 1.5f, 1.5f);
+    uint32_t g = rgba(108, 244, 142, 255);
+    put_px(a, ox, oy, 1, 0, 3, 3, g);
+    put_px(a, ox, oy, 0, 1, 3, 3, g);
+    put_px(a, ox, oy, 1, 1, 3, 3, rgba(235, 255, 238, 255));
+    put_px(a, ox, oy, 2, 1, 3, 3, g);
+    put_px(a, ox, oy, 1, 2, 3, 3, g);
+
+    // SPR_ICON_GARRISON (5x5 tiny shield/house badge)
+    int gx = ox + 6;
+    register_rect(a, SPR_ICON_GARRISON, gx, oy, 5, 5, 2.5f, 2.5f);
+    uint32_t w = rgba(236, 238, 240, 255);
+    uint32_t d = rgba(36, 40, 44, 255);
+    for (int y = 0; y < 5; y++) for (int x = 0; x < 5; x++) put_px(a, gx, oy, x, y, 5, 5, d);
+    put_px(a, gx, oy, 2, 1, 5, 5, w);
+    put_px(a, gx, oy, 1, 2, 5, 5, w); put_px(a, gx, oy, 2, 2, 5, 5, w); put_px(a, gx, oy, 3, 2, 5, 5, w);
+    put_px(a, gx, oy, 1, 3, 5, 5, w); put_px(a, gx, oy, 3, 3, 5, 5, w);
+
+    // SPR_ICON_COLD (3x3 pale cyan frost snowflake pip)
+    int cx = ox + 14;
+    register_rect(a, SPR_ICON_COLD, cx, oy, 3, 3, 1.5f, 1.5f);
+    uint32_t ic = rgba(145, 218, 248, 255);
+    put_px(a, cx, oy, 1, 0, 3, 3, ic);
+    put_px(a, cx, oy, 0, 1, 3, 3, ic);
+    put_px(a, cx, oy, 1, 1, 3, 3, rgba(236, 248, 255, 255));
+    put_px(a, cx, oy, 2, 1, 3, 3, ic);
+    put_px(a, cx, oy, 1, 2, 3, 3, ic);
+}
+
+static void draw_specialist_infantry(atlas_t* a, sprite_id_t id, int ox, int oy, int dir, int pose, int role) {
+    // role: 0=MG (7x8), 1=SNIPER (6x8), 2=MEDIC (6x8)
+    int sw = (role == 0) ? 7 : 6;
+    int sh = 8;
+    register_rect(a, id, ox, oy, sw, sh, (float)sw * 0.5f, 7.0f);
+
+    static const int8_t k_dx[8] = {  1,  1,  0, -1, -1, -1,  0,  1 };
+    static const int8_t k_dy[8] = {  0,  1,  1,  1,  0, -1, -1, -1 };
+    int dx = k_dx[dir & 7];
+    int dy = k_dy[dir & 7];
+
+    uint32_t helmet = (role == 2) ? rgba(242, 244, 244, 255)
+                    : ((role == 1) ? rgba(114, 126, 98, 255) : rgba(176, 178, 172, 255));
+    uint32_t helmet_d = (role == 2) ? rgba(206, 48, 48, 255) /* red cross pip on white helmet! */
+                      : rgba(96, 104, 92, 255);
+    uint32_t face = rgba(224, 188, 152, 255);
+    uint32_t torso_lit = (role == 1) ? rgba(196, 206, 184, 255) : rgba(236, 236, 236, 255);
+    uint32_t torso_shd = (role == 1) ? rgba(142, 152, 134, 255) : rgba(176, 176, 176, 255);
+    uint32_t legs = rgba(78, 80, 76, 255);
+    uint32_t boot = rgba(38, 36, 34, 255);
+    uint32_t gun = (role == 0) ? rgba(28, 32, 36, 255) : rgba(42, 46, 48, 255);
+    uint32_t ammo_col = (role == 2) ? rgba(240, 244, 244, 255) : rgba(146, 124, 62, 255);
+
+    if (pose == 2) {
+        int hx = (dx < 0) ? 1 : ((dx > 0) ? 4 : 2);
+        put_px(a, ox, oy, hx, 4, sw, sh, helmet);
+        put_px(a, ox, oy, hx, 5, sw, sh, (role == 2) ? helmet_d : ((dy >= 0) ? face : helmet_d));
+        put_px(a, ox, oy, 2, 5, sw, sh, torso_lit);
+        put_px(a, ox, oy, 3, 5, sw, sh, torso_shd);
+        put_px(a, ox, oy, (dx < 0) ? 4 : 1, 6, sw, sh, legs);
+        put_px(a, ox, oy, (dx < 0) ? 5 : 0, 6, sw, sh, boot);
+        if (role != 2) {
+            put_px(a, ox, oy, hx + dx, 5, sw, sh, gun);
+            put_px(a, ox, oy, hx + dx * 2, 5, sw, sh, gun);
+        }
+        return;
+    }
+
+    int cx = (role == 0) ? 3 : 2;
+    put_px(a, ox, oy, cx, 0, sw, sh, helmet);
+    put_px(a, ox, oy, cx + 1, 0, sw, sh, helmet_d);
+    put_px(a, ox, oy, cx, 1, sw, sh, (dy >= 0) ? face : helmet);
+    put_px(a, ox, oy, cx + 1, 1, sw, sh, (dy >= 0) ? face : helmet_d);
+
+    put_px(a, ox, oy, cx, 2, sw, sh, torso_lit);
+    put_px(a, ox, oy, cx + 1, 2, sw, sh, torso_shd);
+    put_px(a, ox, oy, cx, 3, sw, sh, (role == 2) ? ammo_col : torso_lit);
+    put_px(a, ox, oy, cx + 1, 3, sw, sh, torso_shd);
+    put_px(a, ox, oy, cx, 4, sw, sh, torso_shd);
+    put_px(a, ox, oy, cx + 1, 4, sw, sh, torso_shd);
+
+    int l_off = (pose == 0) ? 0 : 1;
+    int r_off = (pose == 0) ? 1 : 0;
+    put_px(a, ox, oy, cx - l_off, 5, sw, sh, legs);
+    put_px(a, ox, oy, cx - l_off, 6, sw, sh, boot);
+    put_px(a, ox, oy, cx + 1 + r_off, 5, sw, sh, legs);
+    put_px(a, ox, oy, cx + 1 + r_off, 6, sw, sh, boot);
+
+    if (role == 0) {
+        // Heavy MG: thick 2px barrel + tripod leg + brass ammo belt box
+        put_px(a, ox, oy, cx - 1, 3, sw, sh, ammo_col);
+        int gx = cx + (dx >= 0 ? 1 : -1);
+        put_px(a, ox, oy, gx, 3, sw, sh, gun);
+        put_px(a, ox, oy, gx + dx, 3 + dy, sw, sh, gun);
+        put_px(a, ox, oy, gx + dx * 2, 3 + dy, sw, sh, gun);
+        put_px(a, ox, oy, gx + dx, 4 + dy, sw, sh, gun);
+    } else if (role == 1) {
+        // Sniper: camo cape back + extra-long scoped barrel
+        put_px(a, ox, oy, cx - dx, 2, sw, sh, rgba(114, 126, 98, 255));
+        int gx = cx + (dx >= 0 ? 1 : 0);
+        put_px(a, ox, oy, gx, 3, sw, sh, gun);
+        put_px(a, ox, oy, gx + dx, 3 + dy, sw, sh, gun);
+        put_px(a, ox, oy, gx + dx * 2, 3 + dy, sw, sh, gun);
+        put_px(a, ox, oy, gx + dx * 3, 3 + dy, sw, sh, gun);
+    } else {
+        // Medic: white medpack satchel with red cross pixel
+        put_px(a, ox, oy, cx - 1, 3, sw, sh, ammo_col);
+        put_px(a, ox, oy, cx - 1, 4, sw, sh, rgba(212, 46, 46, 255));
+    }
+}
+
+static void draw_arty_dir(atlas_t* a, sprite_id_t id, int ox, int oy, int dir) {
+    float angle = ((float)dir / 16.0f) * TWO_PI_F;
+    const vox_box_t boxes[5] = {
+        /* tracks */
+        { -5.2f, 5.2f, -3.8f, -2.2f, 0.0f, 1.8f, rgba(66, 68, 66, 255), rgba(50, 52, 50, 255), rgba(34, 36, 36, 255) },
+        { -5.2f, 5.2f,  2.2f,  3.8f, 0.0f, 1.8f, rgba(66, 68, 66, 255), rgba(50, 52, 50, 255), rgba(34, 36, 36, 255) },
+        /* lower armored chassis */
+        { -5.0f, 4.8f, -2.5f,  2.5f, 0.6f, 2.6f, rgba(206, 206, 202, 255), rgba(164, 164, 160, 255), rgba(118, 120, 118, 255) },
+        /* rear open-top howitzer gun shield / breech casemate */
+        { -4.6f, 0.4f, -2.2f,  2.2f, 2.5f, 4.4f, rgba(226, 226, 222, 255), rgba(182, 182, 178, 255), rgba(132, 134, 132, 255) },
+        /* long elevated artillery barrel */
+        {  0.2f, 8.8f, -0.55f, 0.55f, 4.0f, 5.4f, rgba(96, 98, 96, 255), rgba(74, 76, 76, 255), rgba(50, 52, 54, 255) },
+    };
+    render_vehicle_voxel(a, id, ox, oy, 20, 16, angle, boxes, 5);
+}
+
+// Detailed dimetric isometric building renderer with 3 progressive Stalingrad damage stages (0=OK, 1=DMG, 2=SHELL)
+static void draw_iso_building(
+    atlas_t* a, sprite_id_t id, int ox, int oy, int sw, int sh,
+    int bkind, int variant, int stage)
+{
+    // Pivot aligns bottom isometric footprint corner/center cleanly to tile center
+    int cx = sw / 2;
+    int base_y = sh - 4;
+    int half_w = (bkind == 4) ? 24 : ((bkind == 1) ? 11 : 13); /* half isometric horizontal span */
+    int half_h = half_w / 2;
+    int wall_h = 16;
+    if (bkind == 0) wall_h = 18;      /* tall 3-story Vinohrady apartment block */
+    else if (bkind == 1) wall_h = 8;  /* rural cottage */
+    else if (bkind == 2) wall_h = 7;  /* low concrete pillbox bunker */
+    else if (bkind == 3) wall_h = 11; /* field canteen */
+    else if (bkind == 4) wall_h = 15; /* 2x2 warehouse */
+
+    register_rect(a, id, ox, oy, sw, sh, (float)cx, (float)(base_y - half_h));
+
+    // Somber Central-European facade & roof palettes
+    uint8_t wr = 148, wg = 132, wb = 104; /* Vinohrady weathered ochre */
+    uint8_t rr = 64, rg = 66, rb = 72;    /* dark slate mansard roof */
+    if (bkind == 0) {
+        if (variant == 1) { wr = 138; wg = 98; wb = 86; rr = 58; rg = 70; rb = 68; }      /* dusty terracotta + oxidized roof */
+        else if (variant == 2) { wr = 132; wg = 136; wb = 132; rr = 54; rg = 56; rb = 60; } /* cold Prague stone-grey */
+    } else if (bkind == 1) {
+        wr = 134; wg = 128; wb = 114; rr = 96; rg = 66; rb = 54; /* weathered suburban cottage */
+    } else if (bkind == 2) {
+        wr = 108; wg = 112; wb = 108; rr = 86; rg = 90; rb = 88; /* reinforced damp concrete bunker */
+    } else if (bkind == 3) {
+        wr = 126; wg = 110; wb = 88; rr = 78; rg = 58; rb = 48;  /* warm timber/plaster field canteen */
+    } else {
+        wr = 102; wg = 104; wb = 106; rr = 74; rg = 78; rb = 82; /* industrial corrugated warehouse */
+    }
+
+    // 1. Draw left (lit) and right (shaded) isometric walls
+    for (int dx = -half_w; dx <= half_w; dx++) {
+        int px = cx + dx;
+        int adx = abs(dx);
+        int bot_y = base_y - (adx / 2);
+        int local_h = wall_h;
+
+        if (stage == 2) {
+            // Stage 2 SHELL (Stalingrad jagged gutted brick walls — roof gone!)
+            uint32_t jh = hash2d(dx + 31, variant * 17 + bkind, 701u);
+            int drop = 3 + (int)(jh % (uint32_t)(wall_h / 2 + 2));
+            if (adx < half_w / 2) drop += 2;
+            local_h = wall_h - drop;
+            if (local_h < 3) local_h = 3;
+        }
+
+        int top_y = bot_y - local_h;
+        bool is_left = (dx <= 0);
+        int shade_base = is_left ? 0 : -28;
+        if (stage == 2) shade_base -= 16; /* fire-blackened soot on shell */
+
+        for (int py = top_y; py <= bot_y; py++) {
+            uint32_t h = hash2d(px, py, (uint32_t)(bkind * 97 + variant * 13 + stage * 7));
+            int n = ((int)(h % 9u)) - 4;
+            uint32_t col = shade_rgb(wr, wg, wb, shade_base + n);
+
+            // Exposed jagged red brick along broken SHELL upper edges & DMG cracks
+            if (stage == 2 && py <= top_y + 2) {
+                col = shade_rgb(122, 66, 52, n + shade_base / 2);
+            } else if (stage >= 1 && ((px + py * 2) % 11 == 0) && (h & 3u) == 0u) {
+                col = rgba(36, 34, 34, 255); /* blast crack */
+            }
+
+            // Stone horizontal stringcourse cornices on Vinohrady houses (between floors!)
+            int h_from_bot = bot_y - py;
+            if (bkind == 0 && (h_from_bot == 5 || h_from_bot == 11 || h_from_bot == wall_h - 1)) {
+                col = shade_rgb(wr, wg, wb, shade_base + 18);
+            }
+
+            // Windows / firing slits
+            if (bkind == 0) {
+                // 3-story multi-window Vinohrady facade!
+                bool win_row = (h_from_bot == 2 || h_from_bot == 3 ||
+                                h_from_bot == 7 || h_from_bot == 8 ||
+                                h_from_bot == 13 || h_from_bot == 14);
+                bool win_col = (adx >= 2 && adx <= half_w - 2) && (((adx - 2) % 4) < 2);
+                if (win_row && win_col && py > top_y + 1) {
+                    if (stage == 2 && h_from_bot <= 3 && (h & 3u) == 0u) {
+                        col = rgba(224, 102, 34, 255); /* Stalingrad glowing embers in ground floor */
+                    } else if (stage >= 1) {
+                        col = rgba(22, 22, 24, 255); /* blown-out black window cavity */
+                    } else {
+                        col = is_left ? rgba(44, 52, 58, 255) : rgba(30, 36, 42, 255);
+                    }
+                }
+            } else if (bkind == 2) {
+                // Concrete bunker horizontal dark firing embrasure + sandbag apron at base
+                if (h_from_bot == 4 && adx >= 2 && adx <= half_w - 3) {
+                    col = rgba(20, 22, 24, 255);
+                } else if (h_from_bot <= 1) {
+                    col = shade_rgb(114, 102, 78, shade_base / 2 + n); /* sandbags */
+                }
+            } else if (bkind == 3) {
+                // Field Canteen: warm glowing amber windows in OK/DMG, dead charcoal in SHELL!
+                bool win = (h_from_bot >= 3 && h_from_bot <= 6) && (adx >= 3 && adx <= half_w - 3) && (((adx - 3) % 4) < 2);
+                if (win && py > top_y + 1) {
+                    col = (stage < 2) ? rgba(244, 186, 86, 255) : rgba(24, 22, 22, 255);
+                }
+            } else {
+                // Cottage / Warehouse windows
+                bool win = (h_from_bot >= 3 && h_from_bot <= 5) && (adx >= 3 && adx <= half_w - 3) && (((adx - 3) % 5) < 2);
+                if (win && py > top_y + 1) {
+                    col = (stage == 2 && (h & 7u) == 0u) ? rgba(214, 92, 32, 255) : rgba(32, 36, 40, 255);
+                }
+            }
+
+            put_px(a, ox, oy, px, py, sw, sh, col);
+        }
+    }
+
+    // 2. Roof (for Stage 0 OK and Stage 1 DMG) OR hollow blackened interior (Stage 2 SHELL)
+    int roof_base = base_y - wall_h;
+    if (stage < 2) {
+        int roof_peak = (bkind == 2) ? 2 : ((bkind == 0) ? 7 : ((bkind == 4) ? 7 : 5));
+        for (int dy = -half_h; dy <= half_h; dy++) {
+            int max_x = half_w - abs(dy) * 2;
+            for (int dx = -max_x; dx <= max_x; dx++) {
+                int px = cx + dx;
+                int dist_edge = max_x - abs(dx);
+                int lift = (bkind == 2) ? 1 : ((dist_edge * roof_peak) / (half_w > 0 ? half_w : 1));
+                if (bkind == 0 && lift > roof_peak - 2) lift = roof_peak - 2; /* flat-topped Vinohrady mansard! */
+                int py = roof_base - half_h + dy - lift;
+
+                uint32_t h = hash2d(px, py, (uint32_t)(bkind * 53 + variant * 19));
+                int n = ((int)(h % 9u)) - 4;
+                // Stage 1 DMG: jagged shell hole in roof showing dark rafters
+                if (stage == 1 && dx >= -3 && dx <= 4 && dy >= -2 && dy <= 2 && (h % 3u) != 0u) {
+                    put_px(a, ox, oy, px, py, sw, sh, ((dx + dy) & 1) ? rgba(28, 24, 22, 255) : rgba(72, 54, 40, 255));
+                    continue;
+                }
+                int rsh = (dx < 0 ? 8 : -10) + n;
+                // Corrugated seams on warehouse roof
+                if (bkind == 4 && ((dx + dy) & 3) == 0) rsh -= 12;
+                put_px(a, ox, oy, px, py, sw, sh, shade_rgb(rr, rg, rb, rsh));
+            }
+        }
+        // Brick chimney on Vinohrady house & Canteen
+        if (bkind == 0 || bkind == 3) {
+            int chx = cx + (variant == 1 ? -4 : 3);
+            int chy = roof_base - half_h - 6;
+            for (int y = chy; y <= chy + 4; y++) {
+                put_px(a, ox, oy, chx, y, sw, sh, rgba(112, 68, 56, 255));
+                put_px(a, ox, oy, chx + 1, y, sw, sh, rgba(84, 52, 44, 255));
+            }
+        }
+    } else {
+        // Stage 2 SHELL: dark burnt interior floor + glowing ember pit visible inside jagged walls!
+        for (int dy = -half_h + 1; dy <= half_h - 1; dy++) {
+            int max_x = half_w - 2 - abs(dy) * 2;
+            for (int dx = -max_x; dx <= max_x; dx++) {
+                int px = cx + dx;
+                int py = base_y - half_h + dy - 3;
+                uint32_t h = hash2d(px, py, 787u);
+                uint32_t c = ((h % 13u) == 0u) ? rgba(218, 92, 28, 255) : rgba(34, 30, 28, 255);
+                put_px(a, ox, oy, px, py, sw, sh, c);
+            }
+        }
+    }
+
+    // 3. Crisp 1px dark silhouette edge around building
+    for (int y = 1; y < sh - 1; y++) {
+        for (int x = 1; x < sw - 1; x++) {
+            if ((get_px(a, ox, oy, x, y, sw, sh) >> 24) == 0u) continue;
+            bool edge = (get_px(a, ox, oy, x - 1, y, sw, sh) >> 24) == 0u ||
+                        (get_px(a, ox, oy, x + 1, y, sw, sh) >> 24) == 0u ||
+                        (get_px(a, ox, oy, x, y - 1, sw, sh) >> 24) == 0u;
+            if (edge) put_px(a, ox, oy, x, y, sw, sh, rgba(28, 28, 30, 255));
+        }
+    }
+}
+
 void atlas_generate(atlas_t* a) {
     memset(a, 0, sizeof(*a));
 
-    // Row 0 (y=2): Flat 32x16 terrain tiles (step 34px for 2px gutter)
-    draw_flat_tile(a, SPR_TILE_GRASS0,  2 + 0 * 34, 2,  92, 118,  68, 0, 11u);
-    draw_flat_tile(a, SPR_TILE_GRASS1,  2 + 1 * 34, 2,  86, 112,  64, 0, 23u);
-    draw_flat_tile(a, SPR_TILE_ROAD0,   2 + 2 * 34, 2, 108, 106, 102, 1, 37u);
-    draw_flat_tile(a, SPR_TILE_ROAD1,   2 + 3 * 34, 2, 102, 100,  96, 1, 41u);
-    draw_flat_tile(a, SPR_TILE_SAND,    2 + 4 * 34, 2, 166, 148, 104, 0, 53u);
-    draw_flat_tile(a, SPR_TILE_MUD,     2 + 5 * 34, 2,  84,  68,  52, 3, 67u);
-    draw_flat_tile(a, SPR_TILE_WATER,   2 + 6 * 34, 2,  46,  86, 128, 2, 79u);
-    draw_flat_tile(a, SPR_TILE_DEPOT,   2 + 7 * 34, 2, 124, 126, 122, 4, 89u);
+    // Row 0 (y=2): Flat 32x16 terrain tiles — Somber Central-European overcast palette
+    draw_flat_tile(a, SPR_TILE_GRASS0,  2 + 0 * 34, 2,  76,  92,  62, 0, 11u);
+    draw_flat_tile(a, SPR_TILE_GRASS1,  2 + 1 * 34, 2,  70,  86,  58, 0, 23u);
+    draw_flat_tile(a, SPR_TILE_ROAD0,   2 + 2 * 34, 2,  84,  86,  88, 1, 37u);
+    draw_flat_tile(a, SPR_TILE_ROAD1,   2 + 3 * 34, 2,  78,  80,  82, 1, 41u);
+    draw_flat_tile(a, SPR_TILE_SAND,    2 + 4 * 34, 2, 126, 118,  94, 0, 53u);
+    draw_flat_tile(a, SPR_TILE_MUD,     2 + 5 * 34, 2,  66,  54,  42, 3, 67u);
+    draw_flat_tile(a, SPR_TILE_WATER,   2 + 6 * 34, 2,  42,  62,  84, 2, 79u);
+    draw_flat_tile(a, SPR_TILE_DEPOT,   2 + 7 * 34, 2,  98, 102, 100, 4, 89u);
     draw_rock_tile(a, SPR_TILE_ROCK,    2 + 8 * 34, 2);
 
     // Row 1 (y=32): Tiny soldiers 6x8 (8 walk0 + 8 walk1 + 8 crawl, step 8px)
@@ -655,6 +1155,59 @@ void atlas_generate(atlas_t* a) {
     draw_wreck(a, SPR_WRECK_TANK,   194, 106, 20, 16, true);
     draw_wreck(a, SPR_WRECK_SUPPLY, 218, 106, 18, 14, false);
 
-    // Row 6+ (y=132): Baked Semplice Regular 8px 1-bit pixel font (95 ASCII glyphs)
+    // Row 6 (y=132..174): Baked Semplice Regular 8px 1-bit pixel font (95 ASCII glyphs)
     blit_semplice8_font(a, 2, 132);
+
+    // Row 7 (y=178..204): M3A Terrains, Birches/Pines/Oaks/Lindens, Stumps, Walls, Scrap & Icons
+    draw_m3a_flat_tile(a, SPR_TILE_FOREST_FLOOR,   2, 178, 0, 601u);
+    draw_m3a_flat_tile(a, SPR_TILE_RUBBLE,        36, 178, 1, 613u);
+    draw_m3a_flat_tile(a, SPR_TILE_TRENCH,        70, 178, 2, 631u);
+    draw_m3a_flat_tile(a, SPR_TILE_ICE,          104, 178, 3, 647u);
+    draw_tree_sprite(a, SPR_TREE_BIRCH,          138, 178, 0);
+    draw_tree_sprite(a, SPR_TREE_PINE,           162, 178, 1);
+    draw_tree_sprite(a, SPR_TREE_OAK,            186, 178, 2);
+    draw_tree_sprite(a, SPR_TREE_LINDEN,         210, 178, 3);
+    draw_stump_and_props(a,                      234, 178);
+    draw_m3a_icons(a,                            386, 178);
+
+    // Row 8 (y=208..216): MG (7x8 x 24, step 9) & Sniper (6x8 x 24, step 8)
+    for (int d = 0; d < 8; d++) {
+        draw_specialist_infantry(a, (sprite_id_t)(SPR_MG_WALK0_BASE + d),       2 + d * 9,        208, d, 0, 0);
+        draw_specialist_infantry(a, (sprite_id_t)(SPR_MG_WALK1_BASE + d),       2 + (d + 8) * 9,  208, d, 1, 0);
+        draw_specialist_infantry(a, (sprite_id_t)(SPR_MG_CRAWL_BASE + d),       2 + (d + 16) * 9, 208, d, 2, 0);
+        draw_specialist_infantry(a, (sprite_id_t)(SPR_SNIPER_WALK0_BASE + d), 224 + d * 8,        208, d, 0, 1);
+        draw_specialist_infantry(a, (sprite_id_t)(SPR_SNIPER_WALK1_BASE + d), 224 + (d + 8) * 8,  208, d, 1, 1);
+        draw_specialist_infantry(a, (sprite_id_t)(SPR_SNIPER_CRAWL_BASE + d), 224 + (d + 16) * 8, 208, d, 2, 1);
+    }
+
+    // Row 9 (y=220..228): Medic (6x8 x 24, step 8)
+    for (int d = 0; d < 8; d++) {
+        draw_specialist_infantry(a, (sprite_id_t)(SPR_MEDIC_WALK0_BASE + d), 2 + d * 8,        220, d, 0, 2);
+        draw_specialist_infantry(a, (sprite_id_t)(SPR_MEDIC_WALK1_BASE + d), 2 + (d + 8) * 8,  220, d, 1, 2);
+        draw_specialist_infantry(a, (sprite_id_t)(SPR_MEDIC_CRAWL_BASE + d), 2 + (d + 16) * 8, 220, d, 2, 2);
+    }
+
+    // Row 10 (y=232..248): 16-facing Self-Propelled Artillery (20x16) + Artillery Wreck
+    for (int d = 0; d < 16; d++) {
+        draw_arty_dir(a, (sprite_id_t)(SPR_ARTY_BASE + d), 2 + d * 22, 232, d);
+    }
+    draw_wreck(a, SPR_WRECK_ARTY, 358, 232, 20, 16, true);
+
+    // Row 11 (y=252..286): 3 Vinohrady Apartment Variants x 3 stages (32x34), Cottages (28x22), Bunkers (32x22)
+    for (int v = 0; v < 3; v++) {
+        for (int st = 0; st < 3; st++) {
+            sprite_id_t sid = (sprite_id_t)(SPR_BLDG_HOUSE0_OK + v * 3 + st);
+            draw_iso_building(a, sid, 2 + (v * 3 + st) * 34, 252, 32, 34, 0, v, st);
+        }
+    }
+    for (int st = 0; st < 3; st++) {
+        draw_iso_building(a, (sprite_id_t)(SPR_BLDG_COTTAGE_OK + st), 314 + st * 30, 252, 28, 22, 1, 0, st);
+        draw_iso_building(a, (sprite_id_t)(SPR_BLDG_BUNKER_OK  + st), 408 + st * 34, 252, 32, 22, 2, 0, st);
+    }
+
+    // Row 12 (y=290..328): Field Canteen (32x28) & 2x2 Warehouse (56x38) x 3 stages
+    for (int st = 0; st < 3; st++) {
+        draw_iso_building(a, (sprite_id_t)(SPR_BLDG_CANTEEN_OK   + st),   2 + st * 34, 290, 32, 28, 3, 0, st);
+        draw_iso_building(a, (sprite_id_t)(SPR_BLDG_WAREHOUSE_OK + st), 110 + st * 58, 290, 56, 38, 4, 0, st);
+    }
 }

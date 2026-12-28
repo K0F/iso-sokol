@@ -848,6 +848,32 @@ static void test_atlas_integrity(void) {
         ASSERT_TRUE(a->rects[SPR_FONT_BASE + g].pw >= 1 && a->rects[SPR_FONT_BASE + g].ph >= 1);
     }
 
+    // M3A sprites: terrains, mixed trees/stumps/props/scrap, 4 new units, 3-stage buildings
+    ASSERT_EQ_INT(a->rects[SPR_TILE_FOREST_FLOOR].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_RUBBLE].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_TRENCH].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TILE_ICE].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_TREE_BIRCH].pw, 22);
+    ASSERT_EQ_INT(a->rects[SPR_TREE_BIRCH].ph, 26);
+    ASSERT_EQ_INT(a->rects[SPR_TREE_STUMP].pw, 18);
+    ASSERT_EQ_INT(a->rects[SPR_PROP_SCRAP0].pw, 24);
+    for (int d = 0; d < 8; d++) {
+        ASSERT_EQ_INT(a->rects[SPR_MG_WALK0_BASE + d].pw, 7);
+        ASSERT_EQ_INT(a->rects[SPR_SNIPER_WALK0_BASE + d].pw, 6);
+        ASSERT_EQ_INT(a->rects[SPR_MEDIC_WALK0_BASE + d].pw, 6);
+    }
+    for (int d = 0; d < 16; d++) {
+        ASSERT_EQ_INT(a->rects[SPR_ARTY_BASE + d].pw, 20);
+        ASSERT_EQ_INT(a->rects[SPR_ARTY_BASE + d].ph, 16);
+    }
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_HOUSE0_OK].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_HOUSE0_OK].ph, 34);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_HOUSE2_SHELL].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_BUNKER_SHELL].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_CANTEEN_OK].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_WAREHOUSE_SHELL].pw, 56);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_WAREHOUSE_SHELL].ph, 38);
+
     // Verify pairwise non-overlap of all sprite rectangles
     for (int i = 0; i < SPR_COUNT; i++) {
         const sprite_rect_t* ri = &a->rects[i];

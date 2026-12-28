@@ -7,6 +7,7 @@
 #define ISO_TILE_H 16.0f
 #define ISO_HALF_W 16.0f
 #define ISO_HALF_H 8.0f
+#define ISO_ELEV_STEP 6.0f
 
 typedef struct {
     float x;
@@ -24,6 +25,13 @@ static inline iso_vec2_t iso_world_to_screen(float wx, float wy) {
     iso_vec2_t out;
     out.x = (wx - wy) * ISO_HALF_W;
     out.y = (wx + wy) * ISO_HALF_H;
+    return out;
+}
+
+static inline iso_vec2_t iso_world_to_screen_h(float wx, float wy, float h) {
+    iso_vec2_t out;
+    out.x = (wx - wy) * ISO_HALF_W;
+    out.y = (wx + wy) * ISO_HALF_H - h * ISO_ELEV_STEP;
     return out;
 }
 

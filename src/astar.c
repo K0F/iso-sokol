@@ -137,6 +137,7 @@ bool astar_segment_clear(const map_t* m, float x0, float y0, float x1, float y1)
     int max_steps = abs(bx - x) + abs(by - y) + 4;
     for (int iter = 0; iter < max_steps; iter++) {
         if (x == bx && y == by) return true;
+        int px = x, py = y;
         float diff = t_max_x - t_max_y;
         if (fabsf(diff) < 1e-4f) {
             if (!map_is_passable(m, x + step_x, y) || !map_is_passable(m, x, y + step_y)) {
@@ -153,7 +154,7 @@ bool astar_segment_clear(const map_t* m, float x0, float y0, float x1, float y1)
             y += step_y;
             t_max_y += t_delta_y;
         }
-        if (!map_is_passable(m, x, y)) return false;
+        if (!map_is_passable(m, x, y) || !map_step_traversable(m, px, py, x, y)) return false;
     }
     return false;
 }
@@ -194,6 +195,11 @@ bool astar_los_clear_ex(const map_t* m, float x0, float y0, float x1, float y1, 
     float t_max_y = (step_y != 0) ? (next_y * t_delta_y) : 1e30f;
 
     int forest_tiles = 0;
+    float z0 = (float)map_get_height(m, sx, sy) + (ignore_bldg_a >= 0 ? 0.65f : 0.35f);
+    float z1 = (float)map_get_height(m, bx, by) + (ignore_bldg_b >= 0 ? 0.65f : 0.35f);
+    float len2 = dx * dx + dy * dy;
+    float inv_len2 = (len2 > 1e-6f) ? (1.0f / len2) : 0.0f;
+
     int max_steps = abs(bx - x) + abs(by - y) + 4;
     for (int iter = 0; iter < max_steps; iter++) {
         if (x == bx && y == by) return true;
@@ -215,9 +221,18 @@ bool astar_los_clear_ex(const map_t* m, float x0, float y0, float x1, float y1, 
             t_max_y += t_delta_y;
         }
         if (!tile_sight_clear_ex(m, x, y, ignore_bldg_a, ignore_bldg_b)) return false;
-        if (!(x == bx && y == by) && map_get_terrain(m, x, y) == TERRAIN_FOREST && map_tile_has_standing_tree(m, x, y)) {
-            forest_tiles++;
-            if (forest_tiles > 2) return false;
+        if (!(x == bx && y == by)) {
+            // 3D ridge elevation occlusion: intervening tile higher than sight ray blocks direct fire
+            float proj_t = (((float)x + 0.5f - x0) * dx + ((float)y + 0.5f - y0) * dy) * inv_len2;
+            if (proj_t < 0.0f) proj_t = 0.0f;
+            if (proj_t > 1.0f) proj_t = 1.0f;
+            float ray_z = z0 + (z1 - z0) * proj_t;
+            if ((float)map_get_height(m, x, y) > ray_z + 0.05f) return false;
+
+            if (map_get_terrain(m, x, y) == TERRAIN_FOREST && map_tile_has_standing_tree(m, x, y)) {
+                forest_tiles++;
+                if (forest_tiles > 2) return false;
+            }
         }
     }
     return false;
@@ -262,6 +277,7 @@ static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, u
             return accum_cost <= limit;
         }
 
+        int px = x, py = y;
         float diff = t_max_x - t_max_y;
         if (fabsf(diff) < 1e-4f) {
             // Exact grid corner crossing: both orthogonal corner neighbors must be passable
@@ -288,6 +304,12 @@ static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, u
             t = t_next;
             y += step_y;
             t_max_y += t_delta_y;
+        }
+
+        if (!map_step_traversable(m, px, py, x, y)) return false;
+        int dh = (int)map_get_height(m, x, y) - (int)map_get_height(m, px, py);
+        if (dh > 0) {
+            accum_cost += (float)(is_vehicle ? 75u : 35u);
         }
 
         if (accum_cost > limit) return false;
@@ -384,6 +406,7 @@ astar_result_t astar_find_path_ex(
             int nc = ny * w + nx;
             uint32_t ncost = map_tile_move_cost(m, nx, ny, is_vehicle);
             if (ncost == 0u) continue;
+            if (!map_step_traversable(m, cx, cy, nx, ny)) continue;
 
             // Strict corner-cutting prevention on diagonals
             bool diag = (dir >= 4);
@@ -394,7 +417,9 @@ astar_result_t astar_find_path_ex(
                 }
             }
 
-            uint32_t step = (diag ? 141u : 100u) * ncost;
+            int dh = (int)map_get_height(m, nx, ny) - (int)map_get_height(m, cx, cy);
+            uint32_t climb = (dh > 0) ? (is_vehicle ? 75u : 35u) : 0u;
+            uint32_t step = (diag ? 141u : 100u) * (ncost + climb);
             uint32_t ng = cg + step;
 
             if (ctx->stamp[nc] != gen) {
@@ -687,7 +712,7 @@ int astar_assign_goal_slots(
             if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
             int nc = ny * w + nx;
             if (ctx->bfs_stamp[nc] == gen) continue;
-            if (!map_is_passable(m, nx, ny)) continue;
+            if (!map_is_passable(m, nx, ny) || !map_step_traversable(m, cx, cy, nx, ny)) continue;
             if (d >= 4 && (!map_is_passable(m, nx, cy) || !map_is_passable(m, cx, ny))) {
                 continue;
             }

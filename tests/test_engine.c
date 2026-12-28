@@ -2281,6 +2281,138 @@ static void test_m3a_fix_osc_shutdown_process_group(void) {
     }
     ASSERT_TRUE(!alive);
 }
+
+static void test_m3ap_elevation_astar_cliffs_and_los(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+
+    // Build an east-side h=2 plateau from x=12..24, y=2..28, leaving a h=1 ramp ONLY at x=11, y=20..22
+    for (int y = 2; y <= 28; y++) {
+        for (int x = 12; x <= 24; x++) {
+            map_set_height(m, x, y, 2u);
+        }
+    }
+    for (int y = 20; y <= 22; y++) {
+        map_set_height(m, 11, y, 1u);
+    }
+
+    // 1. Direct orthogonal and diagonal cliff |dh|==2 must NOT be traversable
+    ASSERT_TRUE(!map_step_traversable(m, 11, 10, 12, 10));
+    ASSERT_TRUE(!map_step_traversable(m, 11, 10, 12, 11));
+    ASSERT_TRUE(map_step_traversable(m, 10, 21, 11, 21));
+    ASSERT_TRUE(map_step_traversable(m, 11, 21, 12, 21));
+    ASSERT_TRUE(!astar_segment_clear(m, 8.5f, 10.5f, 15.5f, 10.5f));
+
+    // 2. A* from (8, 10) [h=0] to (16, 10) [h=2] must detour down to the y=20..22 ramp
+    astar_wp_t wps[ASTAR_MAX_WAYPOINTS];
+    astar_result_t r = astar_find_path_ex(astar, m, 8, 10, 16, 10, ASTAR_MODE_EXACT, true, false, wps, ASTAR_MAX_WAYPOINTS);
+    ASSERT_EQ_INT(r.status, ASTAR_OK);
+    bool used_ramp = false;
+    for (uint16_t i = 0; i < r.count; i++) {
+        if (wps[i].y >= 19.5f) used_ramp = true;
+        if (i > 0) {
+            ASSERT_TRUE(astar_segment_clear(m, wps[i - 1].x, wps[i - 1].y, wps[i].x, wps[i].y));
+        }
+    }
+    ASSERT_TRUE(used_ramp);
+
+    // 3. Uphill climb cost exceeds flat cost, and vehicle uphill penalty exceeds infantry penalty
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_result_t flat_inf = astar_find_path_ex(astar, m, 4, 10, 10, 10, ASTAR_MODE_EXACT, false, false, wps, ASTAR_MAX_WAYPOINTS);
+    astar_result_t flat_veh = astar_find_path_ex(astar, m, 4, 10, 10, 10, ASTAR_MODE_EXACT, false, true, wps, ASTAR_MAX_WAYPOINTS);
+    for (int x = 6; x <= 7; x++) map_set_height(m, x, 10, 1u);
+    for (int x = 8; x <= 11; x++) map_set_height(m, x, 10, 2u);
+    astar_result_t up_inf = astar_find_path_ex(astar, m, 4, 10, 10, 10, ASTAR_MODE_EXACT, false, false, wps, ASTAR_MAX_WAYPOINTS);
+    astar_result_t up_veh = astar_find_path_ex(astar, m, 4, 10, 10, 10, ASTAR_MODE_EXACT, false, true, wps, ASTAR_MAX_WAYPOINTS);
+    ASSERT_TRUE(up_inf.total_cost > flat_inf.total_cost);
+    ASSERT_TRUE((up_veh.total_cost - flat_veh.total_cost) > (up_inf.total_cost - flat_inf.total_cost));
+
+    // 4. 3D Ridge LOS: h=2 ridge between two h=0 tiles blocks direct LOS, while h=2 crest sees down to h=0
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 4; y <= 24; y++) {
+        map_set_height(m, 14, y, 1u);
+        map_set_height(m, 15, y, 2u);
+        map_set_height(m, 16, y, 1u);
+    }
+    ASSERT_TRUE(!astar_los_clear_ex(m, 10.5f, 12.5f, 20.5f, 12.5f, -1, -1));
+    ASSERT_TRUE(astar_los_clear_ex(m, 15.5f, 12.5f, 20.5f, 12.5f, -1, -1));
+
+    free(astar); free(m);
+}
+
+static void test_m3ap_demo_height_invariants_and_raycast(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    map_generate_demo(m, 128, 128, 42u);
+    astar_ctx_init(astar);
+
+    int h_counts[4] = { 0, 0, 0, 0 };
+    for (int y = 0; y < m->h; y++) {
+        for (int x = 0; x < m->w; x++) {
+            uint8_t h = map_get_height(m, x, y);
+            ASSERT_TRUE(h <= MAP_MAX_HEIGHT);
+            h_counts[h]++;
+            if (map_get_terrain(m, x, y) == TERRAIN_WATER) {
+                ASSERT_EQ_INT(h, 0);
+            }
+        }
+    }
+    // Demo map must visibly use all 4 elevation tiers (river 0, banks 1, Vinohrady 2, ridges 3)
+    ASSERT_TRUE(h_counts[0] > 200);
+    ASSERT_TRUE(h_counts[1] > 2000);
+    ASSERT_TRUE(h_counts[2] > 1000);
+    ASSERT_TRUE(h_counts[3] > 200);
+
+    // Every active building footprint (including 2x2 warehouses) must be level
+    for (int b = 0; b < m->building_count; b++) {
+        const building_t* bl = &m->buildings[b];
+        if (!bl->active) continue;
+        uint8_t h0 = map_get_height(m, bl->tx, bl->ty);
+        for (int dy = 0; dy < (int)bl->h; dy++) {
+            for (int dx = 0; dx < (int)bl->w; dx++) {
+                ASSERT_EQ_INT(map_get_height(m, bl->tx + dx, bl->ty + dy), h0);
+            }
+        }
+    }
+
+    // Frozen river crossing (-12C) must still allow direct A* across river banks (|dh| <= 1)
+    m->temperature_c = -12.0f;
+    m->freeze_level = 1.0f;
+    m->generation++;
+    astar_wp_t wps[ASTAR_MAX_WAYPOINTS];
+    // Pick a river row away from the bridges (y = 48)
+    int rx = 64;
+    for (int x = 40; x < 90; x++) {
+        if (map_get_terrain(m, x, 48) == TERRAIN_WATER) { rx = x; break; }
+    }
+    astar_result_t fr = astar_find_path_ex(astar, m, rx - 3, 48, rx + 7, 48, ASTAR_MODE_EXACT, false, false, wps, ASTAR_MAX_WAYPOINTS);
+    ASSERT_EQ_INT(fr.status, ASTAR_OK);
+    ASSERT_TRUE(fr.count <= 20); /* direct crossing, not detouring to a bridge */
+
+    // 3D cursor raycast round-trip on flat & elevated tiles (h = 0, 1, 2, 3)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 8; y <= 14; y++) {
+        for (int x = 8; x <= 14; x++) map_set_height(m, x, y, 1u);
+    }
+    for (int y = 9; y <= 13; y++) {
+        for (int x = 9; x <= 13; x++) map_set_height(m, x, y, 2u);
+    }
+    for (int y = 10; y <= 12; y++) {
+        for (int x = 10; x <= 12; x++) map_set_height(m, x, y, 3u);
+    }
+    const int pts[4][3] = { { 4, 4, 0 }, { 8, 8, 1 }, { 9, 9, 2 }, { 11, 11, 3 } };
+    for (int i = 0; i < 4; i++) {
+        iso_vec2_t iso = iso_world_to_screen_h((float)pts[i][0] + 0.5f, (float)pts[i][1] + 0.5f, (float)pts[i][2]);
+        iso_vec2_t out = { 0 };
+        ASSERT_TRUE(map_screen_to_world_h(m, iso.x, iso.y, &out));
+        ASSERT_EQ_INT((int)floorf(out.x), pts[i][0]);
+        ASSERT_EQ_INT((int)floorf(out.y), pts[i][1]);
+    }
+
+    free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -2395,6 +2527,8 @@ int main(void) {
     RUN_TEST(test_m3a_fix_arty_ice_crack_min_range_and_splash);
     RUN_TEST(test_m3a_fix_target_bldg_cancels_pending_path);
     RUN_TEST(test_m3a_fix_osc_shutdown_process_group);
+    RUN_TEST(test_m3ap_elevation_astar_cliffs_and_los);
+    RUN_TEST(test_m3ap_demo_height_invariants_and_raycast);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

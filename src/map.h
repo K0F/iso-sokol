@@ -4,11 +4,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "iso.h"
+
 #define MAP_MAX_W 256
 #define MAP_MAX_H 256
 #define MAP_MAX_CELLS (MAP_MAX_W * MAP_MAX_H)
 #define MAP_MAX_DEPOTS 16
 #define MAP_MAX_BUILDINGS 64
+#define MAP_MAX_HEIGHT 3u
 #define DEPOT_FACTION_NEUTRAL 255u
 
 typedef enum {
@@ -76,6 +79,7 @@ typedef struct {
     uint32_t generation;
     uint8_t terrain[MAP_MAX_CELLS];
     uint8_t variant[MAP_MAX_CELLS];
+    uint8_t height[MAP_MAX_CELLS];
     uint8_t prop_kind[MAP_MAX_CELLS];
     uint8_t prop_hp[MAP_MAX_CELLS];
     uint8_t scrap[MAP_MAX_CELLS];
@@ -122,6 +126,12 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed);
 bool map_in_bounds(const map_t* m, int tx, int ty);
 terrain_t map_get_terrain(const map_t* m, int tx, int ty);
 bool map_is_passable(const map_t* m, int tx, int ty);
+
+uint8_t map_get_height(const map_t* m, int tx, int ty);
+void map_set_height(map_t* m, int tx, int ty, uint8_t h);
+float map_get_height_at(const map_t* m, float wx, float wy);
+bool map_step_traversable(const map_t* m, int sx, int sy, int nx, int ny);
+bool map_screen_to_world_h(const map_t* m, float ix, float iy, iso_vec2_t* out_world);
 
 void map_set_terrain(map_t* m, int tx, int ty, terrain_t t);
 void map_add_depot(map_t* m, int tx, int ty, uint8_t faction);

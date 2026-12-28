@@ -356,10 +356,12 @@ int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t fac
         .active = true
     };
 
+    uint8_t base_h = map_get_height(m, tx, ty);
     for (int dy = 0; dy < (int)bh; dy++) {
         for (int dx = 0; dx < (int)bw; dx++) {
             int idx = (ty + dy) * m->w + (tx + dx);
             m->bldg_at[idx] = (int8_t)id;
+            m->height[idx] = base_h;
             m->prop_kind[idx] = (uint8_t)PROP_NONE;
             m->prop_hp[idx] = 0u;
         }
@@ -600,6 +602,9 @@ void map_set_terrain(map_t* m, int tx, int ty, terrain_t t) {
     m->terrain[idx] = (uint8_t)t;
     m->ice_broken[idx] = 0u;
     m->ice_refreeze[idx] = 0.0f;
+    if (t == TERRAIN_WATER) {
+        m->height[idx] = 0u;
+    }
     if (t == TERRAIN_FOREST) {
         populate_forest_prop(m, tx, ty);
     } else {
@@ -613,6 +618,104 @@ void map_set_terrain(map_t* m, int tx, int ty, terrain_t t) {
         depot_upsert(m, tx, ty, (uint8_t)DEPOT_FACTION_NEUTRAL);
     }
     m->generation++;
+}
+
+uint8_t map_get_height(const map_t* m, int tx, int ty) {
+    if (!m || !map_in_bounds(m, tx, ty)) return 0u;
+    return m->height[ty * m->w + tx];
+}
+
+void map_set_height(map_t* m, int tx, int ty, uint8_t h) {
+    if (!m || !map_in_bounds(m, tx, ty)) return;
+    if (h > MAP_MAX_HEIGHT) h = MAP_MAX_HEIGHT;
+    int idx = ty * m->w + tx;
+    if (m->terrain[idx] == TERRAIN_WATER) h = 0u;
+    int bid = m->bldg_at[idx];
+    if (bid >= 0 && bid < m->building_count && m->buildings[bid].active) {
+        const building_t* b = &m->buildings[bid];
+        bool changed = false;
+        for (int dy = 0; dy < (int)b->h; dy++) {
+            for (int dx = 0; dx < (int)b->w; dx++) {
+                int bx = b->tx + dx, by = b->ty + dy;
+                if (!map_in_bounds(m, bx, by)) continue;
+                int bidx = by * m->w + bx;
+                if (m->height[bidx] != h) {
+                    m->height[bidx] = h;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) m->generation++;
+        return;
+    }
+    if (m->height[idx] != h) {
+        m->height[idx] = h;
+        m->generation++;
+    }
+}
+
+float map_get_height_at(const map_t* m, float wx, float wy) {
+    if (!m) return 0.0f;
+    int tx = (int)floorf(wx);
+    int ty = (int)floorf(wy);
+    if (!map_in_bounds(m, tx, ty)) return 0.0f;
+    float h0 = (float)m->height[ty * m->w + tx];
+    float fx = (wx - (float)tx) - 0.5f; /* -0.5..+0.5 */
+    float fy = (wy - (float)ty) - 0.5f;
+    float adj = 0.0f;
+
+    int nx = tx + ((fx >= 0.0f) ? 1 : -1);
+    if (map_in_bounds(m, nx, ty)) {
+        int dh = (int)m->height[ty * m->w + nx] - (int)m->height[ty * m->w + tx];
+        if (dh == 1 || dh == -1) {
+            adj += fabsf(fx) * (float)dh;
+        }
+    }
+    int ny = ty + ((fy >= 0.0f) ? 1 : -1);
+    if (map_in_bounds(m, tx, ny)) {
+        int dh = (int)m->height[ny * m->w + tx] - (int)m->height[ty * m->w + tx];
+        if (dh == 1 || dh == -1) {
+            adj += fabsf(fy) * (float)dh;
+        }
+    }
+    float out = h0 + adj * 0.65f;
+    if (out < 0.0f) out = 0.0f;
+    if (out > (float)MAP_MAX_HEIGHT) out = (float)MAP_MAX_HEIGHT;
+    return out;
+}
+
+bool map_step_traversable(const map_t* m, int sx, int sy, int nx, int ny) {
+    if (!m || !map_in_bounds(m, sx, sy) || !map_in_bounds(m, nx, ny)) return false;
+    int hs = (int)m->height[sy * m->w + sx];
+    int hn = (int)m->height[ny * m->w + nx];
+    if (abs(hn - hs) > 1) return false;
+    if (sx != nx && sy != ny) {
+        int h1 = (int)m->height[sy * m->w + nx];
+        int h2 = (int)m->height[ny * m->w + sx];
+        if (abs(h1 - hs) > 1 || abs(h2 - hs) > 1 ||
+            abs(h1 - hn) > 1 || abs(h2 - hn) > 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool map_screen_to_world_h(const map_t* m, float ix, float iy, iso_vec2_t* out_world) {
+    if (!m || !out_world) return false;
+    for (int step = (int)MAP_MAX_HEIGHT * 4; step >= 0; step--) {
+        float fh = (float)step * 0.25f;
+        iso_vec2_t wp = iso_screen_to_world(ix, iy + fh * ISO_ELEV_STEP);
+        int tx = (int)floorf(wp.x);
+        int ty = (int)floorf(wp.y);
+        if (map_in_bounds(m, tx, ty)) {
+            if ((float)m->height[ty * m->w + tx] >= fh - 0.01f) {
+                *out_world = wp;
+                return true;
+            }
+        }
+    }
+    *out_world = iso_screen_to_world(ix, iy);
+    return false;
 }
 
 void map_add_depot(map_t* m, int tx, int ty, uint8_t faction) {
@@ -822,6 +925,93 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
 
     map_add_depot(m, west_dx, mid_y, 0u);
     map_add_depot(m, east_dx, mid_y, 1u);
+
+    // 4b. Sculpt stepped terrain elevation (h=0 riverbed, h=1 banks/bridges/suburbs,
+    //     h=2 Vinohrady urban hills & wooded slopes, h=3 commanding flank ridges)
+    if (w >= 32 && h >= 32) {
+        for (int y = 0; y < h; y++) {
+            int rx = river_center_x(w, h, y);
+            for (int x = 0; x < w; x++) {
+                int idx = y * m->w + x;
+                terrain_t t = (terrain_t)m->terrain[idx];
+                if (t == TERRAIN_WATER) {
+                    m->height[idx] = 0u;
+                    continue;
+                }
+                int dist_r = abs(x - rx);
+                uint8_t elev = 1u; /* valley floor, riverbanks, bridges & muddy suburbs */
+
+                // Smooth undulating macro hills rising away from the river valley
+                float fx = (float)x / (float)w;
+                float fy = (float)y / (float)h;
+                float ridge = sinf(fx * 9.5f + 0.6f) * cosf(fy * 7.2f - 0.4f)
+                            + 0.45f * sinf((fx + fy) * 14.0f);
+
+                // Vinohrady urban terrace flanking central bridge + mid-bank slopes -> h=2
+                if (dist_r >= 7 && dist_r <= 24 && abs(y - mid_y) <= 14) {
+                    elev = 2u;
+                } else if (dist_r >= 8 && ridge > 0.12f) {
+                    elev = 2u;
+                }
+
+                // Commanding high-ground ridges (h=3) on western & eastern flanks
+                if (dist_r >= 15 && ridge > 0.58f) {
+                    elev = 3u;
+                }
+                if (t == TERRAIN_FOREST && dist_r >= 10 && elev < 3u && ridge > -0.15f) {
+                    elev = (uint8_t)(elev + 1u);
+                }
+                if (t == TERRAIN_ROCK && dist_r >= 7 && elev < 3u) {
+                    elev = (uint8_t)(elev + 1u);
+                }
+
+                // Keep riverbanks (within 4 tiles of river center) at h=1 for traversable winter ice crossings
+                if (dist_r <= 5) {
+                    elev = 1u;
+                }
+                // Keep depot staging pads level at h=1
+                if ((abs(x - west_dx) <= 4 && abs(y - mid_y) <= 4) ||
+                    (abs(x - east_dx) <= 4 && abs(y - mid_y) <= 4)) {
+                    elev = 1u;
+                }
+                m->height[idx] = elev;
+            }
+        }
+
+        // Smooth unintended cliff steps (|dh| > 1) along roads, bridges, and riverbanks
+        for (int pass = 0; pass < 4; pass++) {
+            for (int y = 1; y < h - 1; y++) {
+                for (int x = 1; x < w - 1; x++) {
+                    int idx = y * m->w + x;
+                    terrain_t t = (terrain_t)m->terrain[idx];
+                    if (t == TERRAIN_WATER) {
+                        m->height[idx] = 0u;
+                        continue;
+                    }
+                    bool important = (t == TERRAIN_ROAD || t == TERRAIN_DEPOT);
+                    if (!important) {
+                        // Also smooth tiles directly adjacent to roads or water so approaches have ramps
+                        if (m->terrain[idx - 1] == TERRAIN_ROAD || m->terrain[idx + 1] == TERRAIN_ROAD ||
+                            m->terrain[idx - m->w] == TERRAIN_ROAD || m->terrain[idx + m->w] == TERRAIN_ROAD ||
+                            m->terrain[idx - 1] == TERRAIN_WATER || m->terrain[idx + 1] == TERRAIN_WATER ||
+                            m->terrain[idx - m->w] == TERRAIN_WATER || m->terrain[idx + m->w] == TERRAIN_WATER) {
+                            important = true;
+                        }
+                    }
+                    if (!important) continue;
+
+                    uint8_t min_nb = m->height[idx];
+                    const int nbs[4] = { idx - 1, idx + 1, idx - m->w, idx + m->w };
+                    for (int k = 0; k < 4; k++) {
+                        if (m->height[nbs[k]] < min_nb) min_nb = m->height[nbs[k]];
+                    }
+                    if (m->height[idx] > (uint8_t)(min_nb + 1u)) {
+                        m->height[idx] = (uint8_t)(min_nb + 1u);
+                    }
+                }
+            }
+        }
+    }
 
     // 5. Vinohrady apartment blocks, Stalingrad scarred riverfront, muddy suburban cottages,
     //    bunkers, canteens, warehouses, zigzag trenches & birch/linden roadside alleys (maps >= 48x48)

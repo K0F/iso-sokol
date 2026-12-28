@@ -91,6 +91,7 @@ typedef struct {
 
 void astar_ctx_init(astar_ctx_t* ctx);
 bool astar_find_nearest_passable(const map_t* m, int tx, int ty, int max_radius, int* out_tx, int* out_ty);
+bool astar_segment_clear(const map_t* m, float x0, float y0, float x1, float y1);
 astar_result_t astar_find_path(
     astar_ctx_t* ctx, const map_t* m,
     int sx, int sy, int gx, int gy,

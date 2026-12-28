@@ -817,6 +817,192 @@ static void test_atlas_integrity(void) {
 
     free(a);
 }
+static void test_fix_requeue_while_pending_not_dropped(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // Spawn 100 dummy blockers first to saturate 1 tick's path budget (64 paths/tick)
+    for (int i = 0; i < 80; i++) {
+        int id = units_spawn(w, m, UNIT_SOLDIER, 0, 1.5f + (float)(i % 10) * 0.4f, 1.5f + (float)(i / 10) * 0.4f);
+        ASSERT_TRUE(id >= 0);
+        w->units[id].selected = true;
+    }
+    units_order_move(w, m, astar, q, 28, 28); // queues 80 normal requests
+    for (int i = 0; i < MAX_UNITS; i++) w->units[i].selected = false;
+
+    // Now spawn our test unit right next to its OLD goal (5.5, 15.5) with old waypoints active
+    int u = units_spawn(w, m, UNIT_TANK, 0, 5.45f, 15.5f);
+    ASSERT_TRUE(u >= 0);
+    w->units[u].state = UNIT_STATE_MOVING;
+    w->units[u].wp_count = 1;
+    w->units[u].wp_idx = 0;
+    w->units[u].wps[0] = (astar_wp_t){ 5.5f, 15.5f };
+
+    // Issue a NEW order to (26, 15) — queued behind 80 requests so path_pending stays true on tick 1
+    w->units[u].selected = true;
+    units_order_move(w, m, astar, q, 26, 15);
+    ASSERT_TRUE(w->units[u].path_pending);
+
+    // Tick once: unit is at 0.05 from old waypoint — must NOT drop to IDLE!
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[u].state, UNIT_STATE_MOVING);
+
+    // Run 300 ticks: queue drains and unit must move well east toward x=26
+    for (int t = 0; t < 300; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[u].x > 12.0f);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_fix_routed_no_depot_and_destroyed_depot(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    // (a) No friendly/neutral depot on map: pending manual move must be cancelled on ROUTED
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    int u1 = units_spawn(w, m, UNIT_SOLDIER, 0, 5.5f, 5.5f);
+    ASSERT_TRUE(u1 >= 0);
+    w->units[u1].selected = true;
+    units_order_move(w, m, astar, q, 25, 25);
+    ASSERT_EQ_INT(q->count, 1);
+    units_debug_suppress_selected(w, -80.0f); // morale < 20
+    // Trigger rout before queue processes u1: cancel stale move order
+    // (Put 1 dummy priority item? No: morale update runs after process_path_queue,
+    // so re-enqueue a stale pending request right before tick where morale is already <20?
+    // Even simpler: saturate budget with 70 dummies so u1 stays queued during step 2!)
+    for (int i = 0; i < 70; i++) {
+        int d = units_spawn(w, m, UNIT_SOLDIER, 1, 2.5f, 20.5f);
+        path_queue_enqueue(q, (uint16_t)d, 28, 28, 0.5f, 0.5f, true);
+    }
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[u1].state, UNIT_STATE_ROUTED);
+    ASSERT_TRUE(!w->units[u1].path_pending);
+    ASSERT_EQ_INT(q->unit_slot[u1], -1);
+
+    // (b) Destroyed depot retargeting: two faction-0 depots at (6,15) and (26,15)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    map_add_depot(m, 6, 15, 0u);
+    map_add_depot(m, 26, 15, 0u);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    int u2 = units_spawn(w, m, UNIT_SOLDIER, 0, 14.5f, 15.5f);
+    ASSERT_TRUE(u2 >= 0);
+    w->units[u2].morale = 5.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[u2].state, UNIT_STATE_ROUTED);
+    ASSERT_EQ_INT(w->units[u2].goal_tx, 6);
+    units_tick(w, m, astar, q, UNIT_FIXED_DT); // path computed to (6,15)
+
+    // Destroy depot at (6,15) by painting TERRAIN_ROCK
+    map_set_terrain(m, 6, 15, TERRAIN_ROCK);
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[u2].goal_tx, 26);
+    ASSERT_EQ_INT(w->units[u2].goal_ty, 15);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_fix_supply_truck_full_2_5_radius(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    // Distance = 2.10 <= 2.50, but tile delta |13 - 10| = 3 (> +/-2 spatial hash window!)
+    int s = units_spawn(w, m, UNIT_SOLDIER, 0, 10.95f, 10.5f);
+    int tr = units_spawn(w, m, UNIT_SUPPLY, 0, 13.05f, 10.5f);
+    ASSERT_TRUE(s >= 0 && tr >= 0);
+    w->units[s].supply = 20.0f;
+    w->units[s].ammo = 2;
+
+    for (int t = 0; t < 60; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[s].supply > 30.0f);
+    ASSERT_TRUE(w->units[s].ammo > 6);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_fix_diagonal_road_admissible_and_smoothed(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* ctx = calloc(1, sizeof(astar_ctx_t));
+    ASSERT_TRUE(m && ctx);
+    astar_ctx_init(ctx);
+
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    // 20-tile wide diagonal road corridor (2,2)..(21,21)
+    for (int i = 2; i <= 21; i++) {
+        map_set_terrain(m, i, i, TERRAIN_ROAD);
+        if (i + 1 <= 21) {
+            map_set_terrain(m, i + 1, i, TERRAIN_ROAD);
+            map_set_terrain(m, i, i + 1, TERRAIN_ROAD);
+        }
+    }
+
+    astar_wp_t wps[ASTAR_MAX_WAYPOINTS];
+    astar_result_t r = astar_find_path(ctx, m, 2, 2, 21, 21, ASTAR_MODE_EXACT, true, wps, ASTAR_MAX_WAYPOINTS);
+    ASSERT_EQ_INT(r.status, ASTAR_OK);
+    // Must collapse straight diagonal road to exactly 2 endpoints (start & goal)
+    ASSERT_EQ_INT(r.count, 2);
+    // Exact scaled cost: 19 * 141 * 75 / 100 = 2009 (or 200925 / 100)
+    ASSERT_EQ_INT(r.total_cost, (19u * 141u * 75u) / 100u);
+
+    free(ctx); free(m);
+}
+
+static void test_fix_segment_repath_rock_corner_clip(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    ASSERT_TRUE(m && astar && q && w);
+
+    map_init(m, 20, 20, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+
+    int u = units_spawn(w, m, UNIT_TANK, 0, 2.5f, 2.5f);
+    ASSERT_TRUE(u >= 0);
+    w->units[u].selected = true;
+    units_order_move(w, m, astar, q, 12, 12);
+    // Compute smoothed 2-point straight diagonal (2.5,2.5) -> (12.5,12.5)
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[u].wp_count, 2);
+    uint64_t q_before = w->total_astar_queries;
+
+    // Paint two rocks forming an exact diagonal corner barrier at (7,6) and (6,7)
+    // Neither (6,6) nor (7,7) is rock, and 0.4-step sampling skips the corner!
+    map_set_terrain(m, 7, 6, TERRAIN_ROCK);
+    map_set_terrain(m, 6, 7, TERRAIN_ROCK);
+
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->total_astar_queries > q_before);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -904,6 +1090,11 @@ int main(void) {
     RUN_TEST(test_live_obstacle_repath_and_pushout);
     RUN_TEST(test_500_unit_simulation_stability);
     RUN_TEST(test_atlas_integrity);
+    RUN_TEST(test_fix_requeue_while_pending_not_dropped);
+    RUN_TEST(test_fix_routed_no_depot_and_destroyed_depot);
+    RUN_TEST(test_fix_supply_truck_full_2_5_radius);
+    RUN_TEST(test_fix_diagonal_road_admissible_and_smoothed);
+    RUN_TEST(test_fix_segment_repath_rock_corner_clip);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

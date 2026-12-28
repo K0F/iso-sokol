@@ -251,6 +251,8 @@ static void order_group_to_tile(
         u->goal_ox = slots[i].sub_ox;
         u->goal_oy = slots[i].sub_oy;
         u->state = UNIT_STATE_MOVING;
+        u->wp_count = 0;
+        u->wp_idx = 0;
         u->path_pending = true;
         u->path_truncated = false;
         u->stuck_timer = 0.0f;
@@ -290,18 +292,7 @@ void units_order_all_cross_map(unit_world_t* w, const map_t* m, astar_ctx_t* ast
 }
 
 static bool segment_passable(const map_t* m, float x0, float y0, float x1, float y1) {
-    float dx = x1 - x0;
-    float dy = y1 - y0;
-    float dist = sqrtf(dx * dx + dy * dy);
-    int steps = (int)ceilf(dist * 2.5f);
-    if (steps < 1) steps = 1;
-    for (int s = 0; s <= steps; s++) {
-        float t = (float)s / (float)steps;
-        int tx = (int)floorf(x0 + dx * t);
-        int ty = (int)floorf(y0 + dy * t);
-        if (!map_is_passable(m, tx, ty)) return false;
-    }
-    return true;
+    return astar_segment_clear(m, x0, y0, x1, y1);
 }
 
 static bool unit_remaining_path_blocked(const map_t* m, const unit_t* u) {
@@ -450,6 +441,9 @@ static void process_path_queue(unit_world_t* w, const map_t* m, astar_ctx_t* ast
 
         u->wp_count = r.count;
         u->wp_idx = 0;
+        if (u->state == UNIT_STATE_IDLE) {
+            u->state = UNIT_STATE_MOVING;
+        }
         // Skip redundant start-tile center if unit is already in/near that tile
         if (u->wp_count >= 2) {
             float dx = u->wps[0].x - u->x;
@@ -475,9 +469,35 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
 
         if (!u->path_pending && u->map_gen_seen != m->generation) {
             u->map_gen_seen = m->generation;
-            if (unit_remaining_path_blocked(m, u)) {
+            bool need_repath = unit_remaining_path_blocked(m, u);
+            if (u->state == UNIT_STATE_ROUTED) {
+                // Verify target is still a friendly/neutral depot; otherwise retarget
+                bool depot_still_valid = false;
+                for (int d = 0; d < m->depot_count; d++) {
+                    uint8_t df = m->depots[d].faction;
+                    if (m->depots[d].tx == u->goal_tx && m->depots[d].ty == u->goal_ty &&
+                        (df == u->faction || df == (uint8_t)DEPOT_FACTION_NEUTRAL)) {
+                        depot_still_valid = true;
+                        break;
+                    }
+                }
+                if (!depot_still_valid || need_repath) {
+                    int dtx = u->goal_tx, dty = u->goal_ty;
+                    if (map_find_nearest_depot(m, u->x, u->y, u->faction, &dtx, &dty)) {
+                        u->goal_tx = (int16_t)dtx;
+                        u->goal_ty = (int16_t)dty;
+                        u->goal_ox = 0.5f;
+                        u->goal_oy = 0.5f;
+                        u->path_pending = true;
+                        path_queue_enqueue(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, true);
+                    } else {
+                        u->wp_count = 0;
+                        u->wp_idx = 0;
+                    }
+                }
+            } else if (need_repath) {
                 u->path_pending = true;
-                path_queue_enqueue(q, (uint16_t)i, u->goal_tx, u->goal_ty, u->goal_ox, u->goal_oy, u->state == UNIT_STATE_ROUTED);
+                path_queue_enqueue(q, (uint16_t)i, u->goal_tx, u->goal_ty, u->goal_ox, u->goal_oy, false);
             }
         }
         if (u->path_truncated && !u->path_pending && u->wp_count > 0 && (u->wp_count - u->wp_idx) <= 4) {
@@ -489,13 +509,18 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
     // 2. Process budgeted A* requests
     process_path_queue(w, m, astar, q);
 
-    // 3. Rebuild zero-allocation uniform spatial hash (1 cell per tile)
+    // 3. Rebuild zero-allocation uniform spatial hash (1 cell per tile) + active supply truck list
     int n_cells = m->w * m->h;
     memset(w->cell_head, 0xFF, (size_t)n_cells * sizeof(int32_t));
+    uint16_t supply_trucks[MAX_UNITS];
+    int supply_truck_count = 0;
     for (int i = 0; i < MAX_UNITS; i++) {
         w->unit_next[i] = -1;
         unit_t* u = &w->units[i];
         if (!u->active) continue;
+        if (u->kind == UNIT_SUPPLY) {
+            supply_trucks[supply_truck_count++] = (uint16_t)i;
+        }
         int tx = (int)floorf(u->x);
         int ty = (int)floorf(u->y);
         if (tx < 0) tx = 0;
@@ -562,7 +587,38 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
             }
         }
 
-        // Scan 3x3 (expanded to +/-2 for supply radius 2.5) spatial neighborhood
+        // Exact-radius (2.5 tiles) friendly mobile supply truck resupply across all cell boundaries
+        if (u->kind != UNIT_SUPPLY && (u->supply < u->supply_max || u->ammo < u->ammo_max)) {
+            for (int ti = 0; ti < supply_truck_count; ti++) {
+                unit_t* o = &w->units[supply_trucks[ti]];
+                if (o->faction != u->faction) continue;
+                float dx = u->x - o->x;
+                float dy = u->y - o->y;
+                if (dx * dx + dy * dy > 6.25f) continue;
+                if (u->supply < u->supply_max && o->cargo_supply > 0.0f) {
+                    float need = u->supply_max - u->supply;
+                    float xfer = 15.0f * dt;
+                    if (xfer > need) xfer = need;
+                    if (xfer > o->cargo_supply) xfer = o->cargo_supply;
+                    u->supply += xfer;
+                    o->cargo_supply -= xfer;
+                }
+                if (u->ammo < u->ammo_max && o->cargo_ammo > 0u) {
+                    u->ammo_accum += 8.0f * dt;
+                    if (u->ammo_accum >= 1.0f) {
+                        uint16_t want = (uint16_t)u->ammo_accum;
+                        uint16_t room = (uint16_t)(u->ammo_max - u->ammo);
+                        if (want > room) want = room;
+                        if (want > o->cargo_ammo) want = o->cargo_ammo;
+                        u->ammo_accum -= (float)want;
+                        u->ammo = (uint16_t)(u->ammo + want);
+                        o->cargo_ammo = (uint16_t)(o->cargo_ammo - want);
+                    }
+                }
+            }
+        }
+
+        // Scan +/-2 spatial neighborhood for morale aura (radius 2.0) and pairwise separation
         float sep_x = 0.0f, sep_y = 0.0f;
         int nearby_healthy_allies = 0;
         int nearby_settled_blockers = 0;
@@ -589,30 +645,6 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
                     if (o->faction == u->faction && d2 <= 4.0f) {
                         if (o->state != UNIT_STATE_ROUTED && unit_injury_level(o) != INJURY_HEAVY) {
                             nearby_healthy_allies++;
-                        }
-                    }
-
-                    // Friendly mobile supply truck resupply (radius 2.5)
-                    if (o->kind == UNIT_SUPPLY && o->faction == u->faction && u->kind != UNIT_SUPPLY && d2 <= 6.25f) {
-                        if (u->supply < u->supply_max && o->cargo_supply > 0.0f) {
-                            float need = u->supply_max - u->supply;
-                            float xfer = 15.0f * dt;
-                            if (xfer > need) xfer = need;
-                            if (xfer > o->cargo_supply) xfer = o->cargo_supply;
-                            u->supply += xfer;
-                            o->cargo_supply -= xfer;
-                        }
-                        if (u->ammo < u->ammo_max && o->cargo_ammo > 0u) {
-                            u->ammo_accum += 8.0f * dt;
-                            if (u->ammo_accum >= 1.0f) {
-                                uint16_t want = (uint16_t)u->ammo_accum;
-                                uint16_t room = (uint16_t)(u->ammo_max - u->ammo);
-                                if (want > room) want = room;
-                                if (want > o->cargo_ammo) want = o->cargo_ammo;
-                                u->ammo_accum -= (float)want;
-                                u->ammo = (uint16_t)(u->ammo + want);
-                                o->cargo_ammo = (uint16_t)(o->cargo_ammo - want);
-                            }
                         }
                     }
 
@@ -668,7 +700,9 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
             u->state = UNIT_STATE_ROUTED;
             u->wp_count = 0;
             u->wp_idx = 0;
+            u->path_pending = false;
             u->path_truncated = false;
+            path_queue_cancel_unit(q, (uint16_t)i);
             int dtx = tx, dty = ty;
             if (map_find_nearest_depot(m, u->x, u->y, u->faction, &dtx, &dty)) {
                 u->goal_tx = (int16_t)dtx;
@@ -714,7 +748,7 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
                 }
             }
 
-            if (is_final && dist < 0.14f) {
+            if (is_final && dist < 0.14f && !u->path_pending) {
                 if (u->state == UNIT_STATE_MOVING) {
                     u->state = UNIT_STATE_IDLE;
                 }
@@ -731,7 +765,7 @@ void units_tick(unit_world_t* w, const map_t* m, astar_ctx_t* astar, path_queue_
                 des_vy = (dy / dist) * sp;
 
                 // Prevent endless jittering against settled allies near final destination
-                if (is_final && dist < 1.5f && nearby_settled_blockers > 0) {
+                if (is_final && dist < 1.5f && nearby_settled_blockers > 0 && !u->path_pending) {
                     float cur_sp = sqrtf(u->vx * u->vx + u->vy * u->vy);
                     if (cur_sp < eff_speed * 0.25f) {
                         u->stuck_timer += dt;

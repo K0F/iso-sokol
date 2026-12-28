@@ -30,12 +30,13 @@ static inline uint32_t astar_next_bfs_gen(astar_ctx_t* ctx) {
     return ctx->bfs_gen;
 }
 
+// Scaled x100 for exact integer arithmetic without diagonal truncation loss
 static inline uint32_t astar_heuristic(int ax, int ay, int bx, int by) {
     uint32_t dx = (uint32_t)abs(bx - ax);
     uint32_t dy = (uint32_t)abs(by - ay);
     uint32_t mn = (dx < dy) ? dx : dy;
     uint32_t mx = (dx > dy) ? dx : dy;
-    return (ASTAR_MIN_TERRAIN_COST * (100u * mx + 41u * mn)) / 100u;
+    return ASTAR_MIN_TERRAIN_COST * (100u * mx + 41u * mn);
 }
 
 static inline bool heap_less(const astar_heap_node_t* a, const astar_heap_node_t* b) {
@@ -111,8 +112,55 @@ bool astar_find_nearest_passable(const map_t* m, int tx, int ty, int max_radius,
     return false;
 }
 
+// Exact 2D supercover Amanatides-Woo DDA passability check between arbitrary world coords.
+bool astar_segment_clear(const map_t* m, float x0, float y0, float x1, float y1) {
+    int x = (int)floorf(x0);
+    int y = (int)floorf(y0);
+    int bx = (int)floorf(x1);
+    int by = (int)floorf(y1);
+    if (!map_is_passable(m, x, y) || !map_is_passable(m, bx, by)) return false;
+    if (x == bx && y == by) return true;
+
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    int step_x = (dx > 0.0f) ? 1 : ((dx < 0.0f) ? -1 : 0);
+    int step_y = (dy > 0.0f) ? 1 : ((dy < 0.0f) ? -1 : 0);
+
+    float t_delta_x = (step_x != 0) ? fabsf(1.0f / dx) : 1e30f;
+    float t_delta_y = (step_y != 0) ? fabsf(1.0f / dy) : 1e30f;
+
+    float next_x = (step_x > 0) ? ((float)(x + 1) - x0) : (x0 - (float)x);
+    float next_y = (step_y > 0) ? ((float)(y + 1) - y0) : (y0 - (float)y);
+    float t_max_x = (step_x != 0) ? (next_x * t_delta_x) : 1e30f;
+    float t_max_y = (step_y != 0) ? (next_y * t_delta_y) : 1e30f;
+
+    int max_steps = abs(bx - x) + abs(by - y) + 4;
+    for (int iter = 0; iter < max_steps; iter++) {
+        if (x == bx && y == by) return true;
+        float diff = t_max_x - t_max_y;
+        if (fabsf(diff) < 1e-4f) {
+            if (!map_is_passable(m, x + step_x, y) || !map_is_passable(m, x, y + step_y)) {
+                return false;
+            }
+            x += step_x;
+            y += step_y;
+            t_max_x += t_delta_x;
+            t_max_y += t_delta_y;
+        } else if (t_max_x < t_max_y) {
+            x += step_x;
+            t_max_x += t_delta_x;
+        } else {
+            y += step_y;
+            t_max_y += t_delta_y;
+        }
+        if (!map_is_passable(m, x, y)) return false;
+    }
+    return false;
+}
+
 // 2D Amanatides-Woo DDA with strict supercover corner passability and weighted terrain cost integral.
-static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, uint32_t max_allowed_cost) {
+// max_allowed_cost_x100 is in the same x100 units as ctx->g_score.
+static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, uint32_t max_allowed_cost_x100) {
     if (ax == bx && ay == by) return true;
     float x0 = (float)ax + 0.5f;
     float y0 = (float)ay + 0.5f;
@@ -134,7 +182,7 @@ static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, u
 
     float t = 0.0f;
     float accum_cost = 0.0f;
-    const float limit = (float)max_allowed_cost * 1.005f + 0.5f;
+    const float limit = ((float)max_allowed_cost_x100 * 0.01f) * 1.005f + 0.5f;
     int max_steps = abs(bx - ax) + abs(by - ay) + 4;
 
     for (int iter = 0; iter < max_steps; iter++) {
@@ -277,7 +325,7 @@ astar_result_t astar_find_path(
                 }
             }
 
-            uint32_t step = ((diag ? 141u : 100u) * ncost) / 100u;
+            uint32_t step = (diag ? 141u : 100u) * ncost;
             uint32_t ng = cg + step;
 
             if (ctx->stamp[nc] != gen) {
@@ -312,7 +360,7 @@ astar_result_t astar_find_path(
     }
 
     int end_cell = found ? goal_cell : best_cell;
-    res.total_cost = ctx->g_score[end_cell];
+    res.total_cost = ctx->g_score[end_cell] / 100u;
     res.resolved_gx = (int16_t)(end_cell % w);
     res.resolved_gy = (int16_t)(end_cell / w);
 

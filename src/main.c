@@ -334,11 +334,7 @@ static void paint_elev_at_screen(float sx, float sy, int delta) {
     if (tx == g_app->last_elev_tx && ty == g_app->last_elev_ty) return;
     g_app->last_elev_tx = tx;
     g_app->last_elev_ty = ty;
-    int cur = (int)map_get_height(&g_app->map, tx, ty);
-    int nxt = cur + delta;
-    if (nxt < 0) nxt = 0;
-    if (nxt > (int)MAP_MAX_HEIGHT) nxt = (int)MAP_MAX_HEIGHT;
-    map_set_height(&g_app->map, tx, ty, (uint8_t)nxt);
+    map_sculpt_height(&g_app->map, tx, ty, (delta > 0) ? 0.65f : -0.65f);
 }
 
 static void init(void) {
@@ -501,6 +497,9 @@ static void frame(void) {
         }
     }
 
+    if (g_app->map.light_generation != g_app->map.generation) {
+        map_recompute_shadows(&g_app->map);
+    }
     render_frame(&g_app->render, &g_app->map, &g_app->world, &g_app->queue, &g_app->atlas, &g_app->view);
 
     g_app->rendered_frames++;

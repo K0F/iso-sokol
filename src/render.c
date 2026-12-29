@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "sokol_app.h"
@@ -11,6 +12,7 @@
 
 #include "iso.h"
 #include "sprite.glsl.h"
+#include "terrain.glsl.h"
 
 #define PI_F 3.14159265358979323846f
 #define TWO_PI_F 6.28318530717958647692f
@@ -19,18 +21,10 @@ static inline uint32_t abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
 }
 
-static inline uint32_t apply_elev_shade(uint32_t col, uint8_t h) {
-    static const float k_mult[4] = { 0.93f, 1.00f, 1.08f, 1.16f };
-    float mult = k_mult[(h <= 3u) ? h : 3u];
-    if (fabsf(mult - 1.0f) < 1e-3f) return col;
-    int r = (int)((float)(col & 0xFFu) * mult);
-    int g = (int)((float)((col >> 8) & 0xFFu) * mult);
-    int b = (int)((float)((col >> 16) & 0xFFu) * mult);
-    uint8_t a = (uint8_t)((col >> 24) & 0xFFu);
-    if (r > 255) r = 255;
-    if (g > 255) g = 255;
-    if (b > 255) b = 255;
-    return abgr((uint8_t)r, (uint8_t)g, (uint8_t)b, a);
+static inline uint8_t clamp_u8_f(float v) {
+    if (v <= 0.0f) return 0u;
+    if (v >= 255.0f) return 255u;
+    return (uint8_t)(v + 0.5f);
 }
 
 static inline uint32_t apply_frost_tint(uint32_t col, float freeze) {
@@ -190,6 +184,22 @@ void render_init(render_state_t* r, const atlas_t* atlas) {
         },
         .label = "sprite-inst-vb"
     });
+    r->terrain_vb = sg_make_buffer(&(sg_buffer_desc){
+        .size = RENDER_MAX_TERRAIN_VERTS * sizeof(terrain_vtx_t),
+        .usage = {
+            .vertex_buffer = true,
+            .write_transient = true
+        },
+        .label = "terrain-mesh-vb"
+    });
+    r->terrain_ib = sg_make_buffer(&(sg_buffer_desc){
+        .size = RENDER_MAX_TERRAIN_INDICES * sizeof(uint32_t),
+        .usage = {
+            .index_buffer = true,
+            .write_transient = true
+        },
+        .label = "terrain-mesh-ib"
+    });
 
     r->atlas_img = sg_make_image(&(sg_image_desc){
         .width = ATLAS_W,
@@ -261,6 +271,35 @@ void render_init(render_state_t* r, const atlas_t* atlas) {
         .label = "sprite-instanced-pip"
     });
 
+    sg_shader tshd = sg_make_shader(terrain_terrain_shader_desc(sg_query_backend()));
+    r->terrain_pip = sg_make_pipeline(&(sg_pipeline_desc){
+        .shader = tshd,
+        .index_type = SG_INDEXTYPE_UINT32,
+        .layout = {
+            .buffers = {
+                [0] = { .stride = (int)sizeof(terrain_vtx_t) }
+            },
+            .attrs = {
+                [ATTR_terrain_terrain_pos] = {
+                    .buffer_index = 0,
+                    .offset = (int)offsetof(terrain_vtx_t, x),
+                    .format = SG_VERTEXFORMAT_FLOAT2
+                },
+                [ATTR_terrain_terrain_uv] = {
+                    .buffer_index = 0,
+                    .offset = (int)offsetof(terrain_vtx_t, u),
+                    .format = SG_VERTEXFORMAT_FLOAT2
+                },
+                [ATTR_terrain_terrain_color] = {
+                    .buffer_index = 0,
+                    .offset = (int)offsetof(terrain_vtx_t, color),
+                    .format = SG_VERTEXFORMAT_UBYTE4N
+                }
+            }
+        },
+        .label = "terrain-mesh-pip"
+    });
+
     // Somber overcast slate background (#16191d)
     r->pass_action = (sg_pass_action){
         .colors[0] = {
@@ -286,10 +325,13 @@ void render_init(render_state_t* r, const atlas_t* atlas) {
 
 void render_shutdown(render_state_t* r) {
     sgl_shutdown();
+    sg_destroy_pipeline(r->terrain_pip);
     sg_destroy_pipeline(r->pip);
     sg_destroy_sampler(r->atlas_smp);
     sg_destroy_view(r->atlas_view);
     sg_destroy_image(r->atlas_img);
+    sg_destroy_buffer(r->terrain_ib);
+    sg_destroy_buffer(r->terrain_vb);
     sg_destroy_buffer(r->inst_vb);
     sg_destroy_buffer(r->quad_ib);
     sg_destroy_buffer(r->quad_vb);
@@ -324,17 +366,50 @@ static uint32_t track_terrain_tint(uint8_t terrain, uint8_t is_supply_truck) {
     }
 }
 
-static sprite_id_t flat_tile_sprite(const map_t* m, int tx, int ty, uint32_t* out_tint) {
+static bool render_tile_touches_water_orth(const map_t* m, int tx, int ty) {
+    static const int dx[4] = { 1, -1, 0, 0 };
+    static const int dy[4] = { 0, 0, 1, -1 };
+    for (int k = 0; k < 4; k++) {
+        int nx = tx + dx[k], ny = ty + dy[k];
+        if (map_in_bounds(m, nx, ny) && m->terrain[ny * m->w + nx] == TERRAIN_WATER) return true;
+    }
+    return false;
+}
+
+static sprite_id_t mesh_tile_sprite(const map_t* m, int tx, int ty, const float ch[4], uint32_t* out_tint) {
     uint32_t tint = abgr(236, 238, 242, 255); /* subtle cool somber wash */
     int idx = ty * m->w + tx;
     terrain_t t = (terrain_t)m->terrain[idx];
     uint8_t var = m->variant[idx];
-    sprite_id_t sid = SPR_TILE_GRASS0;
+    sprite_id_t sid = SPR_MESH_GRASS0;
+
+    float min_c = ch[0], max_c = ch[0];
+    for (int k = 1; k < 4; k++) {
+        if (ch[k] < min_c) min_c = ch[k];
+        if (ch[k] > max_c) max_c = ch[k];
+    }
+    float span_c = max_c - min_c;
+    bool steep_natural = (span_c > 1.15f) && (t == TERRAIN_GRASS || t == TERRAIN_SAND || t == TERRAIN_MUD);
+
+    if (steep_natural) {
+        sid = (max_c >= 4.2f || (var & 3u) == 0u) ? SPR_MESH_SLOPE_ROCK : SPR_MESH_SLOPE_EARTH;
+        *out_tint = tint;
+        return sid;
+    }
 
     switch (t) {
         case TERRAIN_ROAD: {
-            static const sprite_id_t k_road[4] = { SPR_TILE_ROAD0, SPR_TILE_ROAD1, SPR_TILE_ROAD2, SPR_TILE_ROAD3 };
-            sid = k_road[var & 3u];
+            if (render_tile_touches_water_orth(m, tx, ty)) {
+                sid = SPR_MESH_ROAD3;
+            } else {
+                int rnb = 0;
+                if (map_in_bounds(m, tx - 1, ty) && m->terrain[ty * m->w + (tx - 1)] == TERRAIN_ROAD) rnb++;
+                if (map_in_bounds(m, tx + 1, ty) && m->terrain[ty * m->w + (tx + 1)] == TERRAIN_ROAD) rnb++;
+                if (map_in_bounds(m, tx, ty - 1) && m->terrain[(ty - 1) * m->w + tx] == TERRAIN_ROAD) rnb++;
+                if (map_in_bounds(m, tx, ty + 1) && m->terrain[(ty + 1) * m->w + tx] == TERRAIN_ROAD) rnb++;
+                if (rnb <= 2) sid = SPR_MESH_ROAD2; /* narrow rural dirt/gravel track */
+                else sid = (var & 1u) ? SPR_MESH_ROAD1 : SPR_MESH_ROAD0; /* paved avenue/cobbles */
+            }
             break;
         }
         case TERRAIN_DEPOT:
@@ -345,40 +420,40 @@ static sprite_id_t flat_tile_sprite(const map_t* m, int tx, int ty, uint32_t* ou
                     break;
                 }
             }
-            sid = SPR_TILE_DEPOT;
+            sid = SPR_MESH_DEPOT;
             break;
         case TERRAIN_GRASS:
         case TERRAIN_ROCK: {
-            static const sprite_id_t k_grass[4] = { SPR_TILE_GRASS0, SPR_TILE_GRASS1, SPR_TILE_GRASS2, SPR_TILE_GRASS3 };
-            sid = k_grass[var & 3u];
+            static const sprite_id_t k_grass[4] = { SPR_MESH_GRASS0, SPR_MESH_GRASS1, SPR_MESH_GRASS2, SPR_MESH_GRASS3 };
+            sid = (t == TERRAIN_ROCK) ? SPR_MESH_SLOPE_ROCK : k_grass[var & 3u];
             break;
         }
         case TERRAIN_SAND: {
-            static const sprite_id_t k_sand[3] = { SPR_TILE_SAND, SPR_TILE_SAND1, SPR_TILE_SAND2 };
+            static const sprite_id_t k_sand[3] = { SPR_MESH_SAND0, SPR_MESH_SAND1, SPR_MESH_SAND2 };
             sid = k_sand[var % 3u];
             break;
         }
         case TERRAIN_MUD: {
-            static const sprite_id_t k_mud[3] = { SPR_TILE_MUD, SPR_TILE_MUD1, SPR_TILE_MUD2 };
+            static const sprite_id_t k_mud[3] = { SPR_MESH_MUD0, SPR_MESH_MUD1, SPR_MESH_MUD2 };
             sid = k_mud[var % 3u];
             break;
         }
         case TERRAIN_WATER:
             if (map_is_river_frozen(m) && m->ice_broken[idx] == 0u) {
-                sid = (var & 1u) ? SPR_TILE_ICE1 : SPR_TILE_ICE;
+                sid = (var & 1u) ? SPR_MESH_ICE1 : SPR_MESH_ICE0;
                 *out_tint = abgr(240, 246, 255, 255);
                 return sid;
             }
-            sid = (var & 1u) ? SPR_TILE_WATER1 : SPR_TILE_WATER;
+            sid = (var & 1u) ? SPR_MESH_WATER1 : SPR_MESH_WATER0;
             *out_tint = abgr(225, 232, 240, 255);
             return sid;
         case TERRAIN_FOREST: {
-            static const sprite_id_t k_ff[3] = { SPR_TILE_FOREST_FLOOR, SPR_TILE_FOREST_FLOOR1, SPR_TILE_FOREST_FLOOR2 };
+            static const sprite_id_t k_ff[3] = { SPR_MESH_FOREST0, SPR_MESH_FOREST1, SPR_MESH_FOREST2 };
             sid = k_ff[var % 3u];
             break;
         }
         case TERRAIN_RUBBLE: {
-            static const sprite_id_t k_rub[3] = { SPR_TILE_RUBBLE, SPR_TILE_RUBBLE1, SPR_TILE_RUBBLE2 };
+            static const sprite_id_t k_rub[3] = { SPR_MESH_RUBBLE0, SPR_MESH_RUBBLE1, SPR_MESH_RUBBLE2 };
             sid = k_rub[var % 3u];
             break;
         }
@@ -389,19 +464,199 @@ static sprite_id_t flat_tile_sprite(const map_t* m, int tx, int ty, uint32_t* ou
             bool nb_e = map_in_bounds(m, tx + 1, ty) && m->terrain[ty * m->w + (tx + 1)] == TERRAIN_TRENCH;
             bool ns = nb_n || nb_s;
             bool ew = nb_w || nb_e;
-            if (ns && ew) sid = SPR_TILE_TRENCH_HUB;
-            else if (ns)  sid = SPR_TILE_TRENCH_NS;
-            else if (ew)  sid = SPR_TILE_TRENCH_EW;
-            else          sid = SPR_TILE_TRENCH;
+            if (ns && ew) sid = SPR_MESH_TRENCH_HUB;
+            else if (ns)  sid = SPR_MESH_TRENCH_NS;
+            else if (ew)  sid = SPR_MESH_TRENCH_EW;
+            else          sid = SPR_MESH_TRENCH_PIT;
             break;
         }
         default:
-            sid = SPR_TILE_GRASS0;
+            sid = SPR_MESH_GRASS0;
             break;
     }
 
-    *out_tint = apply_frost_tint(apply_elev_shade(tint, m->height[idx]), m->freeze_level);
+    *out_tint = tint;
     return sid;
+}
+
+static void terrain_biome_tint(terrain_t t, float* r, float* g, float* b) {
+    switch (t) {
+        case TERRAIN_GRASS:  *r = 0.96f; *g = 1.02f; *b = 0.92f; break;
+        case TERRAIN_SAND:   *r = 1.08f; *g = 1.03f; *b = 0.92f; break;
+        case TERRAIN_MUD:    *r = 0.90f; *g = 0.85f; *b = 0.80f; break;
+        case TERRAIN_FOREST: *r = 0.84f; *g = 0.90f; *b = 0.82f; break;
+        default:             *r = 1.00f; *g = 1.00f; *b = 1.00f; break;
+    }
+}
+
+static uint32_t compute_vertex_lit_color(
+    const map_t* m, const unit_world_t* w,
+    int vx, int vy, float vh_here, terrain_t tile_t, uint32_t base_tint,
+    uint8_t tile_fog, float anim_time, bool is_liquid_water)
+{
+    int vw = m->w + 1;
+    int vxm = (vx > 0) ? vx - 1 : vx;
+    int vxp = (vx < m->w) ? vx + 1 : vx;
+    int vym = (vy > 0) ? vy - 1 : vy;
+    int vyp = (vy < m->h) ? vy + 1 : vy;
+
+    float base_r = (float)(base_tint & 0xFFu);
+    float base_g = (float)((base_tint >> 8) & 0xFFu);
+    float base_b = (float)((base_tint >> 16) & 0xFFu);
+
+    // 1. Directional 3D hillshading from true screen-WNW sun L = normalize(-0.74, +0.28, 0.61)
+    float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+    if (!is_liquid_water) {
+        float dx_span = (float)((vxp > vxm) ? (vxp - vxm) : 1);
+        float dy_span = (float)((vyp > vym) ? (vyp - vym) : 1);
+        float dhdx = (m->vheight[vy * vw + vxp] - m->vheight[vy * vw + vxm]) / dx_span;
+        float dhdy = (m->vheight[vyp * vw + vx] - m->vheight[vym * vw + vx]) / dy_span;
+        float nx = -dhdx * 1.28f;
+        float ny = -dhdy * 1.28f;
+        float nz = 1.0f;
+        float inv_n = 1.0f / sqrtf(nx * nx + ny * ny + nz * nz);
+        nx *= inv_n; ny *= inv_n; nz *= inv_n;
+
+        const float lx = -0.7410f, ly = 0.2804f, lz = 0.6108f;
+        float ndotl = nx * lx + ny * ly + nz * lz;
+        float sdiff = ndotl - lz;
+        lr = 1.0f + sdiff * 0.92f;
+        lg = 1.0f + sdiff * 0.80f;
+        lb = 1.0f + sdiff * 0.56f;
+
+        // Concavity valley ambient occlusion + atmospheric elevation lift
+        float nb_avg = 0.25f * (
+            m->vheight[vy * vw + vxm] + m->vheight[vy * vw + vxp] +
+            m->vheight[vym * vw + vx] + m->vheight[vyp * vw + vx]
+        );
+        float conc = vh_here - nb_avg;
+        float ao = 1.0f + ((conc < -0.7f) ? -0.14f : ((conc > 0.6f) ? 0.10f : conc * 0.18f));
+        float elev_l = 0.88f + (vh_here / (float)MAP_MAX_HEIGHT) * 0.24f;
+        lr *= ao * elev_l;
+        lg *= ao * elev_l;
+        lb *= ao * elev_l;
+    }
+
+    // 2. Precomputed raymarched cast hill shadow (cool overcast slate shadow)
+    float vsh = m->vshadow[vy * vw + vx];
+    lr *= vsh;
+    lg *= (0.98f * vsh + 0.02f);
+    lb *= (0.90f * vsh + 0.10f);
+
+    // 3. Soft building/tree ground contact shadows + natural biome edge blend + shoreline depth
+    int cx[4] = { vx - 1, vx, vx, vx - 1 };
+    int cy[4] = { vy - 1, vy - 1, vy, vy };
+    float contact = 1.0f;
+    float br_sum = 0.0f, bg_sum = 0.0f, bb_sum = 0.0f;
+    int bio_cnt = 0;
+    bool water_near_land = false;
+    uint8_t vfog = tile_fog;
+
+    for (int k = 0; k < 4; k++) {
+        if (!map_in_bounds(m, cx[k], cy[k])) continue;
+        int nidx = cy[k] * m->w + cx[k];
+        terrain_t nt = (terrain_t)m->terrain[nidx];
+        if (is_liquid_water && nt != TERRAIN_WATER) water_near_land = true;
+
+        // Building/tree shadow strongest when caster sits world-west (cx==vx-1, cy==vy => screen-WNW)
+        bool sunward = (k == 3);
+        if (m->bldg_at[nidx] >= 0) {
+            contact -= sunward ? 0.16f : 0.07f;
+        } else if (map_tile_has_standing_tree(m, cx[k], cy[k])) {
+            contact -= sunward ? 0.10f : 0.04f;
+        }
+
+        if (!is_liquid_water && (tile_t == TERRAIN_GRASS || tile_t == TERRAIN_SAND ||
+                                 tile_t == TERRAIN_MUD || tile_t == TERRAIN_FOREST)) {
+            if (nt == TERRAIN_GRASS || nt == TERRAIN_SAND || nt == TERRAIN_MUD || nt == TERRAIN_FOREST) {
+                float tr, tg, tb;
+                terrain_biome_tint(nt, &tr, &tg, &tb);
+                br_sum += tr; bg_sum += tg; bb_sum += tb;
+                bio_cnt++;
+            }
+        }
+
+        // Smooth FOW transition ONLY between EXPLORED and VISIBLE (never reveal UNEXPLORED!)
+        if (tile_fog != FOG_UNEXPLORED) {
+            uint8_t nf = units_tile_fog(w, 0u, cx[k], cy[k]);
+            if (nf > vfog) vfog = nf;
+        }
+    }
+    if (contact < 0.78f) contact = 0.78f;
+    lr *= contact; lg *= contact; lb *= contact;
+
+    if (bio_cnt > 0) {
+        float sr, sg, sb;
+        terrain_biome_tint(tile_t, &sr, &sg, &sb);
+        float avg_r = br_sum / (float)bio_cnt;
+        float avg_g = bg_sum / (float)bio_cnt;
+        float avg_b = bb_sum / (float)bio_cnt;
+        lr *= (1.0f + (avg_r - sr) * 0.45f);
+        lg *= (1.0f + (avg_g - sg) * 0.45f);
+        lb *= (1.0f + (avg_b - sb) * 0.45f);
+    }
+
+    if (is_liquid_water) {
+        float shim = sinf(anim_time * 2.2f + (float)vx * 0.9f - (float)vy * 0.7f) * 0.045f;
+        float shore = water_near_land ? 1.12f : 0.92f;
+        lr *= shore + shim;
+        lg *= shore + shim * 1.1f;
+        lb *= (water_near_land ? 1.08f : 0.96f) + shim * 1.2f;
+    }
+
+    if (lr < 0.36f) lr = 0.36f;
+    if (lr > 1.38f) lr = 1.38f;
+    if (lg < 0.36f) lg = 0.36f;
+    if (lg > 1.34f) lg = 1.34f;
+    if (lb < 0.40f) lb = 0.40f;
+    if (lb > 1.28f) lb = 1.28f;
+
+    uint32_t col = abgr(clamp_u8_f(base_r * lr), clamp_u8_f(base_g * lg), clamp_u8_f(base_b * lb), 255u);
+    if (!is_liquid_water) {
+        col = apply_frost_tint(col, m->freeze_level);
+    }
+    return apply_fow_shade(col, vfog);
+}
+
+static uint32_t blend_four_colors(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3) {
+    uint32_t r = ((c0 & 0xFFu) + (c1 & 0xFFu) + (c2 & 0xFFu) + (c3 & 0xFFu)) >> 2;
+    uint32_t g = (((c0 >> 8) & 0xFFu) + ((c1 >> 8) & 0xFFu) + ((c2 >> 8) & 0xFFu) + ((c3 >> 8) & 0xFFu)) >> 2;
+    uint32_t b = (((c0 >> 16) & 0xFFu) + ((c1 >> 16) & 0xFFu) + ((c2 >> 16) & 0xFFu) + ((c3 >> 16) & 0xFFu)) >> 2;
+    return abgr((uint8_t)r, (uint8_t)g, (uint8_t)b, 255u);
+}
+
+static void push_cliff_quad(
+    render_state_t* r, const atlas_t* atlas, sprite_id_t sid,
+    iso_vec2_t top0, iso_vec2_t top1, iso_vec2_t bot1, iso_vec2_t bot0,
+    uint32_t c_top0, uint32_t c_top1, uint32_t c_bot1, uint32_t c_bot0)
+{
+    if (r->terrain_vert_count + 4 > RENDER_MAX_TERRAIN_VERTS ||
+        r->terrain_idx_count + 6 > RENDER_MAX_TERRAIN_INDICES) return;
+    const sprite_rect_t* sr = &atlas->rects[sid];
+    const float hu = 0.5f / (float)ATLAS_W;
+    const float hv = 0.5f / (float)ATLAS_H;
+    float u0 = sr->u0 + hu, u1 = sr->u1 - hu;
+    float v0 = sr->v0 + hv, v1 = sr->v1 - hv;
+
+    uint32_t base = (uint32_t)r->terrain_vert_count;
+    r->terrain_verts[base + 0] = (terrain_vtx_t){ top0.x, top0.y, u0, v0, c_top0 };
+    r->terrain_verts[base + 1] = (terrain_vtx_t){ top1.x, top1.y, u1, v0, c_top1 };
+    r->terrain_verts[base + 2] = (terrain_vtx_t){ bot1.x, bot1.y, u1, v1, c_bot1 };
+    r->terrain_verts[base + 3] = (terrain_vtx_t){ bot0.x, bot0.y, u0, v1, c_bot0 };
+    r->terrain_vert_count += 4;
+
+    uint32_t* idx = &r->terrain_indices[r->terrain_idx_count];
+    idx[0] = base + 0; idx[1] = base + 1; idx[2] = base + 2;
+    idx[3] = base + 0; idx[4] = base + 2; idx[5] = base + 3;
+    r->terrain_idx_count += 6;
+}
+
+static uint32_t scale_rgb_tint(uint32_t col, float mr, float mg, float mb) {
+    float r = (float)(col & 0xFFu) * mr;
+    float g = (float)((col >> 8) & 0xFFu) * mg;
+    float b = (float)((col >> 16) & 0xFFu) * mb;
+    uint8_t a = (uint8_t)((col >> 24) & 0xFFu);
+    return abgr(clamp_u8_f(r), clamp_u8_f(g), clamp_u8_f(b), a);
 }
 
 static sprite_id_t building_sprite_id(const building_t* b) {
@@ -439,6 +694,12 @@ static sprite_id_t prop_sprite_id(uint8_t prop, uint8_t var) {
         case PROP_CRATER:       return (var & 1u) ? SPR_PROP_CRATER1 : SPR_PROP_CRATER0;
         case PROP_REEDS:        return SPR_PROP_REEDS;
         case PROP_POLE:         return SPR_PROP_POLE;
+        case PROP_BOULDER:      return (var & 1u) ? SPR_PROP_BOULDER1 : SPR_PROP_BOULDER0;
+        case PROP_LOG:          return (var & 1u) ? SPR_PROP_LOG1 : SPR_PROP_LOG0;
+        case PROP_TALL_GRASS:   return (var & 1u) ? SPR_PROP_TALL_GRASS1 : SPR_PROP_TALL_GRASS0;
+        case PROP_HAYSTACK:     return SPR_PROP_HAYSTACK;
+        case PROP_STONE_WALL:   return SPR_PROP_STONE_WALL;
+        case PROP_BRIDGE_POST:  return SPR_PROP_BRIDGE_POST;
         default:                return SPR_WHITE_PX;
     }
 }
@@ -490,16 +751,17 @@ static void draw_overlays(
     sgl_matrix_mode_modelview();
     sgl_load_identity();
 
-    // 1. Optional isometric elevated tile grid [G]
+    // 1. Optional isometric smooth-terrain-conforming tile grid [G]
     if (view->show_grid) {
         sgl_begin_lines();
         sgl_c4b(255, 255, 255, 28);
         for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
             for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
-                float eh = (float)map_get_height(m, tx, ty);
-                iso_vec2_t p0 = world_to_vp_tile((float)tx, (float)ty, eh, view, vp_w, vp_h);
-                iso_vec2_t p1 = world_to_vp_tile((float)(tx + 1), (float)ty, eh, view, vp_w, vp_h);
-                iso_vec2_t p2 = world_to_vp_tile((float)tx, (float)(ty + 1), eh, view, vp_w, vp_h);
+                float ch[4];
+                map_tile_corner_heights(m, tx, ty, ch);
+                iso_vec2_t p0 = world_to_vp_tile((float)tx, (float)ty, ch[0], view, vp_w, vp_h);
+                iso_vec2_t p1 = world_to_vp_tile((float)(tx + 1), (float)ty, ch[1], view, vp_w, vp_h);
+                iso_vec2_t p2 = world_to_vp_tile((float)tx, (float)(ty + 1), ch[3], view, vp_w, vp_h);
                 sgl_v2f(p0.x, p0.y); sgl_v2f(p1.x, p1.y);
                 sgl_v2f(p0.x, p0.y); sgl_v2f(p2.x, p2.y);
             }
@@ -1038,54 +1300,137 @@ void render_frame(
 
     r->inst_count = 0;
     r->inst_limit = RENDER_MAX_INSTANCES - RENDER_HUD_RESERVE;
+    r->terrain_vert_count = 0;
+    r->terrain_idx_count = 0;
 
-    // 1. Layer 0: Frustum-culled elevated terrain & shaded cliff/embankment walls (strict back-to-front)
+    // 1. Layer 0: Smooth 3D sloped terrain mesh (4-triangle center-fan per tile + shaded cliff/abutment skirts)
     // Drawn strictly underneath all decals & movable sprites so ground tiles NEVER clip unit treads/feet!
     iso_tile_bounds_t bounds = iso_visible_tile_bounds(
-        view->cam_x, view->cam_y, view->zoom, vp_w, vp_h, m->w, m->h, 6);
+        view->cam_x, view->cam_y, view->zoom, vp_w, vp_h, m->w, m->h, 10);
 
+    const float hu = 0.5f / (float)ATLAS_W;
+    const float hv = 0.5f / (float)ATLAS_H;
     int sort_count = 0;
     int vis_tiles = 0;
     for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
         for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
             int idx = ty * m->w + tx;
-            uint8_t h = m->height[idx];
             uint8_t tfog = units_tile_fog(w, 0u, tx, ty);
             terrain_t t = (terrain_t)m->terrain[idx];
+            bool is_liquid = (t == TERRAIN_WATER && !(map_is_river_frozen(m) && m->ice_broken[idx] == 0u));
 
-            if (h > 0u) {
-                uint8_t h_sw = map_in_bounds(m, tx, ty + 1) ? m->height[(ty + 1) * m->w + tx] : 0u;
-                uint8_t h_se = map_in_bounds(m, tx + 1, ty) ? m->height[ty * m->w + (tx + 1)] : 0u;
-                uint32_t wall_tint = apply_fow_shade(
-                    apply_frost_tint(abgr(240, 242, 246, 255), m->freeze_level * 0.72f), tfog);
+            float ch[4];
+            map_tile_corner_heights(m, tx, ty, ch);
+            float hc = 0.25f * (ch[0] + ch[1] + ch[2] + ch[3]);
 
-                if (h_sw < h) {
-                    terrain_t nb_t = map_in_bounds(m, tx, ty + 1) ? (terrain_t)m->terrain[(ty + 1) * m->w + tx] : TERRAIN_GRASS;
-                    bool stone = (t == TERRAIN_ROAD || t == TERRAIN_DEPOT || t == TERRAIN_RUBBLE || t == TERRAIN_ROCK ||
-                                  nb_t == TERRAIN_WATER || (int)h - (int)h_sw >= 2);
-                    sprite_id_t wsid = stone ? SPR_CLIFF_STONE_L : SPR_CLIFF_EARTH_L;
-                    for (int lvl = (int)h_sw + 1; lvl <= (int)h; lvl++) {
-                        iso_vec2_t wp = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)lvl);
-                        push_sprite(r, atlas, wsid, wp.x, wp.y, wall_tint);
-                    }
+            uint32_t base_tint = 0;
+            sprite_id_t sid = mesh_tile_sprite(m, tx, ty, ch, &base_tint);
+
+            uint32_t c_nw = compute_vertex_lit_color(m, w, tx,     ty,     ch[0], t, base_tint, tfog, view->anim_time, is_liquid);
+            uint32_t c_ne = compute_vertex_lit_color(m, w, tx + 1, ty,     ch[1], t, base_tint, tfog, view->anim_time, is_liquid);
+            uint32_t c_se = compute_vertex_lit_color(m, w, tx + 1, ty + 1, ch[2], t, base_tint, tfog, view->anim_time, is_liquid);
+            uint32_t c_sw = compute_vertex_lit_color(m, w, tx,     ty + 1, ch[3], t, base_tint, tfog, view->anim_time, is_liquid);
+            uint32_t c_mid = blend_four_colors(c_nw, c_ne, c_se, c_sw);
+
+            iso_vec2_t p_nw = iso_world_to_screen_h((float)tx,       (float)ty,       ch[0]);
+            iso_vec2_t p_ne = iso_world_to_screen_h((float)(tx + 1), (float)ty,       ch[1]);
+            iso_vec2_t p_se = iso_world_to_screen_h((float)(tx + 1), (float)(ty + 1), ch[2]);
+            iso_vec2_t p_sw = iso_world_to_screen_h((float)tx,       (float)(ty + 1), ch[3]);
+            iso_vec2_t p_c  = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, hc);
+
+            // Emit vertex-matched shaded cliff / bridge-abutment skirts on SW (ty+1) and SE (tx+1) drops
+            terrain_t sw_t = map_in_bounds(m, tx, ty + 1) ? (terrain_t)m->terrain[(ty + 1) * m->w + tx] : TERRAIN_WATER;
+            bool may_have_sw_drop = (ch[3] > 0.01f || ch[2] > 0.01f) &&
+                (!map_in_bounds(m, tx, ty + 1) ||
+                 sw_t == TERRAIN_WATER || sw_t == TERRAIN_ROAD || sw_t == TERRAIN_DEPOT ||
+                 t == TERRAIN_ROAD || t == TERRAIN_DEPOT ||
+                 m->bldg_at[idx] >= 0 || m->bldg_at[(ty + 1) * m->w + tx] >= 0 ||
+                 abs((int)m->height[idx] - (int)m->height[(ty + 1) * m->w + tx]) >= 2);
+            if (may_have_sw_drop) {
+                float nb_ch[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                terrain_t nb_t = TERRAIN_GRASS;
+                if (map_in_bounds(m, tx, ty + 1)) {
+                    map_tile_corner_heights(m, tx, ty + 1, nb_ch);
+                    nb_t = sw_t;
                 }
-                if (h_se < h) {
-                    terrain_t nb_t = map_in_bounds(m, tx + 1, ty) ? (terrain_t)m->terrain[ty * m->w + (tx + 1)] : TERRAIN_GRASS;
+                if (ch[3] > nb_ch[0] + 0.08f || ch[2] > nb_ch[1] + 0.08f) {
+                    float b0 = (ch[3] < nb_ch[0]) ? ch[3] : nb_ch[0];
+                    float b1 = (ch[2] < nb_ch[1]) ? ch[2] : nb_ch[1];
+                    float drop = ((ch[3] - b0) > (ch[2] - b1)) ? (ch[3] - b0) : (ch[2] - b1);
                     bool stone = (t == TERRAIN_ROAD || t == TERRAIN_DEPOT || t == TERRAIN_RUBBLE || t == TERRAIN_ROCK ||
-                                  nb_t == TERRAIN_WATER || (int)h - (int)h_se >= 2);
-                    sprite_id_t wsid = stone ? SPR_CLIFF_STONE_R : SPR_CLIFF_EARTH_R;
-                    for (int lvl = (int)h_se + 1; lvl <= (int)h; lvl++) {
-                        iso_vec2_t wp = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)lvl);
-                        push_sprite(r, atlas, wsid, wp.x, wp.y, wall_tint);
-                    }
+                                  nb_t == TERRAIN_WATER || drop >= 2.2f);
+                    sprite_id_t wsid = stone ? SPR_MESH_CLIFF_STONE : SPR_MESH_CLIFF_EARTH;
+                    iso_vec2_t pb0 = iso_world_to_screen_h((float)tx,       (float)(ty + 1), b0);
+                    iso_vec2_t pb1 = iso_world_to_screen_h((float)(tx + 1), (float)(ty + 1), b1);
+                    uint32_t wl_base = apply_fow_shade(apply_frost_tint(abgr(240, 240, 242, 255), m->freeze_level * 0.65f), tfog);
+                    float sh0 = m->vshadow[(ty + 1) * (m->w + 1) + tx];
+                    float sh1 = m->vshadow[(ty + 1) * (m->w + 1) + (tx + 1)];
+                    /* SW cliff wall faces screen-left -> warmly lit by WNW sun */
+                    uint32_t ct0 = scale_rgb_tint(wl_base, 1.07f * sh0, 1.04f * sh0, 0.99f * sh0);
+                    uint32_t ct1 = scale_rgb_tint(wl_base, 1.07f * sh1, 1.04f * sh1, 0.99f * sh1);
+                    uint32_t cb0 = scale_rgb_tint(ct0, 0.84f, 0.84f, 0.86f);
+                    uint32_t cb1 = scale_rgb_tint(ct1, 0.84f, 0.84f, 0.86f);
+                    push_cliff_quad(r, atlas, wsid, p_sw, p_se, pb1, pb0, ct0, ct1, cb1, cb0);
+                }
+            }
+            terrain_t se_t = map_in_bounds(m, tx + 1, ty) ? (terrain_t)m->terrain[ty * m->w + (tx + 1)] : TERRAIN_WATER;
+            bool may_have_se_drop = (ch[1] > 0.01f || ch[2] > 0.01f) &&
+                (!map_in_bounds(m, tx + 1, ty) ||
+                 se_t == TERRAIN_WATER || se_t == TERRAIN_ROAD || se_t == TERRAIN_DEPOT ||
+                 t == TERRAIN_ROAD || t == TERRAIN_DEPOT ||
+                 m->bldg_at[idx] >= 0 || m->bldg_at[ty * m->w + (tx + 1)] >= 0 ||
+                 abs((int)m->height[idx] - (int)m->height[ty * m->w + (tx + 1)]) >= 2);
+            if (may_have_se_drop) {
+                float nb_ch[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                terrain_t nb_t = TERRAIN_GRASS;
+                if (map_in_bounds(m, tx + 1, ty)) {
+                    map_tile_corner_heights(m, tx + 1, ty, nb_ch);
+                    nb_t = (terrain_t)m->terrain[ty * m->w + (tx + 1)];
+                }
+                if (ch[1] > nb_ch[0] + 0.08f || ch[2] > nb_ch[3] + 0.08f) {
+                    float b0 = (ch[1] < nb_ch[0]) ? ch[1] : nb_ch[0];
+                    float b1 = (ch[2] < nb_ch[3]) ? ch[2] : nb_ch[3];
+                    float drop = ((ch[1] - b0) > (ch[2] - b1)) ? (ch[1] - b0) : (ch[2] - b1);
+                    bool stone = (t == TERRAIN_ROAD || t == TERRAIN_DEPOT || t == TERRAIN_RUBBLE || t == TERRAIN_ROCK ||
+                                  nb_t == TERRAIN_WATER || drop >= 2.2f);
+                    sprite_id_t wsid = stone ? SPR_MESH_CLIFF_STONE : SPR_MESH_CLIFF_EARTH;
+                    iso_vec2_t pb0 = iso_world_to_screen_h((float)(tx + 1), (float)ty,       b0);
+                    iso_vec2_t pb1 = iso_world_to_screen_h((float)(tx + 1), (float)(ty + 1), b1);
+                    uint32_t wl_base = apply_fow_shade(apply_frost_tint(abgr(240, 240, 242, 255), m->freeze_level * 0.65f), tfog);
+                    float sh0 = m->vshadow[ty * (m->w + 1) + (tx + 1)];
+                    float sh1 = m->vshadow[(ty + 1) * (m->w + 1) + (tx + 1)];
+                    /* SE cliff wall faces screen-right -> deeply shaded away from WNW sun */
+                    uint32_t ct0 = scale_rgb_tint(wl_base, 0.66f * sh0, 0.68f * sh0, 0.74f * sh0);
+                    uint32_t ct1 = scale_rgb_tint(wl_base, 0.66f * sh1, 0.68f * sh1, 0.74f * sh1);
+                    uint32_t cb0 = scale_rgb_tint(ct0, 0.80f, 0.82f, 0.86f);
+                    uint32_t cb1 = scale_rgb_tint(ct1, 0.80f, 0.82f, 0.86f);
+                    push_cliff_quad(r, atlas, wsid, p_ne, p_se, pb1, pb0, ct0, ct1, cb1, cb0);
                 }
             }
 
-            uint32_t tint = 0;
-            sprite_id_t sid = flat_tile_sprite(m, tx, ty, &tint);
-            tint = apply_fow_shade(tint, tfog);
-            iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)h);
-            push_sprite(r, atlas, sid, p.x, p.y, tint);
+            // Emit smooth 4-triangle center-fan tile (5 vertices, 12 indices, 100% opaque 24x24 patch)
+            if (r->terrain_vert_count + 5 <= RENDER_MAX_TERRAIN_VERTS &&
+                r->terrain_idx_count + 12 <= RENDER_MAX_TERRAIN_INDICES) {
+                const sprite_rect_t* sr = &atlas->rects[sid];
+                float u0 = sr->u0 + hu, u1 = sr->u1 - hu;
+                float v0 = sr->v0 + hv, v1 = sr->v1 - hv;
+                float um = 0.5f * (u0 + u1), vm = 0.5f * (v0 + v1);
+
+                uint32_t base = (uint32_t)r->terrain_vert_count;
+                r->terrain_verts[base + 0] = (terrain_vtx_t){ p_nw.x, p_nw.y, u0, v0, c_nw };
+                r->terrain_verts[base + 1] = (terrain_vtx_t){ p_ne.x, p_ne.y, u1, v0, c_ne };
+                r->terrain_verts[base + 2] = (terrain_vtx_t){ p_se.x, p_se.y, u1, v1, c_se };
+                r->terrain_verts[base + 3] = (terrain_vtx_t){ p_sw.x, p_sw.y, u0, v1, c_sw };
+                r->terrain_verts[base + 4] = (terrain_vtx_t){ p_c.x,  p_c.y,  um, vm, c_mid };
+                r->terrain_vert_count += 5;
+
+                uint32_t* tidx = &r->terrain_indices[r->terrain_idx_count];
+                tidx[0]  = base + 0; tidx[1]  = base + 1; tidx[2]  = base + 4;
+                tidx[3]  = base + 1; tidx[4]  = base + 2; tidx[5]  = base + 4;
+                tidx[6]  = base + 2; tidx[7]  = base + 3; tidx[8]  = base + 4;
+                tidx[9]  = base + 3; tidx[10] = base + 0; tidx[11] = base + 4;
+                r->terrain_idx_count += 12;
+            }
             vis_tiles++;
 
             if (tfog == FOG_UNEXPLORED) continue;
@@ -1118,7 +1463,8 @@ void render_frame(
             uint8_t tfog = units_tile_fog(w, 0u, tx, ty);
             if (tfog == FOG_UNEXPLORED) continue;
             if (m->bldg_at[idx] < 0 && m->prop_kind[idx] == PROP_CRATER) {
-                iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)m->height[idx]);
+                float eh = map_get_height_at(m, (float)tx + 0.5f, (float)ty + 0.5f);
+                iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, eh);
                 sprite_id_t psid = prop_sprite_id(PROP_CRATER, m->variant[idx]);
                 push_sprite(r, atlas, psid, p.x, p.y,
                             apply_fow_shade(apply_frost_tint(abgr(240, 242, 245, 255), m->freeze_level), tfog));
@@ -1175,7 +1521,8 @@ void render_frame(
             if (tfog == FOG_UNEXPLORED || m->bldg_at[idx] >= 0) continue;
             uint8_t pk = m->prop_kind[idx];
             if (pk == PROP_STUMP || pk == PROP_RUINED_WALL || pk == PROP_SCRAP) {
-                iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)m->height[idx]);
+                float eh = map_get_height_at(m, (float)tx + 0.5f, (float)ty + 0.5f);
+                iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, eh);
                 sprite_id_t psid = prop_sprite_id(pk, m->variant[idx]);
                 push_sprite(r, atlas, psid, p.x, p.y,
                             apply_fow_shade(apply_frost_tint(abgr(240, 242, 245, 255), m->freeze_level), tfog));
@@ -1239,7 +1586,8 @@ void render_frame(
             int tx = it->idx % m->w;
             int ty = it->idx / m->w;
             uint8_t rfog = units_tile_fog(w, 0u, tx, ty);
-            iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)m->height[it->idx]);
+            float eh = map_get_height_at(m, (float)tx + 0.5f, (float)ty + 0.5f);
+            iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, eh);
             sprite_id_t rsid = k_rock[m->variant[it->idx] & 3u];
             push_sprite(r, atlas, rsid, p.x, p.y,
                         apply_fow_shade(apply_frost_tint(abgr(236, 238, 242, 255), m->freeze_level), rfog));
@@ -1249,7 +1597,8 @@ void render_frame(
             int tx = it->idx % m->w;
             int ty = it->idx / m->w;
             uint8_t pfog = units_tile_fog(w, 0u, tx, ty);
-            iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, (float)m->height[it->idx]);
+            float eh = map_get_height_at(m, (float)tx + 0.5f, (float)ty + 0.5f);
+            iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, eh);
             sprite_id_t psid = prop_sprite_id(m->prop_kind[it->idx], m->variant[it->idx]);
             push_sprite(r, atlas, psid, p.x, p.y,
                         apply_fow_shade(apply_frost_tint(abgr(240, 242, 245, 255), m->freeze_level), pfog));
@@ -1459,6 +1808,29 @@ void render_frame(
     emit_hud_batch(r, m, w, q, atlas, view, vp_w, vp_h);
     const int total_end = r->inst_count;
 
+    if (r->terrain_vert_count > 0 && r->terrain_idx_count > 0) {
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data = {
+                .ptr = r->terrain_verts,
+                .size = (size_t)r->terrain_vert_count * sizeof(terrain_vtx_t)
+            },
+            .dst = {
+                .buffer = r->terrain_vb,
+                .offset = 0
+            }
+        });
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data = {
+                .ptr = r->terrain_indices,
+                .size = (size_t)r->terrain_idx_count * sizeof(uint32_t)
+            },
+            .dst = {
+                .buffer = r->terrain_ib,
+                .offset = 0
+            }
+        });
+    }
+
     if (total_end > 0) {
         sg_write_buffer_transient(&(sg_write_buffer_desc){
             .src.data = {
@@ -1478,6 +1850,24 @@ void render_frame(
         .action = r->pass_action,
         .swapchain = sglue_swapchain()
     });
+
+    if (r->terrain_idx_count > 0) {
+        sg_apply_pipeline(r->terrain_pip);
+        terrain_vs_params_t terrain_vs = {
+            .viewport = { vp_w, vp_h },
+            .cam_pos = { view->cam_x, view->cam_y },
+            .cam_zoom = view->zoom
+        };
+        sg_apply_uniforms(UB_terrain_vs_params, &SG_RANGE(terrain_vs));
+        sg_bindings tbind = {
+            .vertex_buffers = { [0] = r->terrain_vb },
+            .index_buffer = r->terrain_ib,
+            .views = { [VIEW_terrain_tex] = r->atlas_view },
+            .samplers = { [SMP_terrain_smp] = r->atlas_smp }
+        };
+        sg_apply_bindings(&tbind);
+        sg_draw(0, r->terrain_idx_count, 1);
+    }
 
     sg_bindings bind = {
         .vertex_buffers = { [0] = r->quad_vb, [1] = r->inst_vb },

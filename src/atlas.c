@@ -1983,14 +1983,12 @@ static void draw_mesh_terrain_tile(atlas_t* a, sprite_id_t id, int ox, int oy, i
                     else if ((h % 15u) == 0u) col = shade_rgb(56, 72, 46, d);
                     else col = shade_rgb(72, 84, 54, d);
                     break;
-                case 3: { // GRASS3: tilled fallow field furrows along tile u-axis
-                    int fur = (y % 4);
-                    if (fur == 0) col = shade_rgb(64, 58, 44, d);
-                    else if (fur == 1) col = shade_rgb(86, 80, 56, d);
-                    else if (fur == 2) col = shade_rgb(96, 94, 62, d);
-                    else col = shade_rgb(74, 78, 52, d);
+                case 3: // GRASS3: soft mossy meadow with warm autumn earth specks & dry clover
+                    if ((h % 11u) == 0u) col = shade_rgb(92, 86, 58, d);
+                    else if ((h % 13u) == 0u) col = shade_rgb(62, 78, 50, d);
+                    else if ((h % 19u) == 0u) col = shade_rgb(104, 96, 66, d);
+                    else col = shade_rgb(72, 86, 56, d);
                     break;
-                }
                 case 4: // MUD0: churned wet dark autumn loam
                     if ((h % 7u) == 0u) col = shade_rgb(52, 42, 32, d);
                     else if ((h % 13u) == 0u) col = shade_rgb(82, 68, 52, d);
@@ -2006,10 +2004,11 @@ static void draw_mesh_terrain_tile(atlas_t* a, sprite_id_t id, int ox, int oy, i
                     }
                     break;
                 }
-                case 6: // MUD2: wheel-rutted ochre clay with pebbles
-                    if (y == 6 || y == 7 || y == 16 || y == 17) col = shade_rgb(48, 38, 28, d);
-                    else if ((h % 14u) == 0u) col = shade_rgb(98, 94, 88, d);
-                    else col = shade_rgb(76, 62, 46, d);
+                case 6: // MUD2: churned ochre-clay mud with damp ruts & scattered muddy pebbles
+                    if ((h % 11u) == 0u) col = shade_rgb(96, 90, 82, d);
+                    else if ((h % 7u) == 0u) col = shade_rgb(52, 42, 32, d);
+                    else if (((x + y * 2) % 9) == 0 && (h & 3u) == 0u) col = shade_rgb(58, 46, 36, d);
+                    else col = shade_rgb(74, 60, 44, d);
                     break;
                 case 7: // SAND0: fine warm river sand
                     col = shade_rgb(126, 116, 92, d);
@@ -2025,23 +2024,22 @@ static void draw_mesh_terrain_tile(atlas_t* a, sprite_id_t id, int ox, int oy, i
                     col = shade_rgb(130, 120, 96, d / 2 + rip);
                     break;
                 }
-                case 10: // ROAD0: weathered tarmac with gravel shoulder & frost cracks
-                    if (y <= 1 || y >= 22) col = shade_rgb(72, 64, 52, d);
-                    else if (((x * 3 - y * 2) & 15) == 0 && (h & 1u)) col = shade_rgb(48, 50, 54, d / 2);
-                    else col = shade_rgb(84, 86, 88, d / 2);
+                case 10: // ROAD0: weathered dark tarmac with fine gravel grain & hairline cracks
+                    if (((x * 3 - y * 2) & 15) == 0 && (h & 1u)) col = shade_rgb(54, 56, 60, d / 2);
+                    else if ((h % 11u) == 0u) col = shade_rgb(96, 98, 100, d / 2);
+                    else col = shade_rgb(82, 84, 88, d / 2);
                     break;
                 case 11: { // ROAD1: Prague granite cobblestone setts
                     int bx = (x + ((y / 4) & 1) * 2) % 4;
                     int by = y % 4;
                     bool seam = (bx == 0 || by == 0);
-                    col = seam ? shade_rgb(56, 58, 62, d / 2) : shade_rgb(96, 98, 102, d);
+                    col = seam ? shade_rgb(60, 62, 66, d / 2) : shade_rgb(94, 96, 100, d);
                     break;
                 }
-                case 12: // ROAD2: rural rutted dirt cart track with grassy center ridge
-                    if (y == 6 || y == 7 || y == 16 || y == 17) col = shade_rgb(66, 54, 40, d);
-                    else if (y >= 10 && y <= 13 && (h % 3u) != 0u) col = shade_rgb(78, 86, 56, d);
-                    else if (y <= 2 || y >= 21) col = shade_rgb(76, 84, 56, d);
-                    else col = shade_rgb(96, 84, 66, d);
+                case 12: // ROAD2: worn country gravel / packed dirt track with scattered pebbles
+                    if ((h % 7u) == 0u) col = shade_rgb(76, 68, 56, d);
+                    else if ((h % 11u) == 0u) col = shade_rgb(112, 104, 88, d);
+                    else col = shade_rgb(92, 84, 68, d);
                     break;
                 case 13: { // ROAD3: granite bridge deck paving with pale stone curbs
                     if (y <= 2 || y >= 21) {

@@ -993,8 +993,8 @@ void map_recompute_shadows(map_t* m) {
                 float occl = hs - (h0 + (float)s * tan_sun);
                 if (occl > max_occl) max_occl = occl;
             }
-            float shade = max_occl * 0.42f;
-            if (shade > 0.38f) shade = 0.38f;
+            float shade = max_occl * 0.48f;
+            if (shade > 0.44f) shade = 0.44f;
             tmp_sh[vy * vw + vx] = 1.0f - shade;
         }
     }
@@ -1415,24 +1415,24 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
                 if (t_flank > 1.0f) t_flank = 1.0f;
 
                 float elev;
-                if (dist_r <= 4.5f) {
-                    float bt = (dist_r - 2.5f) / 2.0f;
+                if (dist_r <= 5.5f) {
+                    float bt = (dist_r - 2.5f) / 3.0f;
                     if (bt < 0.0f) bt = 0.0f;
                     if (bt > 1.0f) bt = 1.0f;
-                    elev = 0.75f + 0.45f * bt;
+                    elev = 0.72f + 0.45f * bt;
                 } else {
-                    float base = 1.15f + 5.15f * powf(t_flank, 1.10f);
-                    float undul = (fbm - 0.45f) * (3.10f + 3.00f * t_flank);
-                    float crest = 1.65f * ridge * t_flank * t_flank;
+                    float base = 1.10f + 5.30f * powf(t_flank, 1.10f);
+                    float undul = (fbm - 0.45f) * (3.20f + 3.00f * t_flank);
+                    float crest = 1.75f * ridge * t_flank * t_flank;
                     elev = base + undul + crest;
                 }
 
-                // Gentle urban terrace profile around central Vinohrady hills
+                // Sculptural Vinohrady hillside terrace rising naturally above central river valley
                 float dy_mid = fabsf((float)vy - (float)mid_y);
                 if (dist_r >= 6.0f && dist_r <= 20.0f && dy_mid <= 12.0f) {
                     float ur = 1.0f - (dy_mid / 12.0f);
-                    float target_u = 2.0f + 1.1f * ((dist_r - 6.0f) / 14.0f);
-                    elev = elev * (1.0f - 0.45f * ur) + target_u * (0.45f * ur);
+                    float target_u = 2.1f + 1.8f * ((dist_r - 6.0f) / 14.0f);
+                    elev = elev * (1.0f - 0.40f * ur) + target_u * (0.40f * ur);
                 }
 
                 // Smooth amphitheater bowls around both depot staging pads (level at 1.0)

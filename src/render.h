@@ -15,6 +15,14 @@
 #define RENDER_MAX_INSTANCES 65536
 #define RENDER_HUD_RESERVE 4096
 #define RENDER_MAX_SORT 65536
+#define RENDER_MAX_TERRAIN_VERTS 131072
+#define RENDER_MAX_TERRAIN_INDICES 262144
+
+typedef struct {
+    float x, y;
+    float u, v;
+    uint32_t color;
+} terrain_vtx_t;
 
 typedef struct {
     float x, y, w, h;
@@ -49,14 +57,21 @@ typedef struct {
 
 typedef struct render_state {
     sg_pipeline pip;
+    sg_pipeline terrain_pip;
     sg_buffer quad_vb;
     sg_buffer quad_ib;
     sg_buffer inst_vb;
+    sg_buffer terrain_vb;
+    sg_buffer terrain_ib;
     sg_image atlas_img;
     sg_view atlas_view;
     sg_sampler atlas_smp;
     sg_pass_action pass_action;
     sgl_pipeline overlay_pip;
+    terrain_vtx_t terrain_verts[RENDER_MAX_TERRAIN_VERTS];
+    uint32_t terrain_indices[RENDER_MAX_TERRAIN_INDICES];
+    int terrain_vert_count;
+    int terrain_idx_count;
     sprite_instance_t instances[RENDER_MAX_INSTANCES];
     render_sort_item_t sort_items[RENDER_MAX_SORT];
     int inst_count;

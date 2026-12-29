@@ -322,7 +322,7 @@ static bool los_weighted_clear(const map_t* m, int ax, int ay, int bx, int by, u
         if (!map_step_traversable(m, px, py, x, y)) return false;
         int dh = (int)map_get_height(m, x, y) - (int)map_get_height(m, px, py);
         if (dh > 0) {
-            accum_cost += (float)(is_vehicle ? 75u : 35u);
+            accum_cost += (float)(is_vehicle ? 45u : 20u);
         }
 
         if (accum_cost > limit) return false;
@@ -431,7 +431,7 @@ astar_result_t astar_find_path_ex(
             }
 
             int dh = (int)map_get_height(m, nx, ny) - (int)map_get_height(m, cx, cy);
-            uint32_t climb = (dh > 0) ? (is_vehicle ? 75u : 35u) : 0u;
+            uint32_t climb = (dh > 0) ? (is_vehicle ? 45u : 20u) : 0u;
             uint32_t step = (diag ? 141u : 100u) * (ncost + climb);
             uint32_t ng = cg + step;
 

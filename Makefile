@@ -21,10 +21,11 @@ APP_SRCS := $(CORE_SRCS) src/render.c src/main.c
 
 all: iso-sokol
 
-shader: src/sprite.glsl
+shader: src/sprite.glsl src/terrain.glsl
 	$(SHDC) -i src/sprite.glsl -o src/sprite.glsl.h -l glsl410:glsl300es -f sokol --ifdef
+	$(SHDC) -i src/terrain.glsl -o src/terrain.glsl.h -l glsl410:glsl300es -f sokol --ifdef
 
-iso-sokol: $(APP_SRCS) $(CORE_HDRS) src/sprite.glsl.h
+iso-sokol: $(APP_SRCS) $(CORE_HDRS) src/sprite.glsl.h src/terrain.glsl.h
 	$(CC) -O2 $(CFLAGS_COMMON) $(BACKEND_DEFS) $(SOKOL_INCS) $(APP_SRCS) -o $@ $(APP_LIBS)
 
 test_engine: tests/test_engine.c $(CORE_SRCS) $(CORE_HDRS)

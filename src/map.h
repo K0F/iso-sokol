@@ -11,7 +11,8 @@
 #define MAP_MAX_CELLS (MAP_MAX_W * MAP_MAX_H)
 #define MAP_MAX_DEPOTS 16
 #define MAP_MAX_BUILDINGS 64
-#define MAP_MAX_HEIGHT 3u
+#define MAP_MAX_HEIGHT 8u
+#define MAP_MAX_VERTS ((MAP_MAX_W + 1) * (MAP_MAX_H + 1))
 #define DEPOT_FACTION_NEUTRAL 255u
 
 typedef enum {
@@ -44,7 +45,13 @@ typedef enum {
     PROP_SANDBAGS = 12,
     PROP_CRATER = 13,
     PROP_REEDS = 14,
-    PROP_POLE = 15
+    PROP_POLE = 15,
+    PROP_BOULDER = 16,
+    PROP_LOG = 17,
+    PROP_TALL_GRASS = 18,
+    PROP_HAYSTACK = 19,
+    PROP_STONE_WALL = 20,
+    PROP_BRIDGE_POST = 21
 } map_prop_t;
 
 typedef enum {
@@ -89,6 +96,9 @@ typedef struct {
     uint8_t terrain[MAP_MAX_CELLS];
     uint8_t variant[MAP_MAX_CELLS];
     uint8_t height[MAP_MAX_CELLS];
+    float vheight[MAP_MAX_VERTS];
+    float vshadow[MAP_MAX_VERTS];
+    uint32_t light_generation;
     uint8_t prop_kind[MAP_MAX_CELLS];
     uint8_t prop_hp[MAP_MAX_CELLS];
     uint8_t scrap[MAP_MAX_CELLS];
@@ -139,7 +149,10 @@ bool map_is_passable(const map_t* m, int tx, int ty);
 
 uint8_t map_get_height(const map_t* m, int tx, int ty);
 void map_set_height(map_t* m, int tx, int ty, uint8_t h);
+void map_tile_corner_heights(const map_t* m, int tx, int ty, float out_h[4]);
 float map_get_height_at(const map_t* m, float wx, float wy);
+void map_sculpt_height(map_t* m, int tx, int ty, float delta);
+void map_recompute_shadows(map_t* m);
 bool map_step_traversable(const map_t* m, int sx, int sy, int nx, int ny);
 bool map_screen_to_world_h(const map_t* m, float ix, float iy, iso_vec2_t* out_world);
 

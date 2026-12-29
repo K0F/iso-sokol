@@ -2431,7 +2431,8 @@ static void test_m3ap_demo_height_invariants_and_raycast(void) {
     map_generate_demo(m, 128, 128, 42u);
     astar_ctx_init(astar);
 
-    int h_counts[4] = { 0, 0, 0, 0 };
+    int h_counts[MAP_MAX_HEIGHT + 1];
+    memset(h_counts, 0, sizeof(h_counts));
     for (int y = 0; y < m->h; y++) {
         for (int x = 0; x < m->w; x++) {
             uint8_t h = map_get_height(m, x, y);
@@ -2627,6 +2628,123 @@ static void test_m3ap_fix_map_init_continuity_los_and_bldg_range(void) {
     ASSERT_TRUE(w->units[sol].state == UNIT_STATE_MOVING || w->units[sol].path_pending);
 
     free(w); free(q); free(astar); free(m);
+}
+
+static void test_smooth_terrain_vheight_continuity_and_slopes(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    map_init(m, 32, 32, TERRAIN_GRASS);
+
+    // 1. Mixed ramp+cliff corner {0, 0, 1, 2}: C0 continuity across both |dh|==1 ramp borders
+    map_set_height(m, 10, 10, 0u);
+    map_set_height(m, 11, 10, 0u);
+    map_set_height(m, 11, 11, 1u);
+    map_set_height(m, 10, 11, 2u);
+    float h_left = map_get_height_at(m, 10.999f, 11.20f);
+    float h_right = map_get_height_at(m, 11.001f, 11.20f);
+    ASSERT_TRUE(fabsf(h_left - h_right) < 0.02f);
+    float h_top = map_get_height_at(m, 11.20f, 10.999f);
+    float h_bot = map_get_height_at(m, 11.20f, 11.001f);
+    ASSERT_TRUE(fabsf(h_top - h_bot) < 0.02f);
+
+    // 2. Pure cliff |dh|==2 preserves sharp step across (15,10) [h=0] vs (16,10) [h=2]
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 8; y <= 14; y++) {
+        for (int x = 16; x <= 20; x++) map_set_height(m, x, y, 2u);
+    }
+    float c_lo = map_get_height_at(m, 15.999f, 11.5f);
+    float c_hi = map_get_height_at(m, 16.001f, 11.5f);
+    ASSERT_TRUE(c_hi - c_lo >= 1.5f);
+
+    // 3. Riverbank slopes smoothly to 0.0 at water; bridge road stays flat at 1.0
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 0; y < 32; y++) {
+        for (int x = 0; x < 32; x++) map_set_height(m, x, y, 1u);
+    }
+    for (int y = 0; y < 32; y++) map_set_terrain(m, 15, y, TERRAIN_WATER);
+    map_set_terrain(m, 15, 16, TERRAIN_ROAD);
+    map_set_height(m, 15, 16, 1u);
+    float w_ch[4], bank_ch[4], br_ch[4];
+    map_tile_corner_heights(m, 15, 12, w_ch);
+    map_tile_corner_heights(m, 14, 12, bank_ch);
+    map_tile_corner_heights(m, 15, 16, br_ch);
+    for (int k = 0; k < 4; k++) ASSERT_NEAR(w_ch[k], 0.0f, 1e-4);
+    ASSERT_NEAR(bank_ch[1], 0.0f, 1e-4); /* NE corner touching water */
+    ASSERT_NEAR(bank_ch[2], 0.0f, 1e-4); /* SE corner touching water */
+    for (int k = 0; k < 4; k++) ASSERT_NEAR(br_ch[k], 1.0f, 1e-4);
+
+    // 4. Flat building foundation & border vertex safety under ASan
+    map_set_height(m, 6, 6, 4u);
+    int bid = map_add_building(m, 6, 6, BLDG_HOUSE, 0u, 0u);
+    ASSERT_TRUE(bid >= 0);
+    float b_ch[4];
+    map_tile_corner_heights(m, 6, 6, b_ch);
+    for (int k = 0; k < 4; k++) ASSERT_NEAR(b_ch[k], 4.0f, 1e-4);
+    float edge_ch[4];
+    map_tile_corner_heights(m, 0, 0, edge_ch);
+    map_tile_corner_heights(m, 31, 31, edge_ch);
+
+    // 5. Smooth radial sculpting (map_sculpt_height) raises hill without lifting water/buildings
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    map_set_terrain(m, 10, 10, TERRAIN_WATER);
+    map_sculpt_height(m, 16, 16, 3.0f);
+    ASSERT_TRUE(map_get_height_at(m, 16.5f, 16.5f) >= 2.0f);
+    ASSERT_TRUE(map_get_height_at(m, 17.5f, 16.5f) > 0.2f);
+    map_sculpt_height(m, 10, 10, 3.0f);
+    ASSERT_EQ_INT(map_get_height(m, 10, 10), 0);
+    map_sculpt_height(m, 0, 0, 2.0f); /* border clamp safety */
+
+    // 6. New landscape prop cover & destruction
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    m->prop_kind[10 * m->w + 10] = (uint8_t)PROP_STONE_WALL; m->prop_hp[10 * m->w + 10] = 65u;
+    ASSERT_NEAR(map_tile_cover_dmg(m, 10, 10, false, false), 0.55f, 0.02);
+    ASSERT_TRUE(map_damage_prop(m, 10, 10, 80));
+    ASSERT_EQ_INT(m->prop_kind[10 * m->w + 10], PROP_RUINED_WALL);
+    m->prop_kind[10 * m->w + 11] = (uint8_t)PROP_BOULDER; m->prop_hp[10 * m->w + 11] = 0u;
+    ASSERT_NEAR(map_tile_cover_dmg(m, 11, 10, false, false), 0.68f, 0.02);
+    ASSERT_TRUE(!map_damage_prop(m, 11, 10, 80));
+    m->prop_kind[10 * m->w + 12] = (uint8_t)PROP_HAYSTACK; m->prop_hp[10 * m->w + 12] = 30u;
+    ASSERT_NEAR(map_tile_cover_dmg(m, 12, 10, false, false), 0.60f, 0.02);
+    ASSERT_TRUE(map_damage_prop(m, 12, 10, 40));
+    ASSERT_EQ_INT(m->prop_kind[10 * m->w + 12], PROP_NONE);
+
+    free(m);
+}
+
+static void test_terrain_cast_shadows_and_raycast_high_peaks(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    map_init(m, 40, 40, TERRAIN_GRASS);
+
+    // Tall h=7 ridge running N-S at x=16..18, y=8..32 (casts shadow along +x, -y screen-ESE)
+    for (int y = 8; y <= 32; y++) {
+        for (int x = 16; x <= 18; x++) map_set_height(m, x, y, 7u);
+    }
+    map_recompute_shadows(m);
+    ASSERT_EQ_INT((int)m->light_generation, (int)m->generation);
+    int stride = m->w + 1;
+    float s_lee = m->vshadow[19 * stride + 22];
+    float s_sun = m->vshadow[21 * stride + 12];
+    ASSERT_TRUE(s_lee < 0.85f);
+    ASSERT_TRUE(s_sun > 0.96f);
+
+    // 3D raycast round-trip on tall h=8 pyramid & fractional mid-slope
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int lvl = 1; lvl <= 8; lvl++) {
+        int lo = 6 + lvl, hi = 24 - lvl;
+        for (int y = lo; y <= hi; y++) {
+            for (int x = lo; x <= hi; x++) map_set_height(m, x, y, (uint8_t)lvl);
+        }
+    }
+    const float qpts[4][2] = { { 4.5f, 4.5f }, { 10.3f, 15.5f }, { 13.7f, 15.5f }, { 15.5f, 15.5f } };
+    for (int i = 0; i < 4; i++) {
+        float eh = map_get_height_at(m, qpts[i][0], qpts[i][1]);
+        iso_vec2_t iso = iso_world_to_screen_h(qpts[i][0], qpts[i][1], eh);
+        iso_vec2_t out = { 0 };
+        ASSERT_TRUE(map_screen_to_world_h(m, iso.x, iso.y, &out));
+        ASSERT_NEAR(out.x, qpts[i][0], 0.12);
+        ASSERT_NEAR(out.y, qpts[i][1], 0.12);
+    }
+
+    free(m);
 }
 
 static void test_m3app_new_buildings_props_and_debris_cover(void) {
@@ -3696,6 +3814,8 @@ int main(void) {
     RUN_TEST(test_m3ap_demo_height_invariants_and_raycast);
     RUN_TEST(test_m3ap_high_ground_combat_and_slopes);
     RUN_TEST(test_m3ap_fix_map_init_continuity_los_and_bldg_range);
+    RUN_TEST(test_smooth_terrain_vheight_continuity_and_slopes);
+    RUN_TEST(test_terrain_cast_shadows_and_raycast_high_peaks);
     RUN_TEST(test_m3app_new_buildings_props_and_debris_cover);
     RUN_TEST(test_m3app_less_panic_prone_and_inplace_cover);
     RUN_TEST(test_m3app_ms_reload_frag_xp_and_collateral_shots);

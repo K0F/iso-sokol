@@ -745,7 +745,9 @@ void units_update_fog(unit_world_t* w, const map_t* m) {
         if (uy >= m->h) uy = m->h - 1;
         int sh = (int)map_get_height(m, ux, uy);
 
-        float vr = unit_vision_range(uk) * w_vis_mult + (float)sh * 0.75f;
+        float h_vis = (float)sh * 0.50f;
+        if (h_vis > 3.5f) h_vis = 3.5f;
+        float vr = unit_vision_range(uk) * w_vis_mult + h_vis;
         if (u->garrison_bldg >= 0) vr += 2.0f;
         uint8_t vr_q = (uint8_t)((vr > 30.0f) ? 60 : (int)ceilf(vr * 2.0f));
         int u_idx = uy * m->w + ux;
@@ -1797,7 +1799,9 @@ static void blast_props_and_ice(unit_world_t* w, map_t* m, path_queue_t* q, floa
             if (map_damage_prop(m, tx, ty, prop_dmg)) {
                 hit_prop = true;
                 spawn_debris_burst(w, (float)tx + 0.5f, (float)ty + 0.5f, 6,
-                                   prev_p <= PROP_FENCE || prev_p == PROP_BUSH || prev_p == PROP_REEDS || prev_p == PROP_POLE);
+                                   prev_p <= PROP_FENCE || prev_p == PROP_BUSH || prev_p == PROP_REEDS ||
+                                   prev_p == PROP_POLE || prev_p == PROP_LOG || prev_p == PROP_TALL_GRASS ||
+                                   prev_p == PROP_HAYSTACK || prev_p == PROP_BRIDGE_POST);
             }
         }
     }
@@ -2641,10 +2645,14 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     uint8_t pk = m->prop_kind[iidx];
                     bool stray_heavy = (wkind == 1u || wkind == 4u || wkind == 6u || wkind == 8u || wkind == 9u);
                     if ((pk >= PROP_BIRCH && pk <= PROP_WALL) ||
-                        pk == PROP_BUSH || pk == PROP_SANDBAGS || pk == PROP_REEDS || pk == PROP_POLE) {
+                        pk == PROP_BUSH || pk == PROP_SANDBAGS || pk == PROP_REEDS || pk == PROP_POLE ||
+                        pk == PROP_LOG || pk == PROP_TALL_GRASS || pk == PROP_HAYSTACK ||
+                        pk == PROP_STONE_WALL || pk == PROP_BRIDGE_POST) {
                         if (map_damage_prop(m, itx, ity, stray_heavy ? 50 : 20)) {
                             spawn_debris_burst(w, imp_x, imp_y, 5,
-                                               pk <= PROP_FENCE || pk == PROP_BUSH || pk == PROP_REEDS || pk == PROP_POLE);
+                                               pk <= PROP_FENCE || pk == PROP_BUSH || pk == PROP_REEDS ||
+                                               pk == PROP_POLE || pk == PROP_LOG || pk == PROP_TALL_GRASS ||
+                                               pk == PROP_HAYSTACK || pk == PROP_BRIDGE_POST);
                             push_audio_event(w, imp_x, imp_y, AUDIO_EVT_IMPACT, 1u, 0u);
                         }
                     } else {
@@ -3594,12 +3602,16 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             if (map_in_bounds(m, ntx, nty)) {
                 uint8_t pk = m->prop_kind[nty * m->w + ntx];
                 if ((pk >= PROP_BIRCH && pk <= PROP_WALL) ||
-                    pk == PROP_BUSH || pk == PROP_SANDBAGS || pk == PROP_REEDS || pk == PROP_POLE) {
+                    pk == PROP_BUSH || pk == PROP_SANDBAGS || pk == PROP_REEDS || pk == PROP_POLE ||
+                    pk == PROP_LOG || pk == PROP_TALL_GRASS || pk == PROP_HAYSTACK ||
+                    pk == PROP_STONE_WALL || pk == PROP_BRIDGE_POST) {
                     int crush = (int)ceilf(moved * 180.0f);
                     if (crush < 4) crush = 4;
                     if (map_damage_prop(m, ntx, nty, crush)) {
                         spawn_debris_burst(w, (float)ntx + 0.5f, (float)nty + 0.5f, 7,
-                                           pk <= PROP_FENCE || pk == PROP_BUSH || pk == PROP_REEDS || pk == PROP_POLE);
+                                           pk <= PROP_FENCE || pk == PROP_BUSH || pk == PROP_REEDS ||
+                                           pk == PROP_POLE || pk == PROP_LOG || pk == PROP_TALL_GRASS ||
+                                           pk == PROP_HAYSTACK || pk == PROP_BRIDGE_POST);
                     }
                 }
             }

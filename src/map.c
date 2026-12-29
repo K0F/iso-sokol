@@ -173,13 +173,15 @@ bool map_damage_prop(map_t* m, int tx, int ty, int dmg) {
     int idx = ty * m->w + tx;
     uint8_t p = m->prop_kind[idx];
     bool destructible = (p >= PROP_BIRCH && p <= PROP_WALL) ||
-                        p == PROP_BUSH || p == PROP_SANDBAGS || p == PROP_POLE || p == PROP_REEDS;
+                        p == PROP_BUSH || p == PROP_SANDBAGS || p == PROP_POLE || p == PROP_REEDS ||
+                        p == PROP_LOG || p == PROP_TALL_GRASS || p == PROP_HAYSTACK ||
+                        p == PROP_STONE_WALL || p == PROP_BRIDGE_POST;
     if (!destructible) return false;
     if (dmg >= (int)m->prop_hp[idx]) {
         m->prop_hp[idx] = 0u;
         if (p >= PROP_BIRCH && p <= PROP_ALLEY_LINDEN) {
             m->prop_kind[idx] = (uint8_t)PROP_STUMP;
-        } else if (p == PROP_FENCE || p == PROP_WALL) {
+        } else if (p == PROP_FENCE || p == PROP_WALL || p == PROP_STONE_WALL) {
             m->prop_kind[idx] = (uint8_t)PROP_RUINED_WALL;
         } else {
             m->prop_kind[idx] = (uint8_t)PROP_NONE;
@@ -200,7 +202,7 @@ void map_add_scrap(map_t* m, int tx, int ty, int amount) {
         m->terrain[idx] != TERRAIN_ROCK && m->terrain[idx] != TERRAIN_DEPOT) {
         uint8_t pk = m->prop_kind[idx];
         if (pk == PROP_NONE || pk == PROP_STUMP ||
-            pk == PROP_CRATER || pk == PROP_BUSH || pk == PROP_REEDS) {
+            pk == PROP_CRATER || pk == PROP_BUSH || pk == PROP_REEDS || pk == PROP_TALL_GRASS) {
             m->prop_kind[idx] = (uint8_t)PROP_SCRAP;
             m->prop_hp[idx] = 0u;
         }
@@ -213,7 +215,8 @@ void map_create_crater(map_t* m, int tx, int ty) {
     if (m->bldg_at[idx] >= 0) return;
     terrain_t t = (terrain_t)m->terrain[idx];
     if (t != TERRAIN_GRASS && t != TERRAIN_SAND && t != TERRAIN_MUD && t != TERRAIN_ROAD) return;
-    if (m->prop_kind[idx] != PROP_NONE && m->prop_kind[idx] != PROP_BUSH && m->prop_kind[idx] != PROP_REEDS) return;
+    if (m->prop_kind[idx] != PROP_NONE && m->prop_kind[idx] != PROP_BUSH &&
+        m->prop_kind[idx] != PROP_REEDS && m->prop_kind[idx] != PROP_TALL_GRASS) return;
     m->prop_kind[idx] = (uint8_t)PROP_CRATER;
     m->prop_hp[idx] = 0u;
 }
@@ -396,6 +399,14 @@ int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t fac
             m->prop_hp[idx] = 0u;
         }
     }
+    int vstride = m->w + 1;
+    for (int vy = ty; vy <= ty + (int)bh; vy++) {
+        for (int vx = tx; vx <= tx + (int)bw; vx++) {
+            if (vx >= 0 && vx <= m->w && vy >= 0 && vy <= m->h) {
+                m->vheight[vy * vstride + vx] = (float)base_h;
+            }
+        }
+    }
     m->generation++;
     return id;
 }
@@ -528,11 +539,16 @@ float map_tile_cover_dmg(const map_t* m, int tx, int ty, bool is_vehicle, bool i
         case PROP_SCRAP:       pc = 0.52f; break;
         case PROP_RUINED_WALL: pc = 0.52f; break;
         case PROP_CRATER:      pc = is_indirect ? 0.72f : 0.55f; break;
+        case PROP_STONE_WALL:  pc = 0.55f; break;
         case PROP_WALL:        pc = 0.58f; break;
+        case PROP_HAYSTACK:    pc = 0.60f; break;
+        case PROP_LOG:         pc = 0.65f; break;
+        case PROP_BOULDER:     pc = 0.68f; break;
         case PROP_BUSH:        pc = 0.72f; break;
         case PROP_ALLEY_BIRCH:
         case PROP_ALLEY_LINDEN:
         case PROP_FENCE:       pc = 0.75f; break;
+        case PROP_TALL_GRASS:  pc = 0.85f; break;
         default: break;
     }
     if (pc < c) c = pc;
@@ -575,11 +591,16 @@ float map_tile_cover_supp(const map_t* m, int tx, int ty, bool is_vehicle) {
         case PROP_SCRAP:       pc = 0.55f; break;
         case PROP_RUINED_WALL: pc = 0.55f; break;
         case PROP_CRATER:      pc = 0.55f; break;
+        case PROP_STONE_WALL:  pc = 0.58f; break;
         case PROP_WALL:        pc = 0.62f; break;
+        case PROP_HAYSTACK:    pc = 0.62f; break;
+        case PROP_LOG:         pc = 0.68f; break;
+        case PROP_BOULDER:     pc = 0.70f; break;
         case PROP_BUSH:        pc = 0.75f; break;
         case PROP_ALLEY_BIRCH:
         case PROP_ALLEY_LINDEN:
         case PROP_FENCE:       pc = 0.78f; break;
+        case PROP_TALL_GRASS:  pc = 0.85f; break;
         default: break;
     }
     if (pc < c) c = pc;
@@ -624,8 +645,12 @@ void map_init(map_t* m, int w, int h, terrain_t fill) {
     m->temperature_c = 10.0f;
     m->freeze_level = 0.0f;
     int n = w * h;
+    int nv = (w + 1) * (h + 1);
     memset(m->terrain, (uint8_t)fill, (size_t)n);
     memset(m->height, 0, (size_t)n);
+    memset(m->vheight, 0, (size_t)nv * sizeof(float));
+    for (int i = 0; i < nv; i++) m->vshadow[i] = 1.0f;
+    m->light_generation = m->generation;
     memset(m->prop_kind, 0, (size_t)n);
     memset(m->prop_hp, 0, (size_t)n);
     memset(m->scrap, 0, (size_t)n);
@@ -643,6 +668,80 @@ void map_init(map_t* m, int w, int h, terrain_t fill) {
             }
         }
     }
+}
+
+static bool tile_is_bridge_deck(const map_t* m, int tx, int ty) {
+    if (!map_in_bounds(m, tx, ty)) return false;
+    terrain_t t = (terrain_t)m->terrain[ty * m->w + tx];
+    if (t != TERRAIN_ROAD && t != TERRAIN_DEPOT) return false;
+    static const int dx[4] = { 1, -1, 0, 0 };
+    static const int dy[4] = { 0, 0, 1, -1 };
+    for (int k = 0; k < 4; k++) {
+        int nx = tx + dx[k], ny = ty + dy[k];
+        if (map_in_bounds(m, nx, ny) && m->terrain[ny * m->w + nx] == TERRAIN_WATER) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool tiles_corner_linked(const map_t* m, int ax, int ay, int bx, int by) {
+    if (!map_in_bounds(m, ax, ay) || !map_in_bounds(m, bx, by)) return false;
+    int ia = ay * m->w + ax;
+    int ib = by * m->w + bx;
+    terrain_t ta = (terrain_t)m->terrain[ia];
+    terrain_t tb = (terrain_t)m->terrain[ib];
+    if (((ta == TERRAIN_ROAD || ta == TERRAIN_DEPOT) && tb == TERRAIN_WATER) ||
+        ((tb == TERRAIN_ROAD || tb == TERRAIN_DEPOT) && ta == TERRAIN_WATER)) {
+        return false;
+    }
+    if ((tile_is_bridge_deck(m, ax, ay) && tb == TERRAIN_WATER) ||
+        (tile_is_bridge_deck(m, bx, by) && ta == TERRAIN_WATER)) {
+        return false;
+    }
+    return abs((int)m->height[ia] - (int)m->height[ib]) <= 1;
+}
+
+static void map_sync_vertex(map_t* m, int vx, int vy) {
+    if (!m || vx < 0 || vy < 0 || vx > m->w || vy > m->h) return;
+    int vstride = m->w + 1;
+    int tx_arr[4] = { vx - 1, vx, vx, vx - 1 };
+    int ty_arr[4] = { vy - 1, vy - 1, vy, vy };
+    bool touches_water = false;
+    bool touches_bldg = false;
+    float bldg_sum = 0.0f;
+    int bldg_cnt = 0;
+    float sum = 0.0f;
+    int cnt = 0;
+    for (int k = 0; k < 4; k++) {
+        int tx = tx_arr[k], ty = ty_arr[k];
+        if (!map_in_bounds(m, tx, ty)) continue;
+        int idx = ty * m->w + tx;
+        if (m->terrain[idx] == TERRAIN_WATER) touches_water = true;
+        if (m->bldg_at[idx] >= 0) {
+            touches_bldg = true;
+            bldg_sum += (float)m->height[idx];
+            bldg_cnt++;
+        }
+        sum += (float)m->height[idx];
+        cnt++;
+    }
+    if (touches_water) {
+        m->vheight[vy * vstride + vx] = 0.0f;
+    } else if (touches_bldg && bldg_cnt > 0) {
+        m->vheight[vy * vstride + vx] = bldg_sum / (float)bldg_cnt;
+    } else if (cnt > 0) {
+        m->vheight[vy * vstride + vx] = sum / (float)cnt;
+    } else {
+        m->vheight[vy * vstride + vx] = 0.0f;
+    }
+}
+
+static void map_sync_vertices_around_tile(map_t* m, int tx, int ty) {
+    map_sync_vertex(m, tx, ty);
+    map_sync_vertex(m, tx + 1, ty);
+    map_sync_vertex(m, tx + 1, ty + 1);
+    map_sync_vertex(m, tx, ty + 1);
 }
 
 void map_set_terrain(map_t* m, int tx, int ty, terrain_t t) {
@@ -668,6 +767,9 @@ void map_set_terrain(map_t* m, int tx, int ty, terrain_t t) {
     }
     if (t == TERRAIN_DEPOT) {
         depot_upsert(m, tx, ty, (uint8_t)DEPOT_FACTION_NEUTRAL);
+    }
+    if (t == TERRAIN_WATER || prev == TERRAIN_WATER) {
+        map_sync_vertices_around_tile(m, tx, ty);
     }
     m->generation++;
 }
@@ -697,12 +799,119 @@ void map_set_height(map_t* m, int tx, int ty, uint8_t h) {
                 }
             }
         }
+        int vstride = m->w + 1;
+        for (int vy = b->ty; vy <= b->ty + (int)b->h; vy++) {
+            for (int vx = b->tx; vx <= b->tx + (int)b->w; vx++) {
+                if (vx >= 0 && vx <= m->w && vy >= 0 && vy <= m->h) {
+                    m->vheight[vy * vstride + vx] = (float)h;
+                }
+            }
+        }
         if (changed) m->generation++;
         return;
     }
     if (m->height[idx] != h) {
         m->height[idx] = h;
+        map_sync_vertices_around_tile(m, tx, ty);
         m->generation++;
+    }
+}
+
+void map_tile_corner_heights(const map_t* m, int tx, int ty, float out_h[4]) {
+    if (!out_h) return;
+    if (!m || !map_in_bounds(m, tx, ty)) {
+        out_h[0] = out_h[1] = out_h[2] = out_h[3] = 0.0f;
+        return;
+    }
+    int idx = ty * m->w + tx;
+    terrain_t self_t = (terrain_t)m->terrain[idx];
+    if (self_t == TERRAIN_WATER) {
+        out_h[0] = out_h[1] = out_h[2] = out_h[3] = 0.0f;
+        return;
+    }
+    if (m->bldg_at[idx] >= 0 || tile_is_bridge_deck(m, tx, ty)) {
+        float fh = (float)m->height[idx];
+        out_h[0] = out_h[1] = out_h[2] = out_h[3] = fh;
+        return;
+    }
+
+    static const int k_cdx[4] = { 0, 1, 1, 0 };
+    static const int k_cdy[4] = { 0, 0, 1, 1 };
+    bool self_is_road = (self_t == TERRAIN_ROAD || self_t == TERRAIN_DEPOT);
+    int vstride = m->w + 1;
+
+    for (int c = 0; c < 4; c++) {
+        int vx = tx + k_cdx[c];
+        int vy = ty + k_cdy[c];
+        /* Cyclic 2x2 tiles sharing corner (vx, vy): 0=NW, 1=NE, 2=SE, 3=SW */
+        int cx[4] = { vx - 1, vx, vx, vx - 1 };
+        int cy[4] = { vy - 1, vy - 1, vy, vy };
+        bool valid[4];
+        int in_bounds_cnt = 0;
+        for (int k = 0; k < 4; k++) {
+            valid[k] = map_in_bounds(m, cx[k], cy[k]);
+            if (valid[k]) in_bounds_cnt++;
+        }
+
+        int self_k = (c + 2) & 3;
+        bool in_comp[4] = { false, false, false, false };
+        in_comp[self_k] = true;
+        for (int pass = 0; pass < 3; pass++) {
+            for (int k = 0; k < 4; k++) {
+                int kn = (k + 1) & 3;
+                if (!valid[k] || !valid[kn]) continue;
+                if (in_comp[k] == in_comp[kn]) continue;
+                if (tiles_corner_linked(m, cx[k], cy[k], cx[kn], cy[kn])) {
+                    in_comp[k] = true;
+                    in_comp[kn] = true;
+                }
+            }
+        }
+
+        bool has_water = false;
+        bool has_bldg = false;
+        float bldg_sum = 0.0f;
+        int bldg_cnt = 0;
+        bool has_bridge = false;
+        float bridge_sum = 0.0f;
+        int bridge_cnt = 0;
+        float comp_sum = 0.0f;
+        int comp_cnt = 0;
+
+        for (int k = 0; k < 4; k++) {
+            if (!in_comp[k] || !valid[k]) continue;
+            int nidx = cy[k] * m->w + cx[k];
+            comp_cnt++;
+            comp_sum += (float)m->height[nidx];
+            if (m->terrain[nidx] == TERRAIN_WATER) has_water = true;
+            if (m->bldg_at[nidx] >= 0) {
+                has_bldg = true;
+                bldg_sum += (float)m->height[nidx];
+                bldg_cnt++;
+            }
+            if (tile_is_bridge_deck(m, cx[k], cy[k])) {
+                has_bridge = true;
+                bridge_sum += (float)m->height[nidx];
+                bridge_cnt++;
+            }
+        }
+
+        if (self_is_road && has_bridge && bridge_cnt > 0) {
+            out_h[c] = bridge_sum / (float)bridge_cnt;
+        } else if (!self_is_road && has_water) {
+            out_h[c] = 0.0f;
+        } else if (has_bldg && bldg_cnt > 0) {
+            out_h[c] = bldg_sum / (float)bldg_cnt;
+        } else if (comp_cnt == in_bounds_cnt && !has_water) {
+            out_h[c] = m->vheight[vy * vstride + vx];
+        } else if (comp_cnt > 0) {
+            out_h[c] = comp_sum / (float)comp_cnt;
+        } else {
+            out_h[c] = (float)m->height[idx];
+        }
+
+        if (out_h[c] < 0.0f) out_h[c] = 0.0f;
+        if (out_h[c] > (float)MAP_MAX_HEIGHT) out_h[c] = (float)MAP_MAX_HEIGHT;
     }
 }
 
@@ -711,29 +920,161 @@ float map_get_height_at(const map_t* m, float wx, float wy) {
     int tx = (int)floorf(wx);
     int ty = (int)floorf(wy);
     if (!map_in_bounds(m, tx, ty)) return 0.0f;
-    float h0 = (float)m->height[ty * m->w + tx];
-    float fx = (wx - (float)tx) - 0.5f; /* -0.5..+0.5 */
-    float fy = (wy - (float)ty) - 0.5f;
-    float adj = 0.0f;
 
-    int nx = tx + ((fx >= 0.0f) ? 1 : -1);
-    if (map_in_bounds(m, nx, ty)) {
-        int dh = (int)m->height[ty * m->w + nx] - (int)m->height[ty * m->w + tx];
-        if (dh == 1 || dh == -1) {
-            adj += fabsf(fx) * (float)dh;
-        }
+    float ch[4];
+    map_tile_corner_heights(m, tx, ty, ch);
+    float hc = 0.25f * (ch[0] + ch[1] + ch[2] + ch[3]);
+    float fx = wx - (float)tx;
+    float fy = wy - (float)ty;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fx > 1.0f) fx = 1.0f;
+    if (fy < 0.0f) fy = 0.0f;
+    if (fy > 1.0f) fy = 1.0f;
+
+    float out;
+    if (fy <= fx && fx + fy <= 1.0f) {
+        /* North triangle (NW, NE, C) */
+        out = (1.0f - fx - fy) * ch[0] + (fx - fy) * ch[1] + (2.0f * fy) * hc;
+    } else if (fx > fy && fx + fy > 1.0f) {
+        /* East triangle (NE, SE, C) */
+        out = (fx - fy) * ch[1] + (fx + fy - 1.0f) * ch[2] + (2.0f * (1.0f - fx)) * hc;
+    } else if (fy >= fx && fx + fy >= 1.0f) {
+        /* South triangle (SE, SW, C) */
+        out = (fx + fy - 1.0f) * ch[2] + (fy - fx) * ch[3] + (2.0f * (1.0f - fy)) * hc;
+    } else {
+        /* West triangle (SW, NW, C) */
+        out = (fy - fx) * ch[3] + (1.0f - fx - fy) * ch[0] + (2.0f * fx) * hc;
     }
-    int ny = ty + ((fy >= 0.0f) ? 1 : -1);
-    if (map_in_bounds(m, tx, ny)) {
-        int dh = (int)m->height[ny * m->w + tx] - (int)m->height[ty * m->w + tx];
-        if (dh == 1 || dh == -1) {
-            adj += fabsf(fy) * (float)dh;
-        }
-    }
-    float out = h0 + adj;
     if (out < 0.0f) out = 0.0f;
     if (out > (float)MAP_MAX_HEIGHT) out = (float)MAP_MAX_HEIGHT;
     return out;
+}
+
+static bool vertex_locked_for_sculpt(const map_t* m, int vx, int vy) {
+    int cx[4] = { vx - 1, vx, vx, vx - 1 };
+    int cy[4] = { vy - 1, vy - 1, vy, vy };
+    for (int k = 0; k < 4; k++) {
+        if (!map_in_bounds(m, cx[k], cy[k])) continue;
+        int idx = cy[k] * m->w + cx[k];
+        if (m->terrain[idx] == TERRAIN_WATER || m->bldg_at[idx] >= 0) return true;
+    }
+    return false;
+}
+
+void map_recompute_shadows(map_t* m) {
+    if (!m || m->w < 1 || m->h < 1) return;
+    static float tmp_sh[MAP_MAX_VERTS];
+    int vw = m->w + 1;
+    int vh = m->h + 1;
+    const float sun_dx = -0.94f;
+    const float sun_dy =  0.34f;
+    const float tan_sun = 0.34f;
+
+    for (int vy = 0; vy < vh; vy++) {
+        for (int vx = 0; vx < vw; vx++) {
+            float h0 = m->vheight[vy * vw + vx];
+            float max_occl = 0.0f;
+            for (int s = 1; s <= 14; s++) {
+                float sx = (float)vx + sun_dx * (float)s;
+                float sy = (float)vy + sun_dy * (float)s;
+                if (sx < 0.0f || sy < 0.0f || sx > (float)m->w || sy > (float)m->h) break;
+                int ix = (int)floorf(sx);
+                int iy = (int)floorf(sy);
+                if (ix >= m->w) ix = m->w - 1;
+                if (iy >= m->h) iy = m->h - 1;
+                float fx = sx - (float)ix;
+                float fy = sy - (float)iy;
+                float h00 = m->vheight[iy * vw + ix];
+                float h10 = m->vheight[iy * vw + (ix + 1)];
+                float h01 = m->vheight[(iy + 1) * vw + ix];
+                float h11 = m->vheight[(iy + 1) * vw + (ix + 1)];
+                float hs = (h00 * (1.0f - fx) + h10 * fx) * (1.0f - fy) +
+                           (h01 * (1.0f - fx) + h11 * fx) * fy;
+                float occl = hs - (h0 + (float)s * tan_sun);
+                if (occl > max_occl) max_occl = occl;
+            }
+            float shade = max_occl * 0.42f;
+            if (shade > 0.38f) shade = 0.38f;
+            tmp_sh[vy * vw + vx] = 1.0f - shade;
+        }
+    }
+
+    // 1-pass 3x3 smoothing for soft overcast penumbra
+    for (int vy = 0; vy < vh; vy++) {
+        for (int vx = 0; vx < vw; vx++) {
+            float sum = 0.0f;
+            int cnt = 0;
+            for (int dy = -1; dy <= 1; dy++) {
+                int ny = vy + dy;
+                if (ny < 0 || ny >= vh) continue;
+                for (int dx = -1; dx <= 1; dx++) {
+                    int nx = vx + dx;
+                    if (nx < 0 || nx >= vw) continue;
+                    sum += tmp_sh[ny * vw + nx];
+                    cnt++;
+                }
+            }
+            m->vshadow[vy * vw + vx] = (cnt > 0) ? (sum / (float)cnt) : 1.0f;
+        }
+    }
+    m->light_generation = m->generation;
+}
+
+void map_sculpt_height(map_t* m, int tx, int ty, float delta) {
+    if (!m || !map_in_bounds(m, tx, ty) || fabsf(delta) < 1e-5f) return;
+    int vw = m->w + 1;
+    int vh = m->h + 1;
+    float cx = (float)tx + 0.5f;
+    float cy = (float)ty + 0.5f;
+    const float rad = 2.2f;
+    bool changed = false;
+
+    int min_vx = tx - 2; if (min_vx < 0) min_vx = 0;
+    int max_vx = tx + 3; if (max_vx >= vw) max_vx = vw - 1;
+    int min_vy = ty - 2; if (min_vy < 0) min_vy = 0;
+    int max_vy = ty + 3; if (max_vy >= vh) max_vy = vh - 1;
+
+    for (int vy = min_vy; vy <= max_vy; vy++) {
+        for (int vx = min_vx; vx <= max_vx; vx++) {
+            if (vertex_locked_for_sculpt(m, vx, vy)) continue;
+            float d = hypotf((float)vx - cx, (float)vy - cy);
+            if (d > rad) continue;
+            float t = 1.0f - (d / rad);
+            float w = t * t * (3.0f - 2.0f * t);
+            float cur = m->vheight[vy * vw + vx];
+            float nxt = cur + delta * w;
+            if (nxt < 0.0f) nxt = 0.0f;
+            if (nxt > (float)MAP_MAX_HEIGHT) nxt = (float)MAP_MAX_HEIGHT;
+            if (fabsf(nxt - cur) > 1e-5f) {
+                m->vheight[vy * vw + vx] = nxt;
+                changed = true;
+            }
+        }
+    }
+
+    if (!changed) return;
+
+    int min_tx = min_vx - 1; if (min_tx < 0) min_tx = 0;
+    int max_tx = max_vx;     if (max_tx >= m->w) max_tx = m->w - 1;
+    int min_ty = min_vy - 1; if (min_ty < 0) min_ty = 0;
+    int max_ty = max_vy;     if (max_ty >= m->h) max_ty = m->h - 1;
+
+    for (int y = min_ty; y <= max_ty; y++) {
+        for (int x = min_tx; x <= max_tx; x++) {
+            int idx = y * m->w + x;
+            if (m->terrain[idx] == TERRAIN_WATER || m->bldg_at[idx] >= 0) continue;
+            float avg = 0.25f * (
+                m->vheight[y * vw + x] + m->vheight[y * vw + (x + 1)] +
+                m->vheight[(y + 1) * vw + (x + 1)] + m->vheight[(y + 1) * vw + x]
+            );
+            int qi = (int)lroundf(avg);
+            if (qi < 0) qi = 0;
+            if (qi > (int)MAP_MAX_HEIGHT) qi = (int)MAP_MAX_HEIGHT;
+            m->height[idx] = (uint8_t)qi;
+        }
+    }
+    m->generation++;
+    map_recompute_shadows(m);
 }
 
 bool map_step_traversable(const map_t* m, int sx, int sy, int nx, int ny) {
@@ -754,14 +1095,33 @@ bool map_step_traversable(const map_t* m, int sx, int sy, int nx, int ny) {
 
 bool map_screen_to_world_h(const map_t* m, float ix, float iy, iso_vec2_t* out_world) {
     if (!m || !out_world) return false;
-    for (int step = (int)MAP_MAX_HEIGHT * 4; step >= 0; step--) {
-        float fh = (float)step * 0.25f;
+    const float dh_step = 0.20f;
+    const int n_steps = (int)MAP_MAX_HEIGHT * 5;
+    for (int step = n_steps; step >= 0; step--) {
+        float fh = (float)step * dh_step;
         iso_vec2_t wp = iso_screen_to_world(ix, iy + fh * ISO_ELEV_STEP);
         int tx = (int)floorf(wp.x);
         int ty = (int)floorf(wp.y);
         if (map_in_bounds(m, tx, ty)) {
-            if ((float)m->height[ty * m->w + tx] >= fh - 0.01f) {
-                *out_world = wp;
+            float sh = map_get_height_at(m, wp.x, wp.y);
+            if (sh >= fh - 0.01f) {
+                float lo = fh;
+                float hi = fh + dh_step;
+                if (hi > (float)MAP_MAX_HEIGHT) hi = (float)MAP_MAX_HEIGHT;
+                iso_vec2_t best = wp;
+                for (int it = 0; it < 4; it++) {
+                    float mid = 0.5f * (lo + hi);
+                    iso_vec2_t mp = iso_screen_to_world(ix, iy + mid * ISO_ELEV_STEP);
+                    int mtx = (int)floorf(mp.x);
+                    int mty = (int)floorf(mp.y);
+                    if (map_in_bounds(m, mtx, mty) && map_get_height_at(m, mp.x, mp.y) >= mid) {
+                        lo = mid;
+                        best = mp;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                *out_world = best;
                 return true;
             }
         }

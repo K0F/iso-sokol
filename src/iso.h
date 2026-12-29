@@ -7,7 +7,8 @@
 #define ISO_TILE_H 16.0f
 #define ISO_HALF_W 16.0f
 #define ISO_HALF_H 8.0f
-#define ISO_ELEV_STEP 6.0f
+/* 6.5px per elevation tier keeps 2*ISO_HALF_H - 2*ISO_ELEV_STEP = 3.0px > 0 (no back-slope inversion) */
+#define ISO_ELEV_STEP 6.5f
 
 typedef struct {
     float x;

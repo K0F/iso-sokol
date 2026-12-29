@@ -21,7 +21,7 @@ static inline uint32_t abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
 
 static inline uint32_t apply_elev_shade(uint32_t col, uint8_t h) {
     static const float k_mult[4] = { 0.93f, 1.00f, 1.08f, 1.16f };
-    float mult = k_mult[(h <= MAP_MAX_HEIGHT) ? h : MAP_MAX_HEIGHT];
+    float mult = k_mult[(h <= 3u) ? h : 3u];
     if (fabsf(mult - 1.0f) < 1e-3f) return col;
     int r = (int)((float)(col & 0xFFu) * mult);
     int g = (int)((float)((col >> 8) & 0xFFu) * mult);

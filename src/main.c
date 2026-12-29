@@ -1,5 +1,7 @@
+#ifndef _WIN32
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE 1
+#endif
 #endif
 
 #include <math.h>
@@ -12,6 +14,7 @@
 
 #include "atlas.h"
 #include "astar.h"
+#include "campaign.h"
 #include "iso.h"
 #include "map.h"
 #include "osc_audio.h"
@@ -37,6 +40,13 @@ typedef struct {
     render_state_t render;
     render_view_t view;
     osc_audio_t audio;
+    campaign_t campaign;
+    char save_path[512];
+
+    app_screen_t screen;
+    game_mode_t game_mode;
+    int pending_mission;
+    iso_vec2_t menu_cam_base;
 
     uint64_t start_tick;
     uint64_t last_tick;
@@ -65,6 +75,7 @@ typedef struct {
     bool smoke_freeze;
     bool smoke_nofow;
     bool smoke_airstrike;
+    bool cli_smoke_campaign;
     bool cli_no_audio;
     int slog_errors;
     double last_weather_sync_sec;
@@ -76,6 +87,7 @@ static bool g_cli_smoke_march = false;
 static bool g_cli_smoke_freeze = false;
 static bool g_cli_smoke_nofow = false;
 static bool g_cli_smoke_airstrike = false;
+static bool g_cli_smoke_campaign = false;
 static bool g_cli_no_audio = false;
 static bool g_atexit_registered = false;
 static volatile sig_atomic_t g_sig_quit = 0;
@@ -127,6 +139,220 @@ static void reset_army(int count) {
     g_app->last_click_tick = 0u;
 }
 
+static void set_screen(app_screen_t scr) {
+    g_app->screen = scr;
+    g_app->view.screen = (int)scr;
+    g_app->view.game_mode = (int)g_app->game_mode;
+    g_app->view.pending_mission = g_app->pending_mission;
+    g_app->view.campaign = &g_app->campaign;
+    g_app->view.menu_cursor = 0;
+    g_app->view.drag_active = false;
+    g_app->view.paused = (scr == SCREEN_PAUSED);
+    g_app->lmb_down = false;
+    g_app->rmb_down = false;
+}
+
+static void clear_selection(void);
+
+static void set_hq_selected(bool on) {
+    g_app->view.hq_selected = on;
+    if (on) clear_selection();
+}
+
+static int ui_first_enabled(void) {
+    for (int i = 0; i < g_app->view.ui_button_count; i++) {
+        if (g_app->view.ui_buttons[i].enabled) return i;
+    }
+    return -1;
+}
+
+static int ui_active_cursor_index(void) {
+    int cur = g_app->view.menu_cursor;
+    if (cur >= 0 && cur < g_app->view.ui_button_count && g_app->view.ui_buttons[cur].enabled) {
+        return cur;
+    }
+    return ui_first_enabled();
+}
+
+static int ui_move_cursor(int dir) {
+    int n = g_app->view.ui_button_count;
+    if (n <= 0) return -1;
+    int cur = g_app->view.menu_cursor;
+    if (cur < 0 || cur >= n || !g_app->view.ui_buttons[cur].enabled) {
+        return ui_first_enabled();
+    }
+    for (int step = 1; step <= n; step++) {
+        int idx = cur + dir * step;
+        while (idx < 0) idx += n;
+        while (idx >= n) idx -= n;
+        if (g_app->view.ui_buttons[idx].enabled) return idx;
+    }
+    return cur;
+}
+
+static void setup_scenic_world(void) {
+    map_generate_demo(&g_app->map, 128, 128, 42u);
+    astar_ctx_init(&g_app->astar);
+    reset_army(300);
+    iso_vec2_t focus = iso_world_to_screen_h(64.0f, 64.0f,
+                                              map_get_height_at(&g_app->map, 64.0f, 64.0f));
+    g_app->view.cam_x = focus.x;
+    g_app->view.cam_y = focus.y;
+    g_app->view.zoom = 1.55f;
+    g_app->view.campaign = &g_app->campaign;
+    g_app->view.hq_selected = false;
+    g_app->view.brush_mode = 0;
+    g_app->game_mode = GAME_MODE_SANDBOX;
+    g_app->menu_cam_base = focus;
+    g_app->sim_accum = 0.0;
+}
+
+static void start_sandbox(void) {
+    setup_scenic_world();
+    iso_vec2_t focus = iso_world_to_screen_h(58.0f, 64.0f,
+                                              map_get_height_at(&g_app->map, 58.0f, 64.0f));
+    g_app->view.cam_x = focus.x;
+    g_app->view.cam_y = focus.y;
+    g_app->view.zoom = 1.85f;
+    if (g_app->smoke_freeze) {
+        g_app->world.weather.auto_weather = false;
+        g_app->world.weather.auto_temp = false;
+        g_app->world.weather.manual_temp_step = 3u;
+        g_app->world.weather.kind = (uint8_t)WEATHER_STORM;
+        g_app->map.temperature_c = -12.0f;
+        g_app->map.freeze_level = 1.0f;
+        g_app->map.generation++;
+    }
+    if (g_app->smoke_nofow) {
+        g_app->world.fog_enabled = false;
+    }
+    if (g_app->smoke_airstrike) {
+        g_app->world.fog_enabled = false;
+        (void)units_call_airstrike(&g_app->world, &g_app->map, 0u, 62.5f, 64.5f);
+    }
+    int pre_sel = 0;
+    for (int i = 0; i < MAX_UNITS && pre_sel < 10; i++) {
+        unit_t* u = &g_app->world.units[i];
+        if (u->active && u->faction == 0u && fabsf(u->y - 64.0f) < 12.0f) {
+            u->selected = true;
+            pre_sel++;
+        }
+    }
+    if (g_app->smoke_march) {
+        units_order_all_cross_map(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue);
+    }
+    set_screen(SCREEN_PLAYING);
+}
+
+static void launch_campaign_mission(int idx) {
+    if (idx < 0) idx = 0;
+    if (idx >= CAMPAIGN_MISSION_COUNT) idx = CAMPAIGN_MISSION_COUNT - 1;
+    campaign_start_mission(&g_app->campaign, idx, &g_app->map, &g_app->world,
+                           &g_app->astar, &g_app->queue);
+    const campaign_mission_t* ms = campaign_get_mission(idx);
+    float fx = ms ? (float)ms->map_w * 0.36f : 24.0f;
+    float fy = ms ? (float)ms->map_h * 0.5f : 32.0f;
+    iso_vec2_t focus = iso_world_to_screen_h(fx, fy, map_get_height_at(&g_app->map, (int)fx, (int)fy));
+    g_app->view.cam_x = focus.x;
+    g_app->view.cam_y = focus.y;
+    g_app->view.zoom = 1.65f;
+    g_app->view.campaign = &g_app->campaign;
+    g_app->view.hq_selected = false;
+    g_app->view.brush_mode = 0;
+    g_app->game_mode = GAME_MODE_CAMPAIGN;
+    g_app->sim_accum = 0.0;
+    g_app->last_click_unit_id = -1;
+    g_app->last_click_tick = 0u;
+    if (g_app->smoke_nofow) {
+        g_app->world.fog_enabled = false;
+        units_update_fog(&g_app->world, &g_app->map);
+    }
+    set_screen(SCREEN_PLAYING);
+}
+
+static void handle_ui_action(int action) {
+    campaign_t* c = &g_app->campaign;
+    switch ((ui_action_t)action) {
+        case UI_ACT_CONTINUE: {
+            int m = c->current_mission;
+            if (m < 0) m = 0;
+            if (m >= CAMPAIGN_MISSION_COUNT) m = CAMPAIGN_MISSION_COUNT - 1;
+            g_app->pending_mission = m;
+            set_screen(SCREEN_BRIEFING);
+            break;
+        }
+        case UI_ACT_NEW_CAMPAIGN:
+            campaign_new(c);
+            if (g_app->save_path[0]) (void)campaign_save_to_path(c, g_app->save_path);
+            g_app->pending_mission = 0;
+            set_screen(SCREEN_BRIEFING);
+            break;
+        case UI_ACT_MISSION_SELECT:
+            set_screen(SCREEN_MISSION_SELECT);
+            break;
+        case UI_ACT_SANDBOX:
+            start_sandbox();
+            break;
+        case UI_ACT_QUIT:
+            sapp_request_quit();
+            break;
+        case UI_ACT_BACK:
+            set_screen(SCREEN_MAIN_MENU);
+            break;
+        case UI_ACT_DEPLOY:
+            launch_campaign_mission(g_app->pending_mission);
+            break;
+        case UI_ACT_MISSION_0:
+        case UI_ACT_MISSION_1:
+        case UI_ACT_MISSION_2:
+        case UI_ACT_MISSION_3:
+        case UI_ACT_MISSION_4: {
+            int m = action - (int)UI_ACT_MISSION_0;
+            if (m >= 0 && m < CAMPAIGN_MISSION_COUNT && m <= c->unlocked_mission) {
+                g_app->pending_mission = m;
+                set_screen(SCREEN_BRIEFING);
+            }
+            break;
+        }
+        case UI_ACT_RESUME:
+            set_screen(SCREEN_PLAYING);
+            break;
+        case UI_ACT_RESTART:
+            launch_campaign_mission(c->active_mission);
+            break;
+        case UI_ACT_MAIN_MENU:
+            setup_scenic_world();
+            set_screen(SCREEN_MAIN_MENU);
+            break;
+        case UI_ACT_NEXT_MISSION: {
+            int next = c->active_mission + 1;
+            if (next >= CAMPAIGN_MISSION_COUNT || c->campaign_completed) {
+                setup_scenic_world();
+                set_screen(SCREEN_MAIN_MENU);
+            } else {
+                g_app->pending_mission = next;
+                set_screen(SCREEN_BRIEFING);
+            }
+            break;
+        }
+        case UI_ACT_RETRY:
+            launch_campaign_mission(c->active_mission);
+            break;
+        case UI_ACT_HQ_SELECT:
+            set_hq_selected(true);
+            break;
+        case UI_ACT_CANCEL_QUEUE:
+            (void)campaign_hq_cancel_last(c, 0u);
+            break;
+        default:
+            if (action >= (int)UI_ACT_PRODUCE_0 && action <= (int)UI_ACT_PRODUCE_11) {
+                unit_kind_t kind = campaign_produce_kind(action - (int)UI_ACT_PRODUCE_0);
+                (void)campaign_hq_enqueue(c, &g_app->map, &g_app->world, 0u, kind);
+            }
+            break;
+    }
+}
+
 static void clear_selection(void) {
     for (int i = 0; i < MAX_UNITS; i++) {
         g_app->world.units[i].selected = false;
@@ -153,6 +379,7 @@ static sprite_id_t main_building_sprite_id(const building_t* b) {
         case BLDG_FACTORY:      return (sprite_id_t)(SPR_BLDG_FACTORY_OK + st);
         case BLDG_BARN:         return (sprite_id_t)(SPR_BLDG_BARN_OK + st);
         case BLDG_CORNER_BLOCK: return (sprite_id_t)(((b->variant & 1u) ? SPR_BLDG_CORNER1_OK : SPR_BLDG_CORNER0_OK) + st);
+        case BLDG_HQ:           return (sprite_id_t)(SPR_BLDG_HQ_OK + st);
     }
     return SPR_BLDG_HOUSE0_OK;
 }
@@ -167,7 +394,7 @@ static int pick_building_at_screen(float sx, float sy) {
         const building_t* bl = &g_app->map.buildings[b];
         if (!bl->active) continue;
         if (g_app->world.fog_enabled &&
-            units_tile_fog(&g_app->world, 0u, bl->tx, bl->ty) == FOG_UNEXPLORED) continue;
+            units_bldg_fog(&g_app->world, 0u, bl) == FOG_UNEXPLORED) continue;
         float cx = (float)bl->tx + (float)bl->w * 0.5f;
         float cy = (float)bl->ty + (float)bl->h * 0.5f;
         iso_vec2_t p = iso_world_to_screen_h(cx, cy, (float)map_get_height(&g_app->map, bl->tx, bl->ty));
@@ -194,7 +421,8 @@ static int pick_building_at_screen(float sx, float sy) {
     if (map_in_bounds(&g_app->map, tx, ty)) {
         int bid = (int)g_app->map.bldg_at[ty * g_app->map.w + tx];
         if (bid >= 0 && bid < g_app->map.building_count && g_app->map.buildings[bid].active &&
-            (!g_app->world.fog_enabled || units_tile_fog(&g_app->world, 0u, tx, ty) != FOG_UNEXPLORED)) {
+            (!g_app->world.fog_enabled ||
+             units_bldg_fog(&g_app->world, 0u, &g_app->map.buildings[bid]) != FOG_UNEXPLORED)) {
             return bid;
         }
     }
@@ -251,8 +479,16 @@ static void handle_lmb_click(float sx, float sy, bool additive) {
         int bid = pick_building_at_screen(sx, sy);
         if (bid >= 0) {
             const building_t* b = &g_app->map.buildings[bid];
+            if (g_app->game_mode == GAME_MODE_CAMPAIGN &&
+                bid == g_app->campaign.econ[0].hq_bldg_id && b->active) {
+                set_hq_selected(true);
+                g_app->last_click_unit_id = -1;
+                g_app->last_click_tick = 0u;
+                return;
+            }
             if (b->active && b->occupant_count > 0u && b->occupant_faction == 0u) {
                 if (!additive) clear_selection();
+                g_app->view.hq_selected = false;
                 for (int i = 0; i < MAX_UNITS; i++) {
                     unit_t* u = &g_app->world.units[i];
                     if (u->active && u->faction == 0u && u->garrison_bldg == (int8_t)bid) {
@@ -281,6 +517,7 @@ static void handle_lmb_click(float sx, float sy, bool additive) {
     } else {
         if (!additive) clear_selection();
         if (hit_id >= 0) {
+            g_app->view.hq_selected = false;
             g_app->world.units[hit_id].selected = true;
             pulse_selected_path_fade(&g_app->world.units[hit_id]);
         }
@@ -306,6 +543,7 @@ static void select_box(float x0, float y0, float x1, float y1, bool additive) {
             hit = (sp.x >= x0 && sp.x <= x1 && ay >= y0 && ay <= y1);
         }
         if (hit) {
+            g_app->view.hq_selected = false;
             u->selected = true;
             pulse_selected_path_fade(u);
         }
@@ -349,19 +587,29 @@ static void init(void) {
     g_app->smoke_freeze = g_cli_smoke_freeze;
     g_app->smoke_nofow = g_cli_smoke_nofow;
     g_app->smoke_airstrike = g_cli_smoke_airstrike;
+    g_app->cli_smoke_campaign = g_cli_smoke_campaign;
     g_app->cli_no_audio = g_cli_no_audio;
     g_app->last_click_unit_id = -1;
+    campaign_init(&g_app->campaign);
+    if (campaign_default_save_path(g_app->save_path, sizeof(g_app->save_path))) {
+        (void)campaign_load_from_path(&g_app->campaign, g_app->save_path);
+    }
     g_app->last_weather_sync_sec = -10.0;
     g_app->last_elev_tx = -1;
     g_app->last_elev_ty = -1;
 
     if (!g_atexit_registered) {
         atexit(atexit_audio_cleanup);
+#ifdef _WIN32
+        signal(SIGINT, handle_term_signal);
+        signal(SIGTERM, handle_term_signal);
+#else
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = handle_term_signal;
         sigaction(SIGINT, &sa, NULL);
         sigaction(SIGTERM, &sa, NULL);
+#endif
         g_atexit_registered = true;
     }
 
@@ -383,35 +631,10 @@ static void init(void) {
         (void)osc_audio_launch_sc(&g_app->audio, "audio/iso_sokol_audio.scd");
     }
 
-    map_generate_demo(&g_app->map, 128, 128, 42u);
-    astar_ctx_init(&g_app->astar);
-    path_queue_init(&g_app->queue);
-    units_spawn_demo_army(&g_app->world, &g_app->map, 300, 1337u);
-    if (g_app->smoke_freeze) {
-        g_app->world.weather.auto_weather = false;
-        g_app->world.weather.auto_temp = false;
-        g_app->world.weather.manual_temp_step = 3u;
-        g_app->world.weather.kind = (uint8_t)WEATHER_STORM;
-        g_app->map.temperature_c = -12.0f;
-        g_app->map.freeze_level = 1.0f;
-        g_app->map.generation++;
-    }
-    if (g_app->smoke_nofow) {
-        g_app->world.fog_enabled = false;
-    }
-    if (g_app->smoke_airstrike) {
-        g_app->world.fog_enabled = false;
-        (void)units_call_airstrike(&g_app->world, &g_app->map, 0u, 62.5f, 64.5f);
-    }
     atlas_generate(&g_app->atlas);
     render_init(&g_app->render, &g_app->atlas);
 
-    // Frame central bridge, west vanguard, and red east defensive line with shooting ranges
-    iso_vec2_t focus = iso_world_to_screen_h(58.0f, 64.0f, map_get_height_at(&g_app->map, 58.0f, 64.0f));
     g_app->view = (render_view_t){
-        .cam_x = focus.x,
-        .cam_y = focus.y,
-        .zoom = 1.85f,
         .path_mode = 0,          /* FADE default */
         .show_enemy_ranges = true,
         .show_grid = false,
@@ -422,18 +645,13 @@ static void init(void) {
         .sim_speed = 0.66f
     };
 
-    // Select a mixed starter vanguard near the central bridge
-    int pre_sel = 0;
-    for (int i = 0; i < MAX_UNITS && pre_sel < 10; i++) {
-        unit_t* u = &g_app->world.units[i];
-        if (u->active && u->faction == 0u && fabsf(u->y - 64.0f) < 12.0f) {
-            u->selected = true;
-            pre_sel++;
-        }
-    }
-
-    if (g_app->smoke_march) {
-        units_order_all_cross_map(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue);
+    if (g_app->smoke_frames > 0 && g_app->cli_smoke_campaign) {
+        launch_campaign_mission(0);
+    } else if (g_app->smoke_frames > 0) {
+        start_sandbox();
+    } else {
+        setup_scenic_world();
+        set_screen(SCREEN_MAIN_MENU);
     }
 
     g_app->last_tick = stm_now();
@@ -459,27 +677,49 @@ static void frame(void) {
         g_app->fps_frames = 0;
     }
 
+    // Drain & spatialize SuperCollider OSC audio events once per frame
+    double now_sec = stm_sec(stm_since(g_app->start_tick));
     float pan_speed = (420.0f / g_app->view.zoom) * (float)frame_sec;
-    if (g_app->keys[SAPP_KEYCODE_W] || g_app->keys[SAPP_KEYCODE_UP])    g_app->view.cam_y -= pan_speed;
-    if (g_app->keys[SAPP_KEYCODE_S] || g_app->keys[SAPP_KEYCODE_DOWN])  g_app->view.cam_y += pan_speed;
-    if (g_app->keys[SAPP_KEYCODE_A] || g_app->keys[SAPP_KEYCODE_LEFT])  g_app->view.cam_x -= pan_speed;
-    if (g_app->keys[SAPP_KEYCODE_D] || g_app->keys[SAPP_KEYCODE_RIGHT]) g_app->view.cam_x += pan_speed;
 
-    if (!g_app->view.paused) {
+    if (g_app->screen == SCREEN_PLAYING) {
+        if (g_app->keys[SAPP_KEYCODE_W] || g_app->keys[SAPP_KEYCODE_UP])    g_app->view.cam_y -= pan_speed;
+        if (g_app->keys[SAPP_KEYCODE_S] || g_app->keys[SAPP_KEYCODE_DOWN])  g_app->view.cam_y += pan_speed;
+        if (g_app->keys[SAPP_KEYCODE_A] || g_app->keys[SAPP_KEYCODE_LEFT])  g_app->view.cam_x -= pan_speed;
+        if (g_app->keys[SAPP_KEYCODE_D] || g_app->keys[SAPP_KEYCODE_RIGHT]) g_app->view.cam_x += pan_speed;
+    } else if (g_app->screen == SCREEN_MAIN_MENU) {
+        g_app->view.cam_x = g_app->menu_cam_base.x + sinf((float)now_sec * 0.11f) * 90.0f;
+        g_app->view.cam_y = g_app->menu_cam_base.y + cosf((float)now_sec * 0.09f) * 60.0f;
+        g_app->view.anim_time += (float)frame_sec;
+    }
+
+    if (g_app->screen == SCREEN_PLAYING && !g_app->view.paused) {
         double scaled_dt = frame_sec * (double)g_app->view.sim_speed;
         g_app->sim_accum += scaled_dt;
         if (g_app->sim_accum > 0.1) g_app->sim_accum = 0.1;
         int substeps = 0;
         while (g_app->sim_accum >= (double)UNIT_FIXED_DT && substeps < 4) {
             units_tick(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, UNIT_FIXED_DT);
+            if (g_app->game_mode == GAME_MODE_CAMPAIGN) {
+                campaign_tick(&g_app->campaign, &g_app->map, &g_app->world,
+                              &g_app->astar, &g_app->queue, UNIT_FIXED_DT);
+            }
             g_app->sim_accum -= (double)UNIT_FIXED_DT;
             substeps++;
         }
         g_app->view.anim_time += (float)scaled_dt;
+        if (g_app->game_mode == GAME_MODE_CAMPAIGN) {
+            campaign_outcome_t outcome = campaign_check_outcome(&g_app->campaign, &g_app->map);
+            if (outcome == CAMP_OUTCOME_VICTORY) {
+                campaign_on_victory(&g_app->campaign, &g_app->world,
+                                    g_app->save_path[0] ? g_app->save_path : NULL);
+                set_screen(SCREEN_VICTORY);
+            } else if (outcome == CAMP_OUTCOME_DEFEAT) {
+                campaign_on_defeat(&g_app->campaign);
+                set_screen(SCREEN_DEFEAT);
+            }
+        }
     }
 
-    // Drain & spatialize SuperCollider OSC audio events once per frame
-    double now_sec = stm_sec(stm_since(g_app->start_tick));
     osc_audio_emit_events(
         &g_app->audio, &g_app->world,
         g_app->view.cam_x, g_app->view.cam_y, g_app->view.zoom,
@@ -533,10 +773,12 @@ static void event(const sapp_event* ev) {
             break;
 
         case SAPP_EVENTTYPE_KEY_DOWN: {
-            if (g_app->ctrl_down && ev->key_code == SAPP_KEYCODE_A) {
+            if (g_app->ctrl_down && ev->key_code == SAPP_KEYCODE_A &&
+                g_app->screen == SCREEN_PLAYING) {
                 for (int i = 0; i < MAX_UNITS; i++) {
                     unit_t* u = &g_app->world.units[i];
                     if (u->active && u->faction == 0u) {
+                        g_app->view.hq_selected = false;
                         u->selected = true;
                         pulse_selected_path_fade(u);
                     }
@@ -548,6 +790,114 @@ static void event(const sapp_event* ev) {
             if (kc >= 0 && kc < 512) g_app->keys[kc] = true;
             if (ev->key_repeat) break;
 
+            if (g_app->screen != SCREEN_PLAYING) {
+                switch (ev->key_code) {
+                    case SAPP_KEYCODE_UP:
+                    case SAPP_KEYCODE_W:
+                        g_app->view.menu_cursor = ui_move_cursor(-1);
+                        break;
+                    case SAPP_KEYCODE_DOWN:
+                    case SAPP_KEYCODE_S:
+                        g_app->view.menu_cursor = ui_move_cursor(+1);
+                        break;
+                    case SAPP_KEYCODE_ENTER:
+                    case SAPP_KEYCODE_SPACE: {
+                        int idx = ui_active_cursor_index();
+                        if (idx >= 0) handle_ui_action(g_app->view.ui_buttons[idx].action);
+                        break;
+                    }
+                    case SAPP_KEYCODE_ESCAPE:
+                        if (g_app->screen == SCREEN_MISSION_SELECT || g_app->screen == SCREEN_BRIEFING) {
+                            handle_ui_action(UI_ACT_BACK);
+                        } else if (g_app->screen == SCREEN_PAUSED) {
+                            handle_ui_action(UI_ACT_RESUME);
+                        } else if (g_app->screen == SCREEN_VICTORY || g_app->screen == SCREEN_DEFEAT) {
+                            handle_ui_action(UI_ACT_MAIN_MENU);
+                        }
+                        break;
+                    default: break;
+                }
+                break;
+            }
+
+            // Shared camera/HUD/audio keys (legal in both Sandbox and Campaign)
+            switch (ev->key_code) {
+                case SAPP_KEYCODE_E:
+                    g_app->view.show_enemy_ranges = !g_app->view.show_enemy_ranges;
+                    break;
+                case SAPP_KEYCODE_P:
+                    g_app->view.path_mode = (g_app->view.path_mode + 1) % 3;
+                    break;
+                case SAPP_KEYCODE_U: {
+                    bool want = !g_app->audio.enabled;
+                    osc_audio_set_enabled(&g_app->audio, want);
+                    if (g_app->audio.enabled && !g_app->cli_no_audio && g_app->smoke_frames <= 0) {
+                        (void)osc_audio_launch_sc(&g_app->audio, "audio/iso_sokol_audio.scd");
+                    }
+                    g_app->last_weather_sync_sec = -10.0;
+                    g_app->view.audio_enabled = (g_app->audio.enabled && g_app->audio.sock_fd >= 0);
+                    break;
+                }
+                case SAPP_KEYCODE_G:
+                    g_app->view.show_grid = !g_app->view.show_grid;
+                    break;
+                case SAPP_KEYCODE_H:
+                    g_app->view.show_hud = !g_app->view.show_hud;
+                    break;
+                case SAPP_KEYCODE_LEFT_BRACKET:
+                    g_app->view.sim_speed -= 0.10f;
+                    if (g_app->view.sim_speed < 0.25f) g_app->view.sim_speed = 0.25f;
+                    break;
+                case SAPP_KEYCODE_RIGHT_BRACKET:
+                    g_app->view.sim_speed += 0.10f;
+                    if (g_app->view.sim_speed > 2.00f) g_app->view.sim_speed = 2.00f;
+                    break;
+                case SAPP_KEYCODE_0:
+                    g_app->view.sim_speed = 0.66f;
+                    break;
+                case SAPP_KEYCODE_ESCAPE:
+                    if (g_app->view.brush_mode != 0) g_app->view.brush_mode = 0;
+                    else set_screen(SCREEN_PAUSED);
+                    break;
+                default: break;
+            }
+
+            if (g_app->game_mode == GAME_MODE_CAMPAIGN) {
+                switch (ev->key_code) {
+                    case SAPP_KEYCODE_TAB:
+                        set_hq_selected(true);
+                        break;
+                    case SAPP_KEYCODE_BACKSPACE:
+                        (void)campaign_hq_cancel_last(&g_app->campaign, 0u);
+                        break;
+                    case SAPP_KEYCODE_J: {
+                        if (g_app->campaign.econ[0].req >= 120.0f &&
+                            g_app->world.air_cd[0] <= 0.0f) {
+                            iso_vec2_t iso = screen_to_iso(g_app->mouse_x, g_app->mouse_y);
+                            iso_vec2_t wp = { 0 };
+                            if (map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wp)) {
+                                if (units_call_airstrike(&g_app->world, &g_app->map, 0u, wp.x, wp.y)) {
+                                    g_app->campaign.econ[0].req -= 120.0f;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case SAPP_KEYCODE_SPACE:
+                        g_app->view.paused = !g_app->view.paused;
+                        break;
+                    default:
+                        if (kc >= (int)SAPP_KEYCODE_F1 && kc <= (int)SAPP_KEYCODE_F12) {
+                            int slot = kc - (int)SAPP_KEYCODE_F1;
+                            (void)campaign_hq_enqueue(&g_app->campaign, &g_app->map,
+                                                      &g_app->world, 0u, campaign_produce_kind(slot));
+                        }
+                        break;
+                }
+                break;
+            }
+
+            // Sandbox-only debug, editor, climate & free-airstrike tools
             switch (ev->key_code) {
                 case SAPP_KEYCODE_1: reset_army(100); break;
                 case SAPP_KEYCODE_2: reset_army(300); break;
@@ -609,48 +959,11 @@ static void event(const sapp_event* ev) {
                     }
                     break;
                 }
-                case SAPP_KEYCODE_E:
-                    g_app->view.show_enemy_ranges = !g_app->view.show_enemy_ranges;
-                    break;
-                case SAPP_KEYCODE_P:
-                    g_app->view.path_mode = (g_app->view.path_mode + 1) % 3;
-                    break;
-                case SAPP_KEYCODE_U: {
-                    bool want = !g_app->audio.enabled;
-                    osc_audio_set_enabled(&g_app->audio, want);
-                    if (g_app->audio.enabled && !g_app->cli_no_audio && g_app->smoke_frames <= 0) {
-                        (void)osc_audio_launch_sc(&g_app->audio, "audio/iso_sokol_audio.scd");
-                    }
-                    g_app->last_weather_sync_sec = -10.0;
-                    g_app->view.audio_enabled = (g_app->audio.enabled && g_app->audio.sock_fd >= 0);
-                    break;
-                }
-                case SAPP_KEYCODE_G:
-                    g_app->view.show_grid = !g_app->view.show_grid;
-                    break;
-                case SAPP_KEYCODE_H:
-                    g_app->view.show_hud = !g_app->view.show_hud;
-                    break;
                 case SAPP_KEYCODE_SPACE:
                     g_app->view.paused = !g_app->view.paused;
                     break;
-                case SAPP_KEYCODE_LEFT_BRACKET:
-                    g_app->view.sim_speed -= 0.10f;
-                    if (g_app->view.sim_speed < 0.25f) g_app->view.sim_speed = 0.25f;
-                    break;
-                case SAPP_KEYCODE_RIGHT_BRACKET:
-                    g_app->view.sim_speed += 0.10f;
-                    if (g_app->view.sim_speed > 2.00f) g_app->view.sim_speed = 2.00f;
-                    break;
-                case SAPP_KEYCODE_0:
-                    g_app->view.sim_speed = 0.66f;
-                    break;
                 case SAPP_KEYCODE_Q:
                     sapp_request_quit();
-                    break;
-                case SAPP_KEYCODE_ESCAPE:
-                    if (g_app->view.brush_mode != 0) g_app->view.brush_mode = 0;
-                    else sapp_request_quit();
                     break;
                 default: break;
             }
@@ -664,6 +977,41 @@ static void event(const sapp_event* ev) {
         case SAPP_EVENTTYPE_MOUSE_DOWN: {
             g_app->mouse_x = ev->mouse_x;
             g_app->mouse_y = ev->mouse_y;
+            g_app->view.mouse_x = ev->mouse_x;
+            g_app->view.mouse_y = ev->mouse_y;
+            bool in_campaign_ui = (g_app->screen == SCREEN_PLAYING &&
+                                   g_app->game_mode == GAME_MODE_CAMPAIGN);
+            if (g_app->screen != SCREEN_PLAYING || in_campaign_ui) {
+                int act = ui_hit_test(g_app->view.ui_buttons, g_app->view.ui_button_count,
+                                      ev->mouse_x, ev->mouse_y);
+                if (act >= 0) {
+                    for (int i = 0; i < g_app->view.ui_button_count; i++) {
+                        if (g_app->view.ui_buttons[i].action == act) {
+                            g_app->view.menu_cursor = i;
+                            break;
+                        }
+                    }
+                    g_app->lmb_down = false;
+                    g_app->rmb_down = false;
+                    g_app->view.drag_active = false;
+                    if (ev->mouse_button == SAPP_MOUSEBUTTON_LEFT ||
+                        (ev->mouse_button == SAPP_MOUSEBUTTON_RIGHT && act == (int)UI_ACT_CANCEL_QUEUE)) {
+                        handle_ui_action(act);
+                    }
+                    break;
+                }
+                if (in_campaign_ui &&
+                    (ui_point_in_any_button(g_app->view.ui_buttons, g_app->view.ui_button_count,
+                                            ev->mouse_x, ev->mouse_y) ||
+                     ev->mouse_y <= 62.0f ||
+                     (g_app->view.ui_button_count > 1 && ev->mouse_y >= (float)sapp_height() - 56.0f))) {
+                    g_app->lmb_down = false;
+                    g_app->rmb_down = false;
+                    g_app->view.drag_active = false;
+                    break;
+                }
+            }
+            if (g_app->screen != SCREEN_PLAYING) break;
             if (ev->mouse_button == SAPP_MOUSEBUTTON_MIDDLE) {
                 g_app->mmb_down = true;
                 g_app->mmb_last_x = ev->mouse_x;
@@ -707,6 +1055,18 @@ static void event(const sapp_event* ev) {
                     paint_elev_at_screen(ev->mouse_x, ev->mouse_y, -1);
                 } else if (g_app->view.brush_mode != 0) {
                     paint_at_screen(ev->mouse_x, ev->mouse_y, TERRAIN_GRASS);
+                } else if (g_app->game_mode == GAME_MODE_CAMPAIGN && g_app->view.hq_selected) {
+                    iso_vec2_t iso = screen_to_iso(ev->mouse_x, ev->mouse_y);
+                    iso_vec2_t wp = { 0 };
+                    if (map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wp)) {
+                        int tx = (int)floorf(wp.x);
+                        int ty = (int)floorf(wp.y);
+                        if (tx < 0) tx = 0;
+                        if (ty < 0) ty = 0;
+                        if (tx >= g_app->map.w) tx = g_app->map.w - 1;
+                        if (ty >= g_app->map.h) ty = g_app->map.h - 1;
+                        campaign_hq_set_rally(&g_app->campaign, &g_app->map, 0u, tx, ty);
+                    }
                 } else {
                     int bid = pick_building_at_screen(ev->mouse_x, ev->mouse_y);
                     if (bid >= 0) {
@@ -726,6 +1086,9 @@ static void event(const sapp_event* ev) {
         case SAPP_EVENTTYPE_MOUSE_UP: {
             g_app->mouse_x = ev->mouse_x;
             g_app->mouse_y = ev->mouse_y;
+            g_app->view.mouse_x = ev->mouse_x;
+            g_app->view.mouse_y = ev->mouse_y;
+            if (g_app->screen != SCREEN_PLAYING) break;
             if (ev->mouse_button == SAPP_MOUSEBUTTON_MIDDLE) {
                 g_app->mmb_down = false;
             } else if (ev->mouse_button == SAPP_MOUSEBUTTON_LEFT) {
@@ -748,6 +1111,9 @@ static void event(const sapp_event* ev) {
         case SAPP_EVENTTYPE_MOUSE_MOVE: {
             g_app->mouse_x = ev->mouse_x;
             g_app->mouse_y = ev->mouse_y;
+            g_app->view.mouse_x = ev->mouse_x;
+            g_app->view.mouse_y = ev->mouse_y;
+            if (g_app->screen != SCREEN_PLAYING) break;
             if (g_app->mmb_down) {
                 float dx = ev->mouse_x - g_app->mmb_last_x;
                 float dy = ev->mouse_y - g_app->mmb_last_y;
@@ -776,6 +1142,7 @@ static void event(const sapp_event* ev) {
             break;
         }
         case SAPP_EVENTTYPE_MOUSE_SCROLL: {
+            if (g_app->screen != SCREEN_PLAYING) break;
             iso_vec2_t before = screen_to_iso(ev->mouse_x, ev->mouse_y);
             float factor = (ev->scroll_y > 0.0f) ? 1.15f : (1.0f / 1.15f);
             float nz = g_app->view.zoom * factor;
@@ -818,6 +1185,8 @@ sapp_desc sokol_main(int argc, char* argv[]) {
             g_cli_smoke_nofow = true;
         } else if (strcmp(argv[i], "--smoke-airstrike") == 0) {
             g_cli_smoke_airstrike = true;
+        } else if (strcmp(argv[i], "--smoke-campaign") == 0) {
+            g_cli_smoke_campaign = true;
         } else if (strcmp(argv[i], "--no-audio") == 0) {
             g_cli_no_audio = true;
         }
@@ -830,7 +1199,7 @@ sapp_desc sokol_main(int argc, char* argv[]) {
         .event_cb = event,
         .width = 1280,
         .height = 720,
-        .window_title = "iso-sokol — C&C Tiny Tactical Engine",
+        .window_title = "iso-sokol " ISO_SOKOL_VERSION " — C&C Tiny Tactical Engine",
         .icon.sokol_default = true,
         .logger.func = app_log_func
     };

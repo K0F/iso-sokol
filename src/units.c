@@ -1,4 +1,6 @@
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "units.h"
 #include "iso.h"
 
@@ -6,7 +8,14 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 
 #define PI_F 3.14159265358979323846f
 #define TWO_PI_F 6.28318530717958647692f
@@ -15,9 +24,17 @@
 #define TICK_ASTAR_PATH_BUDGET 64
 
 static double monotonic_us(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = { 0 };
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (freq.QuadPart > 0) ? ((double)now.QuadPart * 1e6 / (double)freq.QuadPart) : 0.0;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+#endif
 }
 
 static uint32_t lcg_next(uint32_t* s) {
@@ -1717,9 +1734,12 @@ static void kill_unit(
         }
     }
 
-    if (m && vf < 2u) {
-        uint8_t opp_f = (vf == 0u) ? 1u : 0u;
-        w->bounty_earned[opp_f] += unit_kill_bounty(vk);
+    if (vf < 2u) {
+        w->kia_by_faction[vf]++;
+        if (m) {
+            uint8_t opp_f = (vf == 0u) ? 1u : 0u;
+            w->bounty_earned[opp_f] += unit_kill_bounty(vk);
+        }
     }
 
     if (killer_id >= 0 && killer_id < MAX_UNITS && w->units[killer_id].active) {
@@ -1729,6 +1749,9 @@ static void kill_unit(
         uint16_t xp_gain = v_veh ? 110u : 60u;
         if (k->xp < (uint16_t)(60000u - xp_gain)) k->xp = (uint16_t)(k->xp + xp_gain);
         k->rank = unit_rank_from_xp(k->xp);
+        if (k->rank > prev_rank && k->faction < 2u) {
+            w->promotions_by_faction[k->faction]++;
+        }
         k->morale += 8.0f;
         if (k->morale > 100.0f) k->morale = 100.0f;
         push_audio_event(w, k->x, k->y, AUDIO_EVT_PSYCH, 2u, (k->rank > prev_rank) ? 1u : 0u);

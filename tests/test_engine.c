@@ -1,4 +1,6 @@
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
@@ -7,9 +9,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #include "iso.h"
 #include "map.h"
@@ -2369,6 +2378,17 @@ static void test_m3a_fix_target_bldg_cancels_pending_path(void) {
 }
 
 static void test_m3a_fix_osc_shutdown_process_group(void) {
+#ifdef _WIN32
+    // Windows uses Win32 handles + Winsock2: verify clean socket open and shutdown
+    osc_audio_t audio;
+    osc_audio_init(&audio, "127.0.0.1", 57128, true);
+    ASSERT_TRUE(audio.enabled);
+    ASSERT_TRUE(audio.sock_fd >= 0);
+    osc_audio_shutdown(&audio);
+    ASSERT_TRUE(!audio.enabled);
+    ASSERT_EQ_INT(audio.sock_fd, -1);
+    ASSERT_EQ_INT(audio.sc_pid, -1);
+#else
     // Leader dies immediately while grandchild stays alive in same process group (scsynth pattern)
     pid_t pid = fork();
     ASSERT_TRUE(pid >= 0);
@@ -2400,6 +2420,7 @@ static void test_m3a_fix_osc_shutdown_process_group(void) {
         nanosleep(&ts2, NULL);
     }
     ASSERT_TRUE(!alive);
+#endif
 }
 
 static void test_m3ap_elevation_astar_cliffs_and_los(void) {
@@ -4568,6 +4589,10 @@ static void test_campaign_5_missions_victory_defeat_and_veteran_carryover(void) 
             ASSERT_NEAR(m->freeze_level, 1.0f, 0.01);
             ASSERT_NEAR(m->temperature_c, -12.0f, 0.01);
         }
+        if (i == 4) {
+            ASSERT_NEAR(m->freeze_level, 0.70f, 0.01);
+            ASSERT_NEAR(m->temperature_c, -6.0f, 0.01);
+        }
     }
 
     // Frontier victory: award 3 survivors XP/frags, damage them, collapse enemy HQ
@@ -4667,19 +4692,29 @@ static void test_campaign_save_load_reserve_and_replay_protection(void) {
     ASSERT_EQ_INT(c->roster_count, snap_n);
     ASSERT_EQ_INT(memcmp(snap, c->roster, sizeof(veteran_entry_t) * (size_t)snap_n), 0);
 
-    // Real file round-trip
-    const char* path = "/tmp/iso_sokol_test_camp.sav";
+    // Real file round-trip (including atomic overwrite of existing save)
+    char path[256];
+    char bad[256];
+#ifdef _WIN32
+    const char* tmpdir = getenv("TEMP");
+    if (!tmpdir || !*tmpdir) tmpdir = ".";
+    snprintf(path, sizeof(path), "%s\\iso_sokol_test_camp.sav", tmpdir);
+    snprintf(bad, sizeof(bad), "%s\\iso_sokol_test_corrupt.sav", tmpdir);
+#else
+    snprintf(path, sizeof(path), "/tmp/iso_sokol_test_camp.sav");
+    snprintf(bad, sizeof(bad), "/tmp/iso_sokol_test_corrupt.sav");
+#endif
     ASSERT_TRUE(campaign_save_to_path(c, path));
+    ASSERT_TRUE(campaign_save_to_path(c, path)); /* atomic overwrite */
     ASSERT_TRUE(campaign_load_from_path(loaded, path));
     ASSERT_EQ_INT(loaded->unlocked_mission, c->unlocked_mission);
     ASSERT_EQ_INT(loaded->current_mission, c->current_mission);
     ASSERT_EQ_INT(loaded->missions_won, c->missions_won);
     ASSERT_EQ_INT(loaded->roster_count, c->roster_count);
     ASSERT_EQ_INT(memcmp(snap, loaded->roster, sizeof(veteran_entry_t) * (size_t)snap_n), 0);
-    (void)unlink(path);
+    (void)remove(path);
 
     // Corrupt / truncated / out-of-range save falls back to clean defaults
-    const char* bad = "/tmp/iso_sokol_test_corrupt.sav";
     FILE* fp = fopen(bad, "w");
     ASSERT_TRUE(fp != NULL);
     fprintf(fp, "%s\nunlocked 99\nroster_count 9999\nu 99 500 2 9\n",
@@ -4689,7 +4724,7 @@ static void test_campaign_save_load_reserve_and_replay_protection(void) {
     ASSERT_EQ_INT(loaded->unlocked_mission, 0);
     ASSERT_EQ_INT(loaded->current_mission, 0);
     ASSERT_EQ_INT(loaded->roster_count, 0);
-    (void)unlink(bad);
+    (void)remove(bad);
 
     free(loaded); free(c); free(w); free(q); free(astar); free(m);
 }
@@ -4708,14 +4743,27 @@ static void test_ui_hit_test_bounds_and_disabled(void) {
     ASSERT_EQ_INT(ui_hit_test(btns, 3, 111.0f, 20.0f), -1);
     ASSERT_EQ_INT(ui_hit_test(btns, 3, 240.0f, 20.0f), 9);
     ASSERT_EQ_INT(ui_hit_test(NULL, 0, 50.0f, 20.0f), -1);
+    ASSERT_TRUE(ui_point_in_any_button(btns, 3, 50.0f, 60.0f)); /* catches disabled button */
+    ASSERT_TRUE(!ui_point_in_any_button(btns, 3, 5.0f, 60.0f));
+    ASSERT_EQ_INT(strcmp(campaign_kind_label(UNIT_TANK), "TNK"), 0);
+    ASSERT_EQ_INT(strcmp(campaign_kind_label(UNIT_ARTILLERY), "ART"), 0);
+    ASSERT_EQ_INT(strcmp(campaign_kind_label(UNIT_DRONE), "DRN"), 0);
 }
 #endif
 
 #ifdef BENCH_MODE
 static double now_us(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = { 0 };
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (freq.QuadPart > 0) ? ((double)now.QuadPart * 1e6 / (double)freq.QuadPart) : 0.0;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+#endif
 }
 
 static int cmp_double(const void* a, const void* b) {

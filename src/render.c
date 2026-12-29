@@ -141,6 +141,208 @@ static void push_semplice_text(
     }
 }
 
+// Integer-scaled Semplice Regular 8px text for crisp retro menu/HUD typography
+static void push_semplice_text_scaled(
+    render_state_t* r, const atlas_t* atlas,
+    float x, float y, const char* text, uint32_t color, int scale)
+{
+    if (scale < 1) scale = 1;
+    if (scale > 3) scale = 3;
+    float cx = floorf(x);
+    float cy = floorf(y);
+    float sc = (float)scale;
+    for (const unsigned char* p = (const unsigned char*)text; *p; p++) {
+        unsigned char ch = *p;
+        if (ch == '\n') {
+            cx = floorf(x);
+            cy += (float)ATLAS_FONT_LINE_H * sc;
+            continue;
+        }
+        if (ch < ATLAS_FONT_FIRST || ch >= ATLAS_FONT_FIRST + ATLAS_FONT_COUNT) {
+            cx += 4.0f * sc;
+            continue;
+        }
+        int gi = (int)ch - ATLAS_FONT_FIRST;
+        if (gi > 0 && r->inst_count < r->inst_limit) {
+            const sprite_rect_t* sr = &atlas->rects[SPR_FONT_BASE + gi];
+            r->instances[r->inst_count++] = (sprite_instance_t){
+                .x = cx + (float)atlas->font_xoff[gi] * sc,
+                .y = cy + (float)atlas->font_yoff[gi] * sc,
+                .w = sr->w * sc,
+                .h = sr->h * sc,
+                .u0 = sr->u0,
+                .v0 = sr->v0,
+                .u1 = sr->u1,
+                .v1 = sr->v1,
+                .color = color
+            };
+        }
+        cx += (float)atlas->font_adv[gi] * sc;
+    }
+}
+
+static char s_ui_labels[24][96];
+
+static void ui_btn_push(
+    render_view_t* view, float x, float y, float w, float h,
+    ui_action_t action, const char* label, bool enabled)
+{
+    int i = view->ui_button_count;
+    if (i >= (int)(sizeof(view->ui_buttons) / sizeof(view->ui_buttons[0]))) return;
+    view->ui_buttons[i] = (ui_button_t){
+        .x = x, .y = y, .w = w, .h = h,
+        .action = (int)action, .label = label, .enabled = enabled
+    };
+    view->ui_button_count = i + 1;
+}
+
+// Shared button layout used by both render.c drawing and main.c hit-testing (zero click drift)
+void render_build_ui(
+    render_view_t* view, const map_t* m, const unit_world_t* w, float vp_w, float vp_h)
+{
+    if (!view) return;
+    view->ui_button_count = 0;
+    const campaign_t* c = view->campaign;
+    app_screen_t scr = (app_screen_t)view->screen;
+
+    if (scr == SCREEN_PLAYING && view->game_mode != GAME_MODE_CAMPAIGN) return;
+
+    if (scr == SCREEN_PLAYING && c) {
+        const faction_econ_t* e = &c->econ[0];
+        bool hq_alive = (e->hq_bldg_id >= 0 && m && e->hq_bldg_id < m->building_count &&
+                         m->buildings[e->hq_bldg_id].active && m->buildings[e->hq_bldg_id].hp > 0.0f);
+        int pop = 0;
+        if (w) {
+            for (int i = 0; i < MAX_UNITS; i++) {
+                if (w->units[i].active && w->units[i].faction == 0u) pop++;
+            }
+        }
+        ui_btn_push(view, vp_w - 74.0f, 6.0f, 66.0f, 18.0f,
+                    UI_ACT_HQ_SELECT, "[HQ] TAB", hq_alive);
+
+        int sel_count = 0;
+        if (w) {
+            for (int i = 0; i < MAX_UNITS; i++) {
+                if (w->units[i].active && w->units[i].selected) sel_count++;
+            }
+        }
+        if (!view->hq_selected && sel_count > 0) return;
+
+        float gap = 4.0f;
+        float card_w = (vp_w - 16.0f - gap * 11.0f) / 12.0f;
+        if (card_w < 42.0f) card_w = 42.0f;
+        float card_y = vp_h - 34.0f;
+        for (int i = 0; i < CAMP_PRODUCE_COUNT; i++) {
+            unit_kind_t kind = campaign_produce_kind(i);
+            uint32_t cost = campaign_unit_cost(kind);
+            bool can = hq_alive && e->queue_count < HQ_QUEUE_MAX &&
+                       e->req >= (float)cost && pop + e->queue_count < e->pop_cap;
+            int idx = view->ui_button_count;
+            snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]), "F%d %s %u",
+                     i + 1, campaign_produce_label(i), (unsigned)cost);
+            ui_btn_push(view, 8.0f + (float)i * (card_w + gap), card_y, card_w, 30.0f,
+                        (ui_action_t)(UI_ACT_PRODUCE_0 + i), s_ui_labels[idx], can);
+        }
+        ui_btn_push(view, vp_w - 132.0f, vp_h - 56.0f, 124.0f, 18.0f,
+                    UI_ACT_CANCEL_QUEUE, "BSP: CANCEL Q", e->queue_count > 0);
+        return;
+    }
+
+    float pw = (vp_w - 48.0f < 760.0f) ? (vp_w - 48.0f) : 760.0f;
+    if (pw < 260.0f) pw = 260.0f;
+    float bx = (vp_w - pw) * 0.5f;
+    float bw = pw - 80.0f;
+    float mx = (vp_w - bw) * 0.5f;
+    float bh = 38.0f;
+    float gap = 10.0f;
+    int idx = 0;
+
+    switch (scr) {
+        case SCREEN_MAIN_MENU: {
+            float by = vp_h * 0.31f;
+            int cont_m = 1;
+            if (c) {
+                cont_m = c->current_mission + 1;
+                if (cont_m < 1) cont_m = 1;
+                if (cont_m > CAMPAIGN_MISSION_COUNT) cont_m = CAMPAIGN_MISSION_COUNT;
+            }
+            snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
+                     "CONTINUE CAMPAIGN  OP.%02d (%d VET)", cont_m, c ? c->roster_count : 0);
+            bool has_save = c && (c->unlocked_mission > 0 || c->missions_won > 0 || c->roster_count > 0);
+            ui_btn_push(view, mx, by, bw, bh, UI_ACT_CONTINUE, s_ui_labels[idx], has_save);
+            idx++;
+            ui_btn_push(view, mx, by + (float)idx++ * (bh + gap), bw, bh,
+                        UI_ACT_NEW_CAMPAIGN, "NEW CAMPAIGN", true);
+            ui_btn_push(view, mx, by + (float)idx++ * (bh + gap), bw, bh,
+                        UI_ACT_MISSION_SELECT, "MISSION SELECT", true);
+            ui_btn_push(view, mx, by + (float)idx++ * (bh + gap), bw, bh,
+                        UI_ACT_SANDBOX, "SANDBOX BATTLE", true);
+            ui_btn_push(view, mx, by + (float)idx++ * (bh + gap), bw, bh,
+                        UI_ACT_QUIT, "QUIT", true);
+            break;
+        }
+        case SCREEN_MISSION_SELECT: {
+            float by = vp_h * 0.20f;
+            static const char* k_wnames[4] = { "CLEAR", "RAIN", "FOG", "STORM" };
+            for (int i = 0; i < CAMPAIGN_MISSION_COUNT; i++) {
+                const campaign_mission_t* ms = campaign_get_mission(i);
+                int wni = (ms->weather < 4u) ? (int)ms->weather : 0;
+                const char* badge = (c && c->missions_won > i) ? "DONE" :
+                                    ((c && i <= c->unlocked_mission) ? "OPEN" : "LOCK");
+                snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
+                         "OP.%02d %-17s %dx%d %s %+3.0fC EHQ:%4.0f [%s]",
+                         i + 1, ms->title + 6, ms->map_w, ms->map_h,
+                         k_wnames[wni], ms->temp_c, ms->enemy_hq_hp, badge);
+                bool unlocked = c && (i <= c->unlocked_mission);
+                ui_btn_push(view, bx + 20.0f, by + (float)i * (bh + 8.0f), pw - 40.0f, bh,
+                            (ui_action_t)(UI_ACT_MISSION_0 + i), s_ui_labels[idx], unlocked);
+                idx++;
+            }
+            float back_y = by + (float)CAMPAIGN_MISSION_COUNT * (bh + 8.0f) + 12.0f;
+            ui_btn_push(view, mx, back_y, bw, bh, UI_ACT_BACK, "BACK", true);
+            break;
+        }
+        case SCREEN_BRIEFING: {
+            float by = vp_h * 0.66f;
+            ui_btn_push(view, mx, by, bw, bh, UI_ACT_DEPLOY, "DEPLOY  [ENTER]", true);
+            ui_btn_push(view, mx, by + bh + gap, bw, bh, UI_ACT_BACK, "BACK  [ESC]", true);
+            break;
+        }
+        case SCREEN_PAUSED: {
+            float by = vp_h * 0.42f;
+            ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                        UI_ACT_RESUME, "RESUME  [ESC]", true);
+            if (view->game_mode == GAME_MODE_CAMPAIGN) {
+                ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                            UI_ACT_RESTART, "RESTART MISSION", true);
+            }
+            ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                        UI_ACT_MAIN_MENU, "MAIN MENU", true);
+            ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                        UI_ACT_QUIT, "QUIT", true);
+            break;
+        }
+        case SCREEN_VICTORY: {
+            float by = vp_h * 0.57f;
+            bool done = c && c->campaign_completed;
+            ui_btn_push(view, mx, by, bw, bh,
+                        done ? UI_ACT_MAIN_MENU : UI_ACT_NEXT_MISSION,
+                        done ? "CAMPAIGN COMPLETE - MAIN MENU" : "NEXT MISSION  [ENTER]", true);
+            ui_btn_push(view, mx, by + bh + gap, bw, bh, UI_ACT_RETRY, "REPLAY MISSION", true);
+            ui_btn_push(view, mx, by + (float)2 * (bh + gap), bw, bh,
+                        UI_ACT_MAIN_MENU, "MAIN MENU", true);
+            break;
+        }
+        case SCREEN_DEFEAT: {
+            float by = vp_h * 0.57f;
+            ui_btn_push(view, mx, by, bw, bh, UI_ACT_RETRY, "RETRY MISSION  [ENTER]", true);
+            ui_btn_push(view, mx, by + bh + gap, bw, bh, UI_ACT_MAIN_MENU, "MAIN MENU", true);
+            break;
+        }
+        default: break;
+    }
+}
+
 static void shell_sort_items(render_sort_item_t* arr, int n) {
     for (int gap = n >> 1; gap > 0; gap >>= 1) {
         for (int i = gap; i < n; i++) {
@@ -673,6 +875,7 @@ static sprite_id_t building_sprite_id(const building_t* b) {
         case BLDG_FACTORY:      return (sprite_id_t)(SPR_BLDG_FACTORY_OK + st);
         case BLDG_BARN:         return (sprite_id_t)(SPR_BLDG_BARN_OK + st);
         case BLDG_CORNER_BLOCK: return (sprite_id_t)(((b->variant & 1u) ? SPR_BLDG_CORNER1_OK : SPR_BLDG_CORNER0_OK) + st);
+        case BLDG_HQ:           return (sprite_id_t)(SPR_BLDG_HQ_OK + st);
     }
     return SPR_BLDG_HOUSE0_OK;
 }
@@ -741,8 +944,8 @@ static void emit_iso_circle_lines(
 
 static void draw_overlays(
     sgl_pipeline overlay_pip,
-    const map_t* m, const unit_world_t* w, const render_view_t* view,
-    iso_tile_bounds_t bounds, float vp_w, float vp_h)
+    const map_t* m, const unit_world_t* w, const campaign_t* camp,
+    const render_view_t* view, iso_tile_bounds_t bounds, float vp_w, float vp_h)
 {
     sgl_defaults();
     sgl_load_pipeline(overlay_pip);
@@ -913,6 +1116,40 @@ static void draw_overlays(
             }
         }
         sgl_end();
+    }
+
+    // 3b. Campaign HQ rally line + flag marker (dashed green line from player HQ to rally tile)
+    if (camp && view->game_mode == GAME_MODE_CAMPAIGN && view->hq_selected && view->show_hud) {
+        const faction_econ_t* e = &camp->econ[0];
+        if (e->hq_bldg_id >= 0 && e->hq_bldg_id < m->building_count &&
+            m->buildings[e->hq_bldg_id].active && m->buildings[e->hq_bldg_id].hp > 0.0f) {
+            const building_t* hq = &m->buildings[e->hq_bldg_id];
+            iso_vec2_t p0 = world_to_vp_h(m, (float)hq->tx + (float)hq->w * 0.5f,
+                                          (float)hq->ty + (float)hq->h * 0.5f, view, vp_w, vp_h);
+            iso_vec2_t p1 = world_to_vp_h(m, (float)e->rally_tx + 0.5f,
+                                          (float)e->rally_ty + 0.5f, view, vp_w, vp_h);
+            sgl_begin_lines();
+            sgl_c4b(120, 248, 132, 195);
+            float dx = p1.x - p0.x, dy = p1.y - p0.y;
+            float len = sqrtf(dx * dx + dy * dy);
+            int dashes = (int)(len / 14.0f);
+            if (dashes > 64) dashes = 64;
+            for (int d = 0; d < dashes; d++) {
+                if ((d & 1) != 0) continue;
+                float t0 = (float)d / (float)(dashes > 0 ? dashes : 1);
+                float t1 = (float)(d + 1) / (float)(dashes > 0 ? dashes : 1);
+                sgl_v2f(p0.x + dx * t0, p0.y + dy * t0);
+                sgl_v2f(p0.x + dx * t1, p0.y + dy * t1);
+            }
+            // Rally cross & small pennant pole
+            sgl_c4b(160, 255, 165, 230);
+            sgl_v2f(p1.x - 6.0f, p1.y); sgl_v2f(p1.x + 6.0f, p1.y);
+            sgl_v2f(p1.x, p1.y - 6.0f); sgl_v2f(p1.x, p1.y + 6.0f);
+            sgl_v2f(p1.x, p1.y); sgl_v2f(p1.x, p1.y - 18.0f);
+            sgl_v2f(p1.x, p1.y - 18.0f); sgl_v2f(p1.x + 9.0f, p1.y - 15.0f);
+            sgl_v2f(p1.x + 9.0f, p1.y - 15.0f); sgl_v2f(p1.x, p1.y - 12.0f);
+            sgl_end();
+        }
     }
 
     // 4. Live weapon tracers, parabolic artillery/grenade arcs, bazooka rockets & impact blasts (FOW-culled!)
@@ -1120,38 +1357,394 @@ static void draw_overlays(
     }
 }
 
+typedef struct {
+    int sel_count, first_sel;
+    int sel_by_kind[UNIT_KIND_COUNT];
+    int sel_pinned, sel_routed, sel_wounded, sel_garrison;
+    float sum_hp_pct, sum_sup, sum_mor, sum_supp;
+    uint32_t sum_ammo, sum_ammo_max;
+} hud_sel_t;
+
+static hud_sel_t hud_sel_collect(const unit_world_t* w) {
+    hud_sel_t s;
+    memset(&s, 0, sizeof(s));
+    s.first_sel = -1;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        const unit_t* u = &w->units[i];
+        if (!u->active || !u->selected) continue;
+        if (s.first_sel < 0) s.first_sel = i;
+        s.sel_count++;
+        if (u->kind < UNIT_KIND_COUNT) s.sel_by_kind[u->kind]++;
+        if (u->psych_state == PSYCH_PINNED) s.sel_pinned++;
+        if (u->psych_state == PSYCH_ROUTED) s.sel_routed++;
+        if (unit_injury_level(u) != INJURY_NONE) s.sel_wounded++;
+        if (u->garrison_bldg >= 0) s.sel_garrison++;
+        s.sum_hp_pct += (u->hp_max > 0.0f) ? (u->hp / u->hp_max) * 100.0f : 0.0f;
+        s.sum_sup += u->supply;
+        s.sum_mor += u->morale;
+        s.sum_supp += u->suppression;
+        s.sum_ammo += u->ammo;
+        s.sum_ammo_max += u->ammo_max;
+    }
+    return s;
+}
+
+static void draw_ui_buttons(
+    render_state_t* r, const atlas_t* atlas, const render_view_t* view, int text_scale)
+{
+    float line_h = (float)ATLAS_FONT_LINE_H * (float)text_scale;
+    for (int i = 0; i < view->ui_button_count; i++) {
+        const ui_button_t* b = &view->ui_buttons[i];
+        bool hover = b->enabled && view->mouse_x >= b->x && view->mouse_x <= b->x + b->w &&
+                     view->mouse_y >= b->y && view->mouse_y <= b->y + b->h;
+        bool cursor = (i == view->menu_cursor && view->screen != SCREEN_PLAYING);
+        uint32_t bg = !b->enabled ? abgr(22, 26, 28, 190)
+                    : (hover || cursor) ? abgr(48, 74, 62, 238) : abgr(20, 30, 32, 224);
+        uint32_t bd = !b->enabled ? abgr(48, 56, 58, 180)
+                    : (hover || cursor) ? abgr(150, 240, 150, 250) : abgr(72, 104, 92, 220);
+        push_rect_px(r, atlas, b->x, b->y, b->w, b->h, bg);
+        push_rect_px(r, atlas, b->x, b->y, b->w, 1.0f, bd);
+        push_rect_px(r, atlas, b->x, b->y + b->h - 1.0f, b->w, 1.0f, bd);
+        push_rect_px(r, atlas, b->x, b->y, 1.0f, b->h, bd);
+        push_rect_px(r, atlas, b->x + b->w - 1.0f, b->y, 1.0f, b->h, bd);
+        uint32_t tc = !b->enabled ? abgr(100, 112, 110, 220)
+                    : (hover || cursor) ? abgr(236, 255, 218, 255) : abgr(206, 228, 210, 255);
+        float tw = (float)strlen(b->label) * 4.8f * (float)text_scale;
+        float tx = b->x + 6.0f;
+        if (text_scale > 1 && tw + 20.0f < b->w) tx = b->x + (b->w - tw) * 0.5f;
+        push_semplice_text_scaled(r, atlas, tx,
+                                  b->y + (b->h - line_h) * 0.5f, b->label, tc, text_scale);
+    }
+}
+
+static void draw_campaign_hud(
+    render_state_t* r, const map_t* m, const unit_world_t* w, const path_queue_t* q,
+    const atlas_t* atlas, const render_view_t* view,
+    float vp_w, float vp_h, const hud_sel_t* sel)
+{
+    const campaign_t* c = view->campaign;
+    if (!c) return;
+    const faction_econ_t* e = &c->econ[0];
+    const faction_econ_t* ai = &c->econ[1];
+    float ph = 0.0f, pm = 0.0f, eh = 0.0f, em = 0.0f;
+    if (e->hq_bldg_id >= 0 && e->hq_bldg_id < m->building_count) {
+        ph = m->buildings[e->hq_bldg_id].hp;
+        pm = m->buildings[e->hq_bldg_id].hp_max;
+    }
+    if (ai->hq_bldg_id >= 0 && ai->hq_bldg_id < m->building_count) {
+        eh = m->buildings[ai->hq_bldg_id].hp;
+        em = m->buildings[ai->hq_bldg_id].hp_max;
+    }
+    int pop = campaign_count_faction_units(w, 0u);
+    const campaign_mission_t* ms = campaign_get_mission(c->active_mission);
+    char air_buf[16];
+    if (w->air_cd[0] <= 0.05f) snprintf(air_buf, sizeof(air_buf), "RDY");
+    else snprintf(air_buf, sizeof(air_buf), "%.0fs", ceilf(w->air_cd[0]));
+
+    float top_h = 62.0f;
+    push_rect_px(r, atlas, 0.0f, 0.0f, vp_w, top_h, abgr(10, 14, 16, 212));
+    push_rect_px(r, atlas, 0.0f, top_h, vp_w, 1.0f, abgr(64, 78, 72, 185));
+
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+        "%s  REQ:%4.0f (+%.0f/s)  POP:%d/%d  OUR HQ:%4.0f/%4.0f  ENEMY HQ:%4.0f/%4.0f  AIR:%s  FPS:%.0f",
+        ms ? ms->title : "CAMPAIGN", e->req, e->req_rate, pop, e->pop_cap,
+        ph, pm, eh, em, air_buf, view->fps);
+    push_semplice_text(r, atlas, 8.0f, 6.0f, buf, abgr(232, 240, 210, 255));
+
+    snprintf(buf, sizeof(buf),
+        "TIME:%3.0fs  ENEMY KIA:%u  OUR KIA:%u  VETS:%d  PROMO:%d  WTH:%s %+.0fC  ICE:%.2f  A*Q:%u",
+        c->mission_time, (unsigned)c->enemy_kia, (unsigned)c->player_kia,
+        c->survivors_count, c->promotions_count,
+        units_weather_name(w, m), m->temperature_c, m->freeze_level,
+        (unsigned)(q ? q->count : 0u));
+    push_semplice_text(r, atlas, 8.0f, 18.0f, buf, abgr(166, 204, 188, 255));
+
+    push_semplice_text(r, atlas, 8.0f, 31.0f,
+        "TAB/[HQ]:SELECT HQ  RMB:RALLY  F1-F12:PRODUCE  BSP:CANCEL  J:AIRSTRIKE(120REQ)  ESC:PAUSE",
+        abgr(164, 182, 178, 255));
+    push_semplice_text(r, atlas, 8.0f, 44.0f,
+        "CAM:WASD/MMB/Wheel  SEL:LMB/Drag  RMB:Move/Attack/Garrison  E:Rng P:Path G:Grid U:OSC SPC",
+        abgr(148, 168, 164, 255));
+
+    bool show_prod = (view->hq_selected || sel->sel_count == 0);
+    if (show_prod) {
+        float by = vp_h - 56.0f;
+        push_rect_px(r, atlas, 0.0f, by - 1.0f, vp_w, 1.0f, abgr(64, 78, 72, 185));
+        push_rect_px(r, atlas, 0.0f, by, vp_w, 56.0f, abgr(10, 14, 16, 218));
+
+        if (e->queue_count > 0 && e->build_total > 0.0f) {
+            float frac = 1.0f - e->build_timer / e->build_total;
+            if (frac < 0.0f) frac = 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            snprintf(buf, sizeof(buf),
+                "HQ BUILD: %s %.0f%%  Q:%d/%d  RALLY:(%d,%d)  RMB:SET RALLY  BSP:CANCEL",
+                campaign_kind_label((unit_kind_t)e->queue[0]), frac * 100.0f,
+                e->queue_count, HQ_QUEUE_MAX, (int)e->rally_tx, (int)e->rally_ty);
+            push_rect_px(r, atlas, 8.0f, by + 14.0f, 110.0f, 3.0f, abgr(32, 42, 40, 235));
+            push_rect_px(r, atlas, 8.0f, by + 14.0f, 110.0f * frac, 3.0f, abgr(136, 240, 120, 240));
+            push_semplice_text(r, atlas, 126.0f, by + 7.0f, buf, abgr(222, 236, 206, 255));
+        } else {
+            snprintf(buf, sizeof(buf),
+                "HQ READY  Q:0/%d  RALLY:(%d,%d)  RMB:SET RALLY  F1-F12 OR CLICK:PRODUCE  POP:%d/%d",
+                HQ_QUEUE_MAX, (int)e->rally_tx, (int)e->rally_ty, pop, e->pop_cap);
+            push_semplice_text(r, atlas, 8.0f, by + 7.0f, buf, abgr(206, 226, 198, 255));
+        }
+    }
+    draw_ui_buttons(r, atlas, view, 1);
+}
+
+static void draw_menu_screen(
+    render_state_t* r, const atlas_t* atlas, const render_view_t* view,
+    float vp_w, float vp_h)
+{
+    const campaign_t* c = view->campaign;
+    app_screen_t scr = (app_screen_t)view->screen;
+    push_rect_px(r, atlas, 0.0f, 0.0f, vp_w, vp_h, abgr(6, 10, 14, 178));
+
+    float pw = (vp_w - 40.0f < 780.0f) ? (vp_w - 40.0f) : 780.0f;
+    if (pw < 260.0f) pw = 260.0f;
+    float px = (vp_w - pw) * 0.5f;
+    float py = 32.0f;
+    float ph = vp_h - 64.0f;
+    push_rect_px(r, atlas, px, py, pw, ph, abgr(12, 18, 20, 232));
+    push_rect_px(r, atlas, px, py, pw, 2.0f, abgr(118, 196, 128, 230));
+    push_rect_px(r, atlas, px, py + ph - 2.0f, pw, 2.0f, abgr(84, 130, 110, 220));
+    push_rect_px(r, atlas, px, py, 2.0f, ph, abgr(84, 130, 110, 220));
+    push_rect_px(r, atlas, px + pw - 2.0f, py, 2.0f, ph, abgr(84, 130, 110, 220));
+
+    char buf[256];
+    int rank_cnt[4] = { 0, 0, 0, 0 };
+    if (c) {
+        for (int i = 0; i < c->roster_count; i++) {
+            int rk = c->roster[i].rank;
+            if (rk < 0) rk = 0;
+            if (rk > 3) rk = 3;
+            rank_cnt[rk]++;
+        }
+    }
+
+    switch (scr) {
+        case SCREEN_MAIN_MENU:
+            push_semplice_text_scaled(r, atlas, px + 36.0f, py + 26.0f,
+                                      "ISO-SOKOL", abgr(168, 244, 148, 255), 3);
+            push_semplice_text(r, atlas, px + pw - 96.0f, py + 30.0f,
+                               ISO_SOKOL_VERSION, abgr(146, 182, 166, 255));
+            push_semplice_text(r, atlas, px + 36.0f, py + 64.0f,
+                               "TINY TACTICAL CAMPAIGN  //  5 OPERATIONS  //  DESTROY THE ENEMY HQ",
+                               abgr(176, 208, 190, 255));
+            snprintf(buf, sizeof(buf),
+                "SAVE: UNLOCKED OP.%02d  MISSIONS WON:%d  VETERANS:%d (ELITE:%d VET:%d REG:%d)",
+                c ? (c->unlocked_mission + 1) : 1, c ? c->missions_won : 0,
+                c ? c->roster_count : 0, rank_cnt[3], rank_cnt[2], rank_cnt[1]);
+            push_semplice_text(r, atlas, px + 36.0f, py + 78.0f, buf, abgr(146, 182, 166, 255));
+            break;
+        case SCREEN_MISSION_SELECT:
+            push_semplice_text_scaled(r, atlas, px + 32.0f, py + 20.0f,
+                                      "MISSION SELECT", abgr(168, 244, 148, 255), 2);
+            push_semplice_text(r, atlas, px + 32.0f, py + 48.0f,
+                               "OBJECTIVE: DESTROY EASTERN ENEMY HQ WHILE DEFENDING YOUR HOME HQ",
+                               abgr(176, 208, 190, 255));
+            push_semplice_text(r, atlas, px + 32.0f, py + 60.0f,
+                               "UP/DOWN: MOVE   ENTER: SELECT   ESC: BACK",
+                               abgr(140, 174, 160, 255));
+            break;
+        case SCREEN_BRIEFING: {
+            int midx = view->pending_mission;
+            if (midx < 0) midx = 0;
+            if (midx >= CAMPAIGN_MISSION_COUNT) midx = CAMPAIGN_MISSION_COUNT - 1;
+            const campaign_mission_t* ms = campaign_get_mission(midx);
+            static const char* k_wnames[4] = { "CLEAR", "RAIN", "FOG", "STORM" };
+            int wni = (ms && ms->weather < 4u) ? (int)ms->weather : 0;
+            push_semplice_text_scaled(r, atlas, px + 36.0f, py + 26.0f,
+                                      ms ? ms->title : "OPERATION BRIEFING",
+                                      abgr(168, 244, 148, 255), 2);
+            push_semplice_text(r, atlas, px + 36.0f, py + 62.0f,
+                               ms ? ms->brief : "DESTROY ENEMY HQ.", abgr(214, 228, 206, 255));
+            if (ms) {
+                snprintf(buf, sizeof(buf),
+                    "MAP: %dx%d  CLIMATE: %s %+.0fC  START REQ: %.0f  FORCE: %d  POP CAP: %d",
+                    ms->map_w, ms->map_h, k_wnames[wni], ms->temp_c,
+                    ms->start_req, ms->player_start_units, ms->player_pop_cap);
+                push_semplice_text(r, atlas, px + 36.0f, py + 80.0f, buf, abgr(176, 208, 190, 255));
+                snprintf(buf, sizeof(buf),
+                    "OUR HQ: %.0f HP  ENEMY HQ: %.0f HP  ENEMY FORCE: %d  AI INCOME: %.2fx",
+                    ms->player_hq_hp, ms->enemy_hq_hp,
+                    ms->enemy_start_units, ms->ai_income_mult);
+                push_semplice_text(r, atlas, px + 36.0f, py + 94.0f, buf, abgr(176, 208, 190, 255));
+            }
+            snprintf(buf, sizeof(buf),
+                "CARRIED VETERANS: %d  [ELITE:%d  VETERAN:%d  REGULAR:%d  ROOKIE:%d]",
+                c ? c->roster_count : 0, rank_cnt[3], rank_cnt[2], rank_cnt[1], rank_cnt[0]);
+            push_semplice_text(r, atlas, px + 36.0f, py + 112.0f, buf, abgr(248, 232, 164, 255));
+            push_semplice_text(r, atlas, px + 36.0f, py + 132.0f,
+                               "HQ PRODUCTION: F1-F12 / CLICK CARDS   RMB: RALLY   J: AIRSTRIKE (120 REQ)",
+                               abgr(140, 174, 160, 255));
+            break;
+        }
+        case SCREEN_PAUSED:
+            push_semplice_text_scaled(r, atlas, px + 36.0f, py + 26.0f,
+                                      "PAUSED", abgr(168, 244, 148, 255), 3);
+            push_semplice_text(r, atlas, px + 36.0f, py + 70.0f,
+                               view->game_mode == GAME_MODE_CAMPAIGN
+                                   ? "OBJECTIVE: DESTROY ENEMY COMMAND HQ / PROTECT YOUR HQ"
+                                   : "SANDBOX BATTLE  //  ALL EDITOR & DEBUG TOOLS ACTIVE",
+                               abgr(182, 212, 194, 255));
+            break;
+        case SCREEN_VICTORY:
+            push_semplice_text_scaled(r, atlas, px + 36.0f, py + 26.0f,
+                                      "MISSION VICTORY", abgr(168, 244, 148, 255), 3);
+            snprintf(buf, sizeof(buf),
+                "ENEMY COMMAND HQ DESTROYED   TIME:%.0fs   ENEMY KIA:%u   OUR KIA:%u",
+                c ? c->mission_time : 0.0f,
+                c ? (unsigned)c->enemy_kia : 0u, c ? (unsigned)c->player_kia : 0u);
+            push_semplice_text(r, atlas, px + 36.0f, py + 72.0f, buf, abgr(214, 228, 206, 255));
+            snprintf(buf, sizeof(buf),
+                "SURVIVING VETERANS:%d   PROMOTIONS:%d   ROSTER:%d   WINS:%d",
+                c ? c->survivors_count : 0, c ? c->promotions_count : 0,
+                c ? c->roster_count : 0, c ? c->missions_won : 0);
+            push_semplice_text(r, atlas, px + 36.0f, py + 88.0f, buf, abgr(248, 232, 164, 255));
+            if (c && c->campaign_completed) {
+                push_semplice_text(r, atlas, px + 36.0f, py + 110.0f,
+                                   "ALL 5 OPERATIONS COMPLETE - CAMPAIGN FINISHED",
+                                   abgr(150, 240, 170, 255));
+            }
+            break;
+        case SCREEN_DEFEAT:
+            push_semplice_text_scaled(r, atlas, px + 36.0f, py + 26.0f,
+                                      "HEADQUARTERS LOST", abgr(248, 112, 92, 255), 3);
+            snprintf(buf, sizeof(buf),
+                "OUR COMMAND HQ COLLAPSED   TIME:%.0fs   ENEMY KIA:%u   OUR KIA:%u",
+                c ? c->mission_time : 0.0f,
+                c ? (unsigned)c->enemy_kia : 0u, c ? (unsigned)c->player_kia : 0u);
+            push_semplice_text(r, atlas, px + 36.0f, py + 72.0f, buf, abgr(214, 228, 206, 255));
+            push_semplice_text(r, atlas, px + 36.0f, py + 92.0f,
+                               "PRE-MISSION VETERAN ROSTER PRESERVED - RETRY WITH THE SAME FORCE",
+                               abgr(248, 232, 164, 255));
+            break;
+        default: break;
+    }
+    draw_ui_buttons(r, atlas, view, 2);
+}
+
+static void emit_unit_inspector(
+    render_state_t* r, const map_t* m, const unit_world_t* w,
+    const atlas_t* atlas, float vp_w, float vp_h, const hud_sel_t* s)
+{
+    int sel_count = s->sel_count;
+    int first_sel = s->first_sel;
+    if (sel_count <= 0) return;
+    char buf[256];
+    bool has_extra = (sel_count == 1 && first_sel >= 0 &&
+                      (w->units[first_sel].kind == UNIT_SUPPLY || w->units[first_sel].kind == UNIT_MEDIC ||
+                       w->units[first_sel].kind == UNIT_DRONE || w->units[first_sel].kind == UNIT_SCOUT));
+    float bot_h = has_extra ? 42.0f : 32.0f;
+    float by = vp_h - bot_h;
+    push_rect_px(r, atlas, 0.0f, by - 1.0f, vp_w, 1.0f, abgr(64, 78, 72, 185));
+    push_rect_px(r, atlas, 0.0f, by, vp_w, bot_h, abgr(10, 14, 16, 205));
+
+    if (sel_count == 1 && first_sel >= 0) {
+        const unit_t* u = &w->units[first_sel];
+        static const char* k_inj[3] = { "OK", "LIGHT", "HEAVY" };
+        static const char* k_st[3]  = { "IDLE", "MOVING", "ROUTED" };
+        injury_level_t inj = unit_injury_level(u);
+        float rng = unit_attack_range((unit_kind_t)u->kind);
+        if (u->kind == UNIT_SUPPLY) rng = unit_supply_aura_range(UNIT_SUPPLY);
+        else if (u->kind == UNIT_MEDIC) rng = unit_heal_aura_range(UNIT_MEDIC);
+        else if (u->kind == UNIT_DRONE) rng = unit_vision_range(UNIT_DRONE);
+        else if (u->garrison_bldg >= 0 && u->kind != UNIT_ARTILLERY && u->kind != UNIT_HEAVY_ARTY) rng += 1.5f;
+
+        char gbuf[32] = "";
+        if (u->garrison_bldg >= 0) snprintf(gbuf, sizeof(gbuf), "  [GARRISON #%d]", (int)u->garrison_bldg);
+
+        snprintf(buf, sizeof(buf),
+            "[%s #%d]  RANK:%s (XP:%u)  STATE:%s  PSYCH:%s (SUPP:%.0f%%)  RNG:%.1f  VIS:%.1f  H:%u%s",
+            unit_kind_name((unit_kind_t)u->kind), first_sel,
+            unit_rank_name(u->rank), (unsigned)u->xp,
+            k_st[u->state < 3 ? u->state : 0],
+            unit_psych_name(u->psych_state), u->suppression, rng,
+            unit_vision_range((unit_kind_t)u->kind),
+            (unsigned)map_get_height(m, (int)floorf(u->x), (int)floorf(u->y)), gbuf);
+        push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(248, 232, 164, 255));
+
+        snprintf(buf, sizeof(buf),
+            "HP:%3.0f/%3.0f (%s)  AMMO:%u/%u  SUP:%3.0f  MOR:%3.0f  FRAGS:%u  REL:%ums  ACC:%.0f%%  PWR:%.2fx",
+            u->hp, u->hp_max, k_inj[inj],
+            (unsigned)u->ammo, (unsigned)u->ammo_max,
+            u->supply, u->morale, (unsigned)u->frags,
+            (unsigned)unit_effective_reload_ms(u),
+            unit_precision(u) * 100.0f,
+            unit_damage_mult(u));
+        push_semplice_text(r, atlas, 8.0f, by + 18.0f, buf, abgr(214, 230, 220, 255));
+
+        if (u->kind == UNIT_SUPPLY) {
+            snprintf(buf, sizeof(buf),
+                "CARGO: SUP %.0f/%.0f  AMMO %u/%u  AURA 2.5: RESUPPLY + REPAIR VEH/BLDG (+14/+16 HP/s)",
+                u->cargo_supply, u->cargo_supply_max,
+                (unsigned)u->cargo_ammo, (unsigned)u->cargo_ammo_max);
+            push_semplice_text(r, atlas, 8.0f, by + 29.0f, buf, abgr(130, 232, 248, 255));
+        } else if (u->kind == UNIT_MEDIC) {
+            snprintf(buf, sizeof(buf),
+                "MEDKIT: %.0f/%.0f   HEAL AURA: 2.5 TILES (+14 HP/s, -12 SUPP/s, AUTO-RUSHES WOUNDED)",
+                u->cargo_supply, u->cargo_supply_max);
+            push_semplice_text(r, atlas, 8.0f, by + 29.0f, buf, abgr(126, 248, 164, 255));
+        } else if (u->kind == UNIT_DRONE || u->kind == UNIT_SCOUT) {
+            snprintf(buf, sizeof(buf),
+                "RECON SPOTTER: VIS %.0f TILES%s  (+1.5 RNG & +12%% ACC FOR FRIENDLY SNIPERS & ARTILLERY)",
+                unit_vision_range((unit_kind_t)u->kind),
+                (u->kind == UNIT_DRONE) ? " (UNOBSTRUCTED AIR FLIGHT)" : " (FOREST STEALTH)");
+            push_semplice_text(r, atlas, 8.0f, by + 29.0f, buf, abgr(120, 224, 255, 255));
+        }
+    } else {
+        static const char* k_abbr[UNIT_KIND_COUNT] = {
+            "INF", "TNK", "SUP", "MG", "SNP", "ART", "MED",
+            "GRN", "SCT", "AT", "LTK", "HTK", "HAR", "DRN"
+        };
+        int pos = snprintf(buf, sizeof(buf), "[GRP:%d]", sel_count);
+        for (int k = 0; k < UNIT_KIND_COUNT && pos < (int)sizeof(buf) - 36; k++) {
+            if (s->sel_by_kind[k] > 0) {
+                pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, " %s:%d", k_abbr[k], s->sel_by_kind[k]);
+            }
+        }
+        snprintf(buf + pos, sizeof(buf) - (size_t)pos, "  GAR:%d WND:%d PIN:%d RT:%d",
+                 s->sel_garrison, s->sel_wounded, s->sel_pinned, s->sel_routed);
+        push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(248, 232, 164, 255));
+
+        snprintf(buf, sizeof(buf),
+            "AVG HP:%3.0f%%   AMMO:%u/%u   AVG SUPPLY:%3.0f   AVG MORALE:%3.0f   AVG SUPP:%3.0f%%",
+            s->sum_hp_pct / (float)sel_count,
+            (unsigned)s->sum_ammo, (unsigned)s->sum_ammo_max,
+            s->sum_sup / (float)sel_count,
+            s->sum_mor / (float)sel_count,
+            s->sum_supp / (float)sel_count);
+        push_semplice_text(r, atlas, 8.0f, by + 18.0f, buf, abgr(214, 230, 220, 255));
+    }
+}
+
 static void emit_hud_batch(
     render_state_t* r,
     const map_t* m, const unit_world_t* w, const path_queue_t* q,
-    const atlas_t* atlas, const render_view_t* view, float vp_w, float vp_h)
+    const atlas_t* atlas, render_view_t* view, float vp_w, float vp_h)
 {
     static const char* k_brush[7] = { "SELECT", "ROCK", "ROAD", "MUD", "FOREST", "TRENCH", "ELEV" };
     static const char* k_pmode[3] = { "FADE", "ALWAYS", "OFF" };
     int bm = (view->brush_mode >= 0 && view->brush_mode < 7) ? view->brush_mode : 0;
     int pm = (view->path_mode >= 0 && view->path_mode < 3) ? view->path_mode : 0;
 
-    int sel_count = 0, first_sel = -1;
-    int sel_by_kind[UNIT_KIND_COUNT] = { 0 };
-    int sel_pinned = 0, sel_routed = 0, sel_wounded = 0, sel_garrison = 0;
-    float sum_hp_pct = 0.0f, sum_sup = 0.0f, sum_mor = 0.0f, sum_supp = 0.0f;
-    uint32_t sum_ammo = 0u, sum_ammo_max = 0u;
+    render_build_ui(view, m, w, vp_w, vp_h);
+    hud_sel_t sel = hud_sel_collect(w);
+    int sel_count = sel.sel_count;
 
-    for (int i = 0; i < MAX_UNITS; i++) {
-        const unit_t* u = &w->units[i];
-        if (!u->active || !u->selected) continue;
-        if (first_sel < 0) first_sel = i;
-        sel_count++;
-        if (u->kind < UNIT_KIND_COUNT) sel_by_kind[u->kind]++;
-        if (u->psych_state == PSYCH_PINNED) sel_pinned++;
-        if (u->psych_state == PSYCH_ROUTED) sel_routed++;
-        if (unit_injury_level(u) != INJURY_NONE) sel_wounded++;
-        if (u->garrison_bldg >= 0) sel_garrison++;
-        sum_hp_pct += (u->hp_max > 0.0f) ? (u->hp / u->hp_max) * 100.0f : 0.0f;
-        sum_sup += u->supply;
-        sum_mor += u->morale;
-        sum_supp += u->suppression;
-        sum_ammo += u->ammo;
-        sum_ammo_max += u->ammo_max;
+    if ((app_screen_t)view->screen != SCREEN_PLAYING) {
+        draw_menu_screen(r, atlas, view, vp_w, vp_h);
+        return;
+    }
+    if (view->game_mode == GAME_MODE_CAMPAIGN) {
+        draw_campaign_hud(r, m, w, q, atlas, view, vp_w, vp_h, &sel);
+        if (!view->hq_selected && sel_count > 0) {
+            emit_unit_inspector(r, m, w, atlas, vp_w, vp_h, &sel);
+        }
+        return;
     }
 
     const char* ice_tag = map_is_river_frozen(m) ? " [ICE]" : (map_is_mud_frozen(m) ? " [FMUD]" : "");
@@ -1198,92 +1791,7 @@ static void emit_hud_batch(
     }
 
     // Bottom-left tactical & psychology inspector
-    if (sel_count > 0) {
-        bool has_extra = (sel_count == 1 && first_sel >= 0 &&
-                          (w->units[first_sel].kind == UNIT_SUPPLY || w->units[first_sel].kind == UNIT_MEDIC ||
-                           w->units[first_sel].kind == UNIT_DRONE || w->units[first_sel].kind == UNIT_SCOUT));
-        float bot_h = has_extra ? 42.0f : 32.0f;
-        float by = vp_h - bot_h;
-        push_rect_px(r, atlas, 0.0f, by - 1.0f, vp_w, 1.0f, abgr(64, 78, 72, 185));
-        push_rect_px(r, atlas, 0.0f, by, vp_w, bot_h, abgr(10, 14, 16, 205));
-
-        if (sel_count == 1 && first_sel >= 0) {
-            const unit_t* u = &w->units[first_sel];
-            static const char* k_inj[3] = { "OK", "LIGHT", "HEAVY" };
-            static const char* k_st[3]  = { "IDLE", "MOVING", "ROUTED" };
-            injury_level_t inj = unit_injury_level(u);
-            float rng = unit_attack_range((unit_kind_t)u->kind);
-            if (u->kind == UNIT_SUPPLY) rng = unit_supply_aura_range(UNIT_SUPPLY);
-            else if (u->kind == UNIT_MEDIC) rng = unit_heal_aura_range(UNIT_MEDIC);
-            else if (u->kind == UNIT_DRONE) rng = unit_vision_range(UNIT_DRONE);
-            else if (u->garrison_bldg >= 0 && u->kind != UNIT_ARTILLERY && u->kind != UNIT_HEAVY_ARTY) rng += 1.5f;
-
-            char gbuf[32] = "";
-            if (u->garrison_bldg >= 0) snprintf(gbuf, sizeof(gbuf), "  [GARRISON #%d]", (int)u->garrison_bldg);
-
-            snprintf(buf, sizeof(buf),
-                "[%s #%d]  RANK:%s (XP:%u)  STATE:%s  PSYCH:%s (SUPP:%.0f%%)  RNG:%.1f  VIS:%.1f  H:%u%s",
-                unit_kind_name((unit_kind_t)u->kind), first_sel,
-                unit_rank_name(u->rank), (unsigned)u->xp,
-                k_st[u->state < 3 ? u->state : 0],
-                unit_psych_name(u->psych_state), u->suppression, rng,
-                unit_vision_range((unit_kind_t)u->kind),
-                (unsigned)map_get_height(m, (int)floorf(u->x), (int)floorf(u->y)), gbuf);
-            push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(248, 232, 164, 255));
-
-            snprintf(buf, sizeof(buf),
-                "HP:%3.0f/%3.0f (%s)  AMMO:%u/%u  SUP:%3.0f  MOR:%3.0f  FRAGS:%u  REL:%ums  ACC:%.0f%%  PWR:%.2fx",
-                u->hp, u->hp_max, k_inj[inj],
-                (unsigned)u->ammo, (unsigned)u->ammo_max,
-                u->supply, u->morale, (unsigned)u->frags,
-                (unsigned)unit_effective_reload_ms(u),
-                unit_precision(u) * 100.0f,
-                unit_damage_mult(u));
-            push_semplice_text(r, atlas, 8.0f, by + 18.0f, buf, abgr(214, 230, 220, 255));
-
-            if (u->kind == UNIT_SUPPLY) {
-                snprintf(buf, sizeof(buf),
-                    "CARGO: SUP %.0f/%.0f  AMMO %u/%u  AURA 2.5: RESUPPLY + REPAIR VEH/BLDG (+14/+16 HP/s)",
-                    u->cargo_supply, u->cargo_supply_max,
-                    (unsigned)u->cargo_ammo, (unsigned)u->cargo_ammo_max);
-                push_semplice_text(r, atlas, 8.0f, by + 29.0f, buf, abgr(130, 232, 248, 255));
-            } else if (u->kind == UNIT_MEDIC) {
-                snprintf(buf, sizeof(buf),
-                    "MEDKIT: %.0f/%.0f   HEAL AURA: 2.5 TILES (+14 HP/s, -12 SUPP/s, AUTO-RUSHES WOUNDED)",
-                    u->cargo_supply, u->cargo_supply_max);
-                push_semplice_text(r, atlas, 8.0f, by + 29.0f, buf, abgr(126, 248, 164, 255));
-            } else if (u->kind == UNIT_DRONE || u->kind == UNIT_SCOUT) {
-                snprintf(buf, sizeof(buf),
-                    "RECON SPOTTER: VIS %.0f TILES%s  (+1.5 RNG & +12%% ACC FOR FRIENDLY SNIPERS & ARTILLERY)",
-                    unit_vision_range((unit_kind_t)u->kind),
-                    (u->kind == UNIT_DRONE) ? " (UNOBSTRUCTED AIR FLIGHT)" : " (FOREST STEALTH)");
-                push_semplice_text(r, atlas, 8.0f, by + 29.0f, buf, abgr(120, 224, 255, 255));
-            }
-        } else {
-            static const char* k_abbr[UNIT_KIND_COUNT] = {
-                "INF", "TNK", "SUP", "MG", "SNP", "ART", "MED",
-                "GRN", "SCT", "AT", "LTK", "HTK", "HAR", "DRN"
-            };
-            int pos = snprintf(buf, sizeof(buf), "[GRP:%d]", sel_count);
-            for (int k = 0; k < UNIT_KIND_COUNT && pos < (int)sizeof(buf) - 36; k++) {
-                if (sel_by_kind[k] > 0) {
-                    pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, " %s:%d", k_abbr[k], sel_by_kind[k]);
-                }
-            }
-            snprintf(buf + pos, sizeof(buf) - (size_t)pos, "  GAR:%d WND:%d PIN:%d RT:%d",
-                     sel_garrison, sel_wounded, sel_pinned, sel_routed);
-            push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(248, 232, 164, 255));
-
-            snprintf(buf, sizeof(buf),
-                "AVG HP:%3.0f%%   AMMO:%u/%u   AVG SUPPLY:%3.0f   AVG MORALE:%3.0f   AVG SUPP:%3.0f%%",
-                sum_hp_pct / (float)sel_count,
-                (unsigned)sum_ammo, (unsigned)sum_ammo_max,
-                sum_sup / (float)sel_count,
-                sum_mor / (float)sel_count,
-                sum_supp / (float)sel_count);
-            push_semplice_text(r, atlas, 8.0f, by + 18.0f, buf, abgr(214, 230, 220, 255));
-        }
-    }
+    emit_unit_inspector(r, m, w, atlas, vp_w, vp_h, &sel);
 }
 
 void render_frame(
@@ -1611,11 +2119,53 @@ void render_frame(
             iso_vec2_t p = iso_world_to_screen_h((float)bl->tx + (float)bl->w * 0.5f, (float)bl->ty + (float)bl->h * 0.5f, bh);
             sprite_id_t bsid = building_sprite_id(bl);
             uint32_t btint = apply_fow_shade(apply_frost_tint(abgr(244, 244, 246, 255), m->freeze_level * 0.65f), bfog);
+            if (bl->kind == BLDG_HQ && bl->faction < 2u) {
+                btint = scale_rgb_tint(btint,
+                    (bl->faction == 0u) ? 0.90f : 1.14f,
+                    (bl->faction == 0u) ? 0.98f : 0.90f,
+                    (bl->faction == 0u) ? 1.12f : 0.88f);
+            }
             push_sprite(r, atlas, bsid, p.x, p.y, btint);
 
-            // Micro HP bar & garrison badge ONLY when visible (or friendly-occupied)
             const sprite_rect_t* sr = &atlas->rects[bsid];
             float top_y = p.y - sr->pivot_y - 3.0f;
+
+            // Campaign HQ objective HP bar + overhead marker (explored/visible only)
+            if (bl->kind == BLDG_HQ && view->game_mode == GAME_MODE_CAMPAIGN &&
+                bfog != FOG_UNEXPLORED && bl->hp_max > 0.0f) {
+                float frac = bl->hp / bl->hp_max;
+                if (frac < 0.0f) frac = 0.0f;
+                if (frac > 1.0f) frac = 1.0f;
+                float bw = 34.0f;
+                uint32_t hc = (frac > 0.55f) ? abgr(112, 236, 108, 240)
+                            : ((frac > 0.25f) ? abgr(236, 198, 72, 240) : abgr(240, 76, 58, 245));
+                push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw, 3.0f, abgr(14, 16, 18, 225));
+                push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw * frac, 3.0f, hc);
+                uint8_t pulse = (uint8_t)(195.0f + 60.0f * sinf(view->anim_time * 6.0f));
+                bool enemy_hq = (bl->faction == 1u);
+                uint32_t tag_col = enemy_hq ? abgr(255, pulse, 110, 255) : abgr(140, 250, 150, 255);
+                push_semplice_text(r, atlas, p.x - (enemy_hq ? 20.0f : 6.0f),
+                                   top_y - 11.0f, enemy_hq ? "TARGET HQ" : "HQ", tag_col);
+                top_y -= 14.0f;
+                if (view->hq_selected && !enemy_hq) {
+                    float x0 = p.x - sr->pivot_x - 2.0f;
+                    float y0 = p.y - sr->pivot_y - 2.0f;
+                    float x1 = x0 + sr->w + 4.0f;
+                    float y1 = y0 + sr->h + 4.0f;
+                    uint32_t sc = abgr(130, 255, 145, 235);
+                    float cl = 8.0f;
+                    push_rect_px(r, atlas, x0, y0, cl, 1.0f, sc);
+                    push_rect_px(r, atlas, x0, y0, 1.0f, cl, sc);
+                    push_rect_px(r, atlas, x1 - cl, y0, cl, 1.0f, sc);
+                    push_rect_px(r, atlas, x1 - 1.0f, y0, 1.0f, cl, sc);
+                    push_rect_px(r, atlas, x0, y1 - 1.0f, cl, 1.0f, sc);
+                    push_rect_px(r, atlas, x0, y1 - cl, 1.0f, cl, sc);
+                    push_rect_px(r, atlas, x1 - cl, y1 - 1.0f, cl, 1.0f, sc);
+                    push_rect_px(r, atlas, x1 - 1.0f, y1 - cl, 1.0f, cl, sc);
+                }
+            }
+
+            // Micro HP bar & garrison badge ONLY when visible (or friendly-occupied)
             if (bfog == FOG_VISIBLE && bl->hp < bl->hp_max && bl->hp_max > 0.0f) {
                 float bw = (bl->w > 1u) ? 26.0f : 16.0f;
                 float frac = bl->hp / bl->hp_max;
@@ -1844,7 +2394,7 @@ void render_frame(
         });
     }
 
-    draw_overlays(r->overlay_pip, m, w, view, bounds, vp_w, vp_h);
+    draw_overlays(r->overlay_pip, m, w, view->campaign, view, bounds, vp_w, vp_h);
 
     sg_begin_pass(&(sg_pass){
         .action = r->pass_action,

@@ -12,6 +12,10 @@
 typedef struct {
     int sock_fd;
     int sc_pid;
+#ifdef _WIN32
+    uintptr_t win_sock;
+    void* win_sc_proc;
+#endif
     bool enabled;
     uint16_t port;
     uint32_t addr_be;

@@ -1,5 +1,7 @@
 iso-sokol
 test_engine
 bench_engine
+*.exe
 *.o
+dist/
 .superpowers/

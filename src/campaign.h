@@ -9,6 +9,8 @@
 #include "map.h"
 #include "units.h"
 
+#define ISO_SOKOL_VERSION "v0.4.0"
+
 #define CAMPAIGN_MAX_FACTIONS 4
 #define HQ_QUEUE_MAX 5
 #define CAMPAIGN_MISSION_COUNT 5
@@ -134,11 +136,13 @@ typedef struct {
 } campaign_t;
 
 int ui_hit_test(const ui_button_t* btns, int count, float sx, float sy);
+bool ui_point_in_any_button(const ui_button_t* btns, int count, float sx, float sy);
 
 uint32_t campaign_unit_cost(unit_kind_t k);
 float campaign_unit_build_time(unit_kind_t k);
 unit_kind_t campaign_produce_kind(int slot);
 const char* campaign_produce_label(int slot);
+const char* campaign_kind_label(unit_kind_t k);
 
 bool campaign_hq_enqueue(campaign_t* c, const map_t* m, const unit_world_t* w, uint8_t faction, unit_kind_t kind);
 bool campaign_hq_cancel_last(campaign_t* c, uint8_t faction);

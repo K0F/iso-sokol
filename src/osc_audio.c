@@ -1,21 +1,36 @@
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "osc_audio.h"
 #include "iso.h"
 
-#include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <netinet/in.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 static size_t osc_put_str(uint8_t* buf, size_t pos, size_t cap, const char* s) {
     size_t len = strlen(s) + 1u;
@@ -83,7 +98,31 @@ size_t osc_encode_iffi(uint8_t* buf, size_t cap, const char* addr, int32_t a, fl
     return pos;
 }
 
+#ifdef _WIN32
+static bool osc_wsa_ensure(void) {
+    static bool s_inited = false;
+    static bool s_ok = false;
+    if (!s_inited) {
+        WSADATA wsa;
+        s_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        s_inited = true;
+    }
+    return s_ok;
+}
+#endif
+
 static bool osc_open_socket(osc_audio_t* a) {
+#ifdef _WIN32
+    if (a->sock_fd >= 0 && a->win_sock != (uintptr_t)INVALID_SOCKET) return true;
+    if (!osc_wsa_ensure()) return false;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return false;
+    u_long nb = 1;
+    (void)ioctlsocket(s, FIONBIO, &nb);
+    a->win_sock = (uintptr_t)s;
+    a->sock_fd = 1;
+    return true;
+#else
     if (a->sock_fd >= 0) return true;
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return false;
@@ -91,10 +130,22 @@ static bool osc_open_socket(osc_audio_t* a) {
     if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     a->sock_fd = fd;
     return true;
+#endif
 }
 
 static void osc_send_packet(osc_audio_t* a, const uint8_t* buf, size_t len) {
     if (len == 0u) return;
+#ifdef _WIN32
+    if (a->sock_fd >= 0 && a->win_sock != (uintptr_t)INVALID_SOCKET) {
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(a->port);
+        dst.sin_addr.s_addr = a->addr_be;
+        (void)sendto((SOCKET)a->win_sock, (const char*)buf, (int)len, 0,
+                     (const struct sockaddr*)&dst, (int)sizeof(dst));
+    }
+#else
     if (a->sock_fd >= 0) {
         struct sockaddr_in dst;
         memset(&dst, 0, sizeof(dst));
@@ -103,6 +154,7 @@ static void osc_send_packet(osc_audio_t* a, const uint8_t* buf, size_t len) {
         dst.sin_addr.s_addr = a->addr_be;
         (void)sendto(a->sock_fd, buf, len, 0, (const struct sockaddr*)&dst, sizeof(dst));
     }
+#endif
     a->packets_sent++;
 }
 
@@ -110,6 +162,11 @@ void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enable
     memset(a, 0, sizeof(*a));
     a->sock_fd = -1;
     a->sc_pid = -1;
+#ifdef _WIN32
+    a->win_sock = (uintptr_t)INVALID_SOCKET;
+    a->win_sc_proc = NULL;
+    (void)osc_wsa_ensure();
+#endif
     a->port = port ? port : (uint16_t)ISO_OSC_DEFAULT_PORT;
     a->enabled = false;
     a->last_step_t = -10.0;
@@ -173,6 +230,20 @@ bool osc_audio_set_enabled(osc_audio_t* a, bool enabled) {
 }
 
 static bool port_already_bound(uint16_t port) {
+#ifdef _WIN32
+    if (!osc_wsa_ensure()) return false;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return false;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool in_use = (bind(s, (const struct sockaddr*)&addr, (int)sizeof(addr)) == SOCKET_ERROR &&
+                   WSAGetLastError() == WSAEADDRINUSE);
+    closesocket(s);
+    return in_use;
+#else
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return false;
     struct sockaddr_in addr;
@@ -183,11 +254,62 @@ static bool port_already_bound(uint16_t port) {
     bool in_use = (bind(fd, (const struct sockaddr*)&addr, sizeof(addr)) != 0 && errno == EADDRINUSE);
     close(fd);
     return in_use;
+#endif
 }
 
 bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path) {
     if (!a || !a->enabled) return false;
 
+#ifdef _WIN32
+    if (a->win_sc_proc) {
+        if (WaitForSingleObject((HANDLE)a->win_sc_proc, 0) == WAIT_TIMEOUT) {
+            return true;
+        }
+        CloseHandle((HANDLE)a->win_sc_proc);
+        a->win_sc_proc = NULL;
+        a->sc_pid = -1;
+    }
+    if (port_already_bound(a->port)) return true;
+
+    char resolved[MAX_PATH + 32];
+    const char* use_path = NULL;
+    if (script_path && GetFileAttributesA(script_path) != INVALID_FILE_ATTRIBUTES) {
+        use_path = script_path;
+    } else {
+        char exe_buf[MAX_PATH];
+        DWORD n = GetModuleFileNameA(NULL, exe_buf, (DWORD)sizeof(exe_buf));
+        if (n > 0 && n < (DWORD)sizeof(exe_buf)) {
+            char* slash = strrchr(exe_buf, '\\');
+            char* fslash = strrchr(exe_buf, '/');
+            if (fslash && (!slash || fslash > slash)) slash = fslash;
+            if (slash) {
+                *slash = '\0';
+                snprintf(resolved, sizeof(resolved), "%s\\audio\\iso_sokol_audio.scd", exe_buf);
+                if (GetFileAttributesA(resolved) != INVALID_FILE_ATTRIBUTES) use_path = resolved;
+            }
+        }
+    }
+    if (!use_path) return false;
+
+    char cmd[MAX_PATH + 96];
+    if (a->port != ISO_OSC_DEFAULT_PORT) {
+        snprintf(cmd, sizeof(cmd), "sclang.exe -u %u \"%s\"", (unsigned)a->port, use_path);
+    } else {
+        snprintf(cmd, sizeof(cmd), "sclang.exe \"%s\"", use_path);
+    }
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = (DWORD)sizeof(si);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    a->win_sc_proc = (void*)pi.hProcess;
+    a->sc_pid = (int)pi.dwProcessId;
+    return true;
+#else
     // Already running our own child?
     if (a->sc_pid > 0) {
         int st = 0;
@@ -270,10 +392,27 @@ bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path) {
     (void)setpgid(pid, pid);
     a->sc_pid = (int)pid;
     return true;
+#endif
 }
 
 void osc_audio_shutdown(osc_audio_t* a) {
     if (!a) return;
+#ifdef _WIN32
+    if (a->sock_fd >= 0 && a->win_sock != (uintptr_t)INVALID_SOCKET) {
+        osc_audio_send_weather(a, 0, 0.0f, 0);
+        closesocket((SOCKET)a->win_sock);
+        a->win_sock = (uintptr_t)INVALID_SOCKET;
+        a->sock_fd = -1;
+    }
+    if (a->win_sc_proc) {
+        (void)TerminateProcess((HANDLE)a->win_sc_proc, 0);
+        (void)WaitForSingleObject((HANDLE)a->win_sc_proc, 250);
+        CloseHandle((HANDLE)a->win_sc_proc);
+        a->win_sc_proc = NULL;
+        a->sc_pid = -1;
+    }
+    a->enabled = false;
+#else
     if (a->sock_fd >= 0) {
         osc_audio_send_weather(a, 0, 0.0f, 0);
         close(a->sock_fd);
@@ -307,6 +446,7 @@ void osc_audio_shutdown(osc_audio_t* a) {
         a->sc_pid = -1;
     }
     a->enabled = false;
+#endif
 }
 
 static bool spatialize(

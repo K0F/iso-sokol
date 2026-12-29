@@ -242,6 +242,8 @@ typedef struct {
     airstrike_t airstrikes[MAX_AIRSTRIKES];
     float air_cd[2];
     uint32_t bounty_earned[2];
+    uint32_t kia_by_faction[2];
+    uint32_t promotions_by_faction[2];
 
     uint32_t fx_rng;
     uint64_t total_astar_queries;

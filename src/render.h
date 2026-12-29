@@ -9,6 +9,7 @@
 
 #include "atlas.h"
 #include "astar.h"
+#include "campaign.h"
 #include "map.h"
 #include "units.h"
 
@@ -53,6 +54,16 @@ typedef struct {
     float frame_ms;
     int visible_tiles;
     int visible_units;
+
+    int screen;                 /* app_screen_t */
+    int game_mode;              /* game_mode_t */
+    int pending_mission;
+    bool hq_selected;
+    int menu_cursor;
+    float mouse_x, mouse_y;
+    const campaign_t* campaign;
+    ui_button_t ui_buttons[24];
+    int ui_button_count;
 } render_view_t;
 
 typedef struct render_state {
@@ -78,6 +89,8 @@ typedef struct render_state {
     int inst_limit;
 } render_state_t;
 
+void render_build_ui(
+    render_view_t* view, const map_t* m, const unit_world_t* w, float vp_w, float vp_h);
 void render_init(render_state_t* r, const atlas_t* atlas);
 void render_shutdown(render_state_t* r);
 void render_frame(

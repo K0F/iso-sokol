@@ -5,8 +5,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <direct.h>
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include "iso.h"
 
@@ -67,6 +75,17 @@ int ui_hit_test(const ui_button_t* btns, int count, float sx, float sy) {
     return -1;
 }
 
+bool ui_point_in_any_button(const ui_button_t* btns, int count, float sx, float sy) {
+    if (!btns) return false;
+    for (int i = 0; i < count; i++) {
+        const ui_button_t* b = &btns[i];
+        if (sx >= b->x && sx <= b->x + b->w && sy >= b->y && sy <= b->y + b->h) {
+            return true;
+        }
+    }
+    return false;
+}
+
 uint32_t campaign_unit_cost(unit_kind_t k) {
     for (int i = 0; i < CAMP_PRODUCE_COUNT; i++) {
         if (k_produce[i].kind == k) return k_produce[i].cost;
@@ -89,6 +108,15 @@ unit_kind_t campaign_produce_kind(int slot) {
 const char* campaign_produce_label(int slot) {
     if (slot < 0 || slot >= CAMP_PRODUCE_COUNT) return "---";
     return k_produce[slot].label;
+}
+
+const char* campaign_kind_label(unit_kind_t k) {
+    for (int i = 0; i < CAMP_PRODUCE_COUNT; i++) {
+        if (k_produce[i].kind == k) return k_produce[i].label;
+    }
+    if (k == UNIT_SCOUT) return "SCT";
+    if (k == UNIT_HEAVY_ARTY) return "HAR";
+    return "---";
 }
 
 static bool hq_alive(const faction_econ_t* e, const map_t* m) {
@@ -479,6 +507,10 @@ void campaign_tick(campaign_t* c, map_t* m, unit_world_t* w, astar_ctx_t* astar,
     (void)astar;
     if (!c || !m || !w) return;
     c->mission_time += dt;
+    c->player_kia = w->kia_by_faction[0];
+    c->enemy_kia = w->kia_by_faction[1];
+    c->promotions_count = (int)w->promotions_by_faction[0];
+    c->survivors_count = campaign_count_faction_units(w, 0u);
     tick_income(c, m, w, dt);
     tick_scrap_salvage(c, m, w, dt);
     tick_production(c, m, w, q, dt);
@@ -503,6 +535,21 @@ void campaign_init(campaign_t* c) {
 
 void campaign_new(campaign_t* c) {
     campaign_init(c);
+}
+
+static int place_hq_near(map_t* m, int cx, int cy, uint8_t faction, float hp) {
+    for (int r = 0; r <= 14; r++) {
+        for (int dy = -r; dy <= r; dy++) {
+            for (int dx = -r; dx <= r; dx++) {
+                if (abs(dx) != r && abs(dy) != r) continue;
+                int tx = cx + dx, ty = cy + dy;
+                if (tx < 2 || ty < 2 || tx + 1 >= m->w - 2 || ty + 1 >= m->h - 2) continue;
+                int id = map_place_hq(m, tx, ty, faction, hp);
+                if (id >= 0) return id;
+            }
+        }
+    }
+    return -1;
 }
 
 static int place_near(map_t* m, int cx, int cy, building_kind_t kind, uint8_t faction, float hp) {
@@ -585,15 +632,15 @@ void campaign_start_mission(campaign_t* c, int mission_idx, map_t* m,
     w->weather.auto_temp = false;
     w->weather.kind = ms->weather;
     m->temperature_c = ms->temp_c;
-    m->freeze_level = (ms->temp_c <= -8.0f) ? 1.0f : 0.0f;
+    m->freeze_level = (ms->temp_c <= -8.0f) ? 1.0f : ((ms->temp_c <= -4.0f) ? 0.70f : 0.0f);
     m->generation++;
 
     int west_dx = (ms->map_w >= 32) ? 16 : ms->map_w / 4;
     int east_dx = (ms->map_w >= 32) ? (ms->map_w - 17) : (3 * ms->map_w) / 4;
     int mid_y = ms->map_h / 2;
 
-    int phq = place_near(m, west_dx - 3, mid_y - 1, BLDG_HQ, 0u, ms->player_hq_hp);
-    int ehq = place_near(m, east_dx + 2, mid_y - 1, BLDG_HQ, 1u, ms->enemy_hq_hp);
+    int phq = place_hq_near(m, west_dx - 3, mid_y - 1, 0u, ms->player_hq_hp);
+    int ehq = place_hq_near(m, east_dx + 2, mid_y - 1, 1u, ms->enemy_hq_hp);
 
     for (int f = 0; f < CAMPAIGN_MAX_FACTIONS; f++) {
         faction_econ_t* e = &c->econ[f];
@@ -703,34 +750,46 @@ campaign_outcome_t campaign_check_outcome(const campaign_t* c, const map_t* m) {
 
 void campaign_on_victory(campaign_t* c, const unit_world_t* w, const char* save_path_or_null) {
     if (!c) return;
-    if (c->replay_mode || c->active_mission < c->current_mission) return;
+    if (w) {
+        c->player_kia = w->kia_by_faction[0];
+        c->enemy_kia = w->kia_by_faction[1];
+        c->promotions_count = (int)w->promotions_by_faction[0];
+    }
+    if (c->replay_mode || c->active_mission < c->current_mission) {
+        if (w) c->survivors_count = campaign_count_faction_units(w, 0u);
+        return;
+    }
 
     veteran_entry_t merged[CAMPAIGN_MAX_ROSTER * 2];
+    memset(merged, 0, sizeof(merged));
     int n = 0;
-    int promotions = 0;
+    int extra_promo = 0;
     if (w) {
         for (int i = 0; i < MAX_UNITS && n < (int)(sizeof(merged) / sizeof(merged[0])); i++) {
             const unit_t* u = &w->units[i];
             if (!u->active || u->faction != 0u) continue;
-            veteran_entry_t v = {
-                .kind = u->kind,
-                .xp = u->xp,
-                .frags = u->frags,
-                .rank = unit_rank_from_xp(u->xp)
-            };
-            if (v.rank > u->rank) promotions++;
-            merged[n++] = v;
+            uint8_t rk = unit_rank_from_xp(u->xp);
+            if (rk > u->rank) extra_promo++;
+            merged[n].kind = u->kind;
+            merged[n].xp = u->xp;
+            merged[n].frags = u->frags;
+            merged[n].rank = rk;
+            n++;
         }
     }
     for (int i = 0; i < c->reserve_count && n < (int)(sizeof(merged) / sizeof(merged[0])); i++) {
-        merged[n++] = c->reserve[i];
+        merged[n].kind = c->reserve[i].kind;
+        merged[n].xp = c->reserve[i].xp;
+        merged[n].frags = c->reserve[i].frags;
+        merged[n].rank = c->reserve[i].rank;
+        n++;
     }
     sort_veterans(merged, n);
     int keep = (n > CAMPAIGN_MAX_ROSTER) ? CAMPAIGN_MAX_ROSTER : n;
     memcpy(c->roster, merged, sizeof(veteran_entry_t) * (size_t)keep);
     c->roster_count = keep;
     c->survivors_count = keep;
-    c->promotions_count = promotions;
+    c->promotions_count += extra_promo;
 
     int next = c->active_mission + 1;
     if (next > CAMPAIGN_MISSION_COUNT - 1) next = CAMPAIGN_MISSION_COUNT - 1;
@@ -751,10 +810,20 @@ void campaign_on_defeat(campaign_t* c) {
 
 bool campaign_default_save_path(char* out_buf, size_t cap) {
     if (!out_buf || cap < 16) return false;
+#ifdef _WIN32
+    const char* base = getenv("LOCALAPPDATA");
+    if (!base || !*base) base = getenv("APPDATA");
+    if (!base || !*base) base = getenv("USERPROFILE");
+    if (!base || !*base) base = getenv("HOME");
+    if (!base || !*base) return false;
+    int n = snprintf(out_buf, cap, "%s\\iso-sokol\\campaign.sav", base);
+    return n > 0 && (size_t)n < cap;
+#else
     const char* home = getenv("HOME");
     if (!home || !*home) return false;
     int n = snprintf(out_buf, cap, "%s/.local/share/iso-sokol/campaign.sav", home);
     return n > 0 && (size_t)n < cap;
+#endif
 }
 
 static bool make_parent_dirs(const char* path) {
@@ -762,11 +831,28 @@ static bool make_parent_dirs(const char* path) {
     size_t len = strlen(path);
     if (len == 0 || len >= sizeof(tmp)) return false;
     memcpy(tmp, path, len + 1u);
-    for (char* p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+    char* start = tmp + 1;
+#ifdef _WIN32
+    if (len >= 3 && tmp[1] == ':' && (tmp[2] == '\\' || tmp[2] == '/')) {
+        start = tmp + 3;
+    } else if (len >= 2 && tmp[0] == '\\' && tmp[1] == '\\') {
+        char* p = tmp + 2;
+        while (*p && *p != '\\' && *p != '/') p++;
+        if (*p) p++;
+        while (*p && *p != '\\' && *p != '/') p++;
+        start = (*p) ? p + 1 : p;
+    }
+#endif
+    for (char* p = start; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
             *p = '\0';
+#ifdef _WIN32
+            if (_mkdir(tmp) != 0 && errno != EEXIST) return false;
+#else
             if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return false;
-            *p = '/';
+#endif
+            *p = saved;
         }
     }
     return true;
@@ -791,13 +877,20 @@ bool campaign_save_to_path(const campaign_t* c, const char* path) {
                 (unsigned)v->kind, (unsigned)v->xp, (unsigned)v->frags, (unsigned)v->rank);
     }
     if (fclose(fp) != 0) {
-        (void)unlink(tmp_path);
+        (void)remove(tmp_path);
         return false;
     }
+#ifdef _WIN32
+    if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        (void)remove(tmp_path);
+        return false;
+    }
+#else
     if (rename(tmp_path, path) != 0) {
-        (void)unlink(tmp_path);
+        (void)remove(tmp_path);
         return false;
     }
+#endif
     return true;
 }
 

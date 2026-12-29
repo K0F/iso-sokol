@@ -17,6 +17,7 @@
 #include "units.h"
 #include "atlas.h"
 #include "osc_audio.h"
+#include "campaign.h"
 
 #ifndef BENCH_MODE
 static int g_tests_run = 0;
@@ -4336,6 +4337,203 @@ static void test_bldg_hq_placement_combat_bounty_and_atlas(void) {
 
     free(a); free(w); free(q); free(astar); free(m);
 }
+
+static void test_campaign_economy_production_rally_and_scrap(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    campaign_t* c = calloc(1, sizeof(campaign_t));
+
+    // 1. Passive income: HQ (+8) + Warehouse (+3) + occupied neutral Factory (+5) + Depot (+2) = 18.0 REQ/s
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int hq  = map_place_hq(m, 6, 10, 0u, 900.0f);
+    int wh  = map_add_building(m, 10, 10, BLDG_WAREHOUSE, 0u, 0u);
+    int fac = map_add_building(m, 14, 10, BLDG_FACTORY, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+    map_add_depot(m, 8, 14, 0u);
+    ASSERT_TRUE(hq >= 0 && wh >= 0 && fac >= 0);
+    m->buildings[fac].occupant_faction = 0u;
+    m->buildings[fac].occupant_count = 1u;
+
+    c->econ[0].hq_bldg_id = (int8_t)hq;
+    c->econ[0].hq_bldg_id = (int8_t)hq;
+    c->econ[1].hq_bldg_id = -1;
+    c->econ[0].req = 100.0f;
+    c->econ[0].pop_cap = 40;
+    c->econ[0].income_mult = 1.0f;
+    c->econ[0].rally_tx = 18;
+    c->econ[0].rally_ty = 10;
+
+    campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(c->econ[0].req_rate, 18.0f, 0.05);
+
+    // Collapsing warehouse drops income to 15.0 REQ/s; collapsing HQ drops passive income to 0.0
+    map_damage_building(m, wh, 9999.0f);
+    campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(c->econ[0].req_rate, 15.0f, 0.05);
+
+    map_damage_building(m, hq, 9999.0f);
+    campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(c->econ[0].req_rate, 0.0f, 0.01);
+
+    // 2. Enqueue, cancel refund, build completion, rally dispatch & rank-0 recruit spawn
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    memset(c, 0, sizeof(*c));
+    hq = map_place_hq(m, 6, 10, 0u, 900.0f);
+    c->econ[0].hq_bldg_id = (int8_t)hq;
+    c->econ[1].hq_bldg_id = -1;
+    c->econ[0].req = 300.0f;
+    c->econ[0].pop_cap = 40;
+    c->econ[0].income_mult = 0.0f; /* isolate exact cost/refund math */
+    campaign_hq_set_rally(c, m, 0u, 18, 10);
+
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_SOLDIER));
+    ASSERT_NEAR(c->econ[0].req, 260.0f, 0.01);
+    ASSERT_EQ_INT(c->econ[0].queue_count, 1);
+    ASSERT_TRUE(campaign_hq_cancel_last(c, 0u));
+    ASSERT_NEAR(c->econ[0].req, 300.0f, 0.01);
+    ASSERT_EQ_INT(c->econ[0].queue_count, 0);
+
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_TANK));
+    ASSERT_NEAR(c->econ[0].req, 80.0f, 0.01);
+    for (int t = 0; t < 620; t++) { /* ~10.3 s > 9.5 s build time */
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_EQ_INT(c->econ[0].queue_count, 0);
+    ASSERT_EQ_INT(campaign_count_faction_units(w, 0u), 1);
+    int spawned_tk = -1;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (w->units[i].active && w->units[i].kind == UNIT_TANK) { spawned_tk = i; break; }
+    }
+    ASSERT_TRUE(spawned_tk >= 0);
+    ASSERT_EQ_INT(w->units[spawned_tk].rank, 0);
+    ASSERT_EQ_INT(w->units[spawned_tk].goal_tx, 18);
+    ASSERT_TRUE(w->units[spawned_tk].x > 9.0f); /* drove toward rally (18, 10) */
+
+    // 3. Blocked HQ perimeter: holds unit in queue[0] without dropping or double-charging, spawns once unblocked
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    memset(c, 0, sizeof(*c));
+    hq = map_place_hq(m, 10, 10, 0u, 900.0f);
+    for (int y = 9; y <= 12; y++) {
+        for (int x = 9; x <= 12; x++) {
+            if (x >= 10 && x <= 11 && y >= 10 && y <= 11) continue;
+            map_set_terrain(m, x, y, TERRAIN_ROCK);
+        }
+    }
+    c->econ[0].hq_bldg_id = (int8_t)hq;
+    c->econ[1].hq_bldg_id = -1;
+    c->econ[0].req = 100.0f;
+    c->econ[0].pop_cap = 20;
+    c->econ[0].income_mult = 0.0f;
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_SOLDIER));
+    for (int t = 0; t < 240; t++) campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT); /* 4.0 s > 3.0 s */
+    ASSERT_EQ_INT(c->econ[0].queue_count, 1); /* still held! */
+    ASSERT_EQ_INT(campaign_count_faction_units(w, 0u), 0);
+    ASSERT_NEAR(c->econ[0].req, 60.0f, 0.01); /* no double charge */
+    map_set_terrain(m, 12, 10, TERRAIN_GRASS); /* open 1 exit */
+    for (int t = 0; t < 30; t++) campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(c->econ[0].queue_count, 0);
+    ASSERT_EQ_INT(campaign_count_faction_units(w, 0u), 1);
+
+    // 4. UNIT_SUPPLY scrap salvage (+15 REQ, clears PROP_SCRAP, 1.0 s per-truck throttle)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    memset(c, 0, sizeof(*c));
+    hq = map_place_hq(m, 4, 10, 0u, 900.0f);
+    c->econ[0].hq_bldg_id = (int8_t)hq;
+    c->econ[1].hq_bldg_id = -1;
+    c->econ[0].req = 10.0f;
+    c->econ[0].pop_cap = 20;
+    c->econ[0].income_mult = 0.0f;
+    map_add_scrap(m, 16, 14, 60);
+    map_add_scrap(m, 17, 14, 60);
+    ASSERT_EQ_INT(m->prop_kind[14 * m->w + 16], PROP_SCRAP);
+    ASSERT_EQ_INT(m->prop_kind[14 * m->w + 17], PROP_SCRAP);
+    int sup = units_spawn(w, m, UNIT_SUPPLY, 0u, 16.5f, 15.2f);
+    ASSERT_TRUE(sup >= 0);
+    campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(c->econ[0].req, 25.0f, 0.01); /* only 1 tile salvaged immediately (+15 REQ) */
+    int rem_scrap = (m->prop_kind[14 * m->w + 16] == PROP_SCRAP ? 1 : 0) +
+                    (m->prop_kind[14 * m->w + 17] == PROP_SCRAP ? 1 : 0);
+    ASSERT_EQ_INT(rem_scrap, 1); /* throttle prevented vacuuming both on tick 1 */
+    for (int t = 0; t < 75; t++) campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT); /* > 1.0 s */
+    ASSERT_NEAR(c->econ[0].req, 40.0f, 0.01); /* second tile salvaged (+15 REQ) */
+    ASSERT_EQ_INT(m->prop_kind[14 * m->w + 16], PROP_NONE);
+    ASSERT_EQ_INT(m->prop_kind[14 * m->w + 17], PROP_NONE);
+
+    free(c); free(w); free(q); free(astar); free(m);
+}
+
+static void test_campaign_ai_production_and_honest_fow_hq_spot(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    campaign_t* c = calloc(1, sizeof(campaign_t));
+
+    map_init(m, 48, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->ai_enabled = true;
+    w->fog_enabled = true;
+    int phq = map_place_hq(m,  4, 15, 0u, 900.0f);
+    int ehq = map_place_hq(m, 40, 15, 1u, 900.0f);
+    ASSERT_TRUE(phq >= 0 && ehq >= 0);
+
+    c->econ[0].hq_bldg_id = (int8_t)phq;
+    c->econ[0].req = 100.0f; c->econ[0].pop_cap = 30; c->econ[0].income_mult = 1.0f;
+    c->econ[1].hq_bldg_id = (int8_t)ehq;
+    c->econ[1].req = 400.0f; c->econ[1].pop_cap = 20; c->econ[1].income_mult = 1.0f;
+    campaign_hq_set_rally(c, m, 1u, 36, 15);
+    units_update_fog(w, m);
+
+    for (int t = 0; t < 600; t++) { /* 10.0 s */
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_TRUE(campaign_count_faction_units(w, 1u) >= 1); /* AI produced units */
+    ASSERT_TRUE(!c->econ[1].ai_hq_spotted);                /* honest fog[1]: player HQ unseen */
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (w->units[i].active && w->units[i].faction == 1u) {
+            ASSERT_TRUE(w->units[i].goal_tx > 12); /* NO blind rush to player HQ at x=4 */
+        }
+    }
+
+    // Now spot player HQ via AI recon drone -> ai_hq_spotted becomes true & wave targets player HQ
+    int drn = units_spawn(w, m, UNIT_DRONE, 1u, 8.5f, 15.5f);
+    ASSERT_TRUE(drn >= 0);
+    units_update_fog(w, m);
+    w->ai_attack_timer = 0.05f;
+    for (int t = 0; t < 90; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_TRUE(c->econ[1].ai_hq_spotted);
+    bool saw_hq_assault = false;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (w->units[i].active && w->units[i].faction == 1u && w->units[i].kind != UNIT_DRONE &&
+            w->units[i].goal_tx <= 10) {
+            saw_hq_assault = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(saw_hq_assault);
+
+    free(c); free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -4474,6 +4672,8 @@ int main(void) {
     RUN_TEST(test_rookie_vs_veteran_direct_hit_accuracy);
     RUN_TEST(test_veteran_survivability_and_evasion);
     RUN_TEST(test_bldg_hq_placement_combat_bounty_and_atlas);
+    RUN_TEST(test_campaign_economy_production_rally_and_scrap);
+    RUN_TEST(test_campaign_ai_production_and_honest_fow_hq_spot);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

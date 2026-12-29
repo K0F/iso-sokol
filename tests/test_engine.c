@@ -1305,9 +1305,9 @@ static void test_combat_ranges_ammo_morale_xp_and_casualties(void) {
     for (int t = 0; t < 160; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
     ASSERT_EQ_INT(w->units[t0].ammo, tank_ammo1);
 
-    // Clear rock -> tank finishes off e1 -> casualty cleaned up + corpse/blood spawned
+    // Clear rock -> tank resumes fire & finishes off e1 -> casualty cleaned up + corpse/blood spawned
     map_set_terrain(m, 10, 10, TERRAIN_GRASS);
-    for (int t = 0; t < 200; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    for (int t = 0; t < 900 && w->units[e1].active; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
     ASSERT_TRUE(!w->units[e1].active);
     ASSERT_TRUE(w->total_casualties >= 1u);
 
@@ -4036,6 +4036,101 @@ static void test_supply_truck_repairs_vehicles_and_buildings(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_rookie_vs_veteran_direct_hit_accuracy(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. Static precision curve: rank-0 rookies have markedly lower precision than rank-2 veterans & rank-3 elites
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int r_inf = units_spawn(w, m, UNIT_SOLDIER, 0u,  6.5f,  6.5f);
+    int v_inf = units_spawn(w, m, UNIT_SOLDIER, 0u,  8.5f,  6.5f);
+    int e_inf = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f,  6.5f);
+    int r_tnk = units_spawn(w, m, UNIT_TANK,    0u,  6.5f, 10.5f);
+    int v_tnk = units_spawn(w, m, UNIT_TANK,    0u,  8.5f, 10.5f);
+    int r_snp = units_spawn(w, m, UNIT_SNIPER,  0u,  6.5f, 14.5f);
+    int v_snp = units_spawn(w, m, UNIT_SNIPER,  0u,  8.5f, 14.5f);
+    int r_mg  = units_spawn(w, m, UNIT_MG,      0u,  6.5f, 18.5f);
+    int v_mg  = units_spawn(w, m, UNIT_MG,      0u,  8.5f, 18.5f);
+    ASSERT_TRUE(r_inf >= 0 && v_inf >= 0 && e_inf >= 0 && r_tnk >= 0 && v_tnk >= 0 &&
+                r_snp >= 0 && v_snp >= 0 && r_mg >= 0 && v_mg >= 0);
+
+    w->units[v_inf].xp = 350u; w->units[v_inf].frags = 4u; w->units[v_inf].rank = unit_rank_from_xp(350u);
+    w->units[e_inf].xp = 750u; w->units[e_inf].frags = 8u; w->units[e_inf].rank = unit_rank_from_xp(750u);
+    w->units[v_tnk].xp = 350u; w->units[v_tnk].frags = 4u; w->units[v_tnk].rank = unit_rank_from_xp(350u);
+    w->units[v_snp].xp = 350u; w->units[v_snp].frags = 4u; w->units[v_snp].rank = unit_rank_from_xp(350u);
+    w->units[v_mg ].xp = 350u; w->units[v_mg ].frags = 4u; w->units[v_mg ].rank = unit_rank_from_xp(350u);
+
+    ASSERT_TRUE(unit_precision(&w->units[r_inf]) <= 0.32f);
+    ASSERT_TRUE(unit_precision(&w->units[v_inf]) >= 0.78f);
+    ASSERT_TRUE(unit_precision(&w->units[e_inf]) >= 0.92f);
+    ASSERT_TRUE(unit_precision(&w->units[r_tnk]) <= 0.42f);
+    ASSERT_TRUE(unit_precision(&w->units[v_tnk]) >= 0.85f);
+    ASSERT_TRUE(unit_precision(&w->units[r_snp]) <= 0.56f);
+    ASSERT_TRUE(unit_precision(&w->units[v_snp]) >= 0.92f);
+    ASSERT_TRUE(unit_precision(&w->units[r_mg ]) <= 0.26f);
+    ASSERT_TRUE(unit_precision(&w->units[v_mg ]) >= 0.72f);
+
+    // 2. Controlled live-fire direct-hit rate (50 follow-up shots at equal close-medium range):
+    //    veteran lands > 2x + 12 as many direct hits as rookie, and rookie misses > 70% of shots
+    int rookie_hits = 0, vet_hits = 0;
+    const int n_shots = 50;
+
+    // Rookie range trial (d=3.0 out of 5.5 rifle range -> ~55% range)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int r_sh = units_spawn(w, m, UNIT_SOLDIER, 0u,  8.5f, 16.5f);
+    int r_tg = units_spawn(w, m, UNIT_SOLDIER, 1u, 11.5f, 16.5f); /* d=3.0 (~55% of rifle 5.5 range) */
+    ASSERT_TRUE(r_sh >= 0 && r_tg >= 0);
+    w->units[r_sh].shots_fired = 1u; /* bypass first_aimed opening shot */
+    w->units[r_sh].ammo = 200u; w->units[r_sh].ammo_max = 200u;
+    w->units[r_tg].ammo = 0u;
+    w->units[r_tg].hp_max = 10000.0f; w->units[r_tg].hp = 10000.0f;
+    for (int s = 0; s < n_shots; s++) {
+        w->units[r_sh].fire_cd = 0.0f;
+        w->units[r_sh].recoil = 0.15f;
+        w->units[r_sh].xp = 0u; w->units[r_sh].rank = 0u; w->units[r_sh].frags = 0u;
+        w->units[r_tg].morale = 100.0f; w->units[r_tg].suppression = 0.0f;
+        float hp_before = w->units[r_tg].hp;
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        if (hp_before - w->units[r_tg].hp > 10.0f) rookie_hits++; /* direct rifle hit (14 dmg), not near-miss */
+    }
+
+    // Veteran range trial (identical distance & rng seed)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int v_sh = units_spawn(w, m, UNIT_SOLDIER, 0u,  8.5f, 16.5f);
+    int v_tg = units_spawn(w, m, UNIT_SOLDIER, 1u, 11.5f, 16.5f);
+    ASSERT_TRUE(v_sh >= 0 && v_tg >= 0);
+    w->units[v_sh].shots_fired = 1u;
+    w->units[v_sh].ammo = 200u; w->units[v_sh].ammo_max = 200u;
+    w->units[v_sh].xp = 350u; w->units[v_sh].frags = 4u; w->units[v_sh].rank = unit_rank_from_xp(350u);
+    w->units[v_tg].ammo = 0u;
+    w->units[v_tg].hp_max = 10000.0f; w->units[v_tg].hp = 10000.0f;
+    for (int s = 0; s < n_shots; s++) {
+        w->units[v_sh].fire_cd = 0.0f;
+        w->units[v_sh].recoil = 0.15f;
+        w->units[v_tg].morale = 100.0f; w->units[v_tg].suppression = 0.0f;
+        float hp_before = w->units[v_tg].hp;
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        if (hp_before - w->units[v_tg].hp > 10.0f) vet_hits++;
+    }
+
+    ASSERT_TRUE(rookie_hits <= 14); /* <= 28% direct hit rate for green conscript at 55% range */
+    ASSERT_TRUE(vet_hits >= 30);    /* >= 60% direct hit rate for veteran at 55% range */
+    ASSERT_TRUE(vet_hits >= rookie_hits * 2 + 12);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -4171,6 +4266,7 @@ int main(void) {
     RUN_TEST(test_m3b1_audio_weapons_and_air);
     RUN_TEST(test_m3b1_fix_drone_fow_audio_scout_armor_autonomy);
     RUN_TEST(test_supply_truck_repairs_vehicles_and_buildings);
+    RUN_TEST(test_rookie_vs_veteran_direct_hit_accuracy);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

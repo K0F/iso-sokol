@@ -204,25 +204,28 @@ float unit_damage_mult(const unit_t* u) {
 }
 
 float unit_precision(const unit_t* u) {
-    if (!u) return 0.60f;
-    float base = 0.64f;
+    if (!u) return 0.28f;
+    float base = 0.28f;
     switch ((unit_kind_t)u->kind) {
-        case UNIT_SNIPER:     base = 0.88f; break;
-        case UNIT_HEAVY_TANK: base = 0.80f; break;
-        case UNIT_TANK:       base = 0.78f; break;
-        case UNIT_LIGHT_TANK: base = 0.74f; break;
-        case UNIT_SCOUT:      base = 0.70f; break;
-        case UNIT_AT:         base = 0.68f; break;
-        case UNIT_SOLDIER:    base = 0.64f; break;
-        case UNIT_GRENADIER:  base = 0.60f; break;
-        case UNIT_MG:         base = 0.50f; break;
-        case UNIT_ARTILLERY:  base = 0.44f; break;
-        case UNIT_HEAVY_ARTY: base = 0.42f; break;
-        default:              base = 0.60f; break;
+        case UNIT_SNIPER:     base = 0.52f; break;
+        case UNIT_HEAVY_TANK: base = 0.40f; break;
+        case UNIT_TANK:       base = 0.38f; break;
+        case UNIT_LIGHT_TANK: base = 0.34f; break;
+        case UNIT_SCOUT:      base = 0.34f; break;
+        case UNIT_AT:         base = 0.32f; break;
+        case UNIT_SOLDIER:    base = 0.28f; break;
+        case UNIT_GRENADIER:  base = 0.26f; break;
+        case UNIT_MG:         base = 0.22f; break;
+        case UNIT_ARTILLERY:  base = 0.20f; break;
+        case UNIT_HEAVY_ARTY: base = 0.18f; break;
+        default:              base = 0.28f; break;
     }
+    uint8_t rk = unit_rank_from_xp(u->xp);
+    if (u->rank > rk) rk = u->rank;
+    if (rk > 3u) rk = 3u;
     uint16_t fc = (u->frags > 10u) ? 10u : u->frags;
-    float p = base + 0.011f * sqrtf((float)u->xp) + 0.022f * (float)fc;
-    if (p < 0.25f) p = 0.25f;
+    float p = base + 0.014f * sqrtf((float)u->xp) + 0.095f * (float)rk + 0.025f * (float)fc;
+    if (p < 0.15f) p = 0.15f;
     if (p > 0.98f) p = 0.98f;
     return p;
 }
@@ -2603,22 +2606,28 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         u->fire_cd = cd;
         u->reload_sound_armed = true;
 
-        bool first_aimed = (!random_suppressive && u->shots_fired == 0u && u->suppression < 15.0f && sp < 0.35f);
+        bool first_aimed = (!random_suppressive && u->shots_fired == 0u &&
+                            u->psych_state == PSYCH_STEADY && u->suppression < 35.0f && sp < 0.35f);
         u->shots_fired++;
 
         uint8_t wkind = unit_weapon_kind(uk);
         bool has_splash = (wkind == 1u || wkind == 4u || wkind == 5u || wkind == 6u ||
                            wkind == 7u || wkind == 8u || wkind == 9u);
+        uint8_t rk_fire = unit_rank_from_xp(u->xp);
+        if (u->rank > rk_fire) rk_fire = u->rank;
+        if (rk_fire > 3u) rk_fire = 3u;
+        float rookie_instab = (rk_fire == 0u) ? 1.0f : ((rk_fire == 1u) ? 0.55f : ((rk_fire == 2u) ? 0.25f : 0.10f));
         float prec = unit_precision(u) + (target_spotted ? 0.12f : 0.0f);
         if (prec > 0.98f) prec = 0.98f;
-        float range_pen = 0.22f * (dist / (eff_range > 0.1f ? eff_range : 1.0f));
-        float stance_pen = (u->psych_state == PSYCH_PINNED ? 0.18f : 0.0f) +
-                           (sp >= 0.45f ? 0.14f : 0.0f) + u->recoil * 0.22f;
+        float range_pen = (0.14f + 0.18f * rookie_instab) * (dist / (eff_range > 0.1f ? eff_range : 1.0f));
+        float recoil_pen = u->recoil * (0.14f + 0.16f * rookie_instab);
+        float stance_pen = (u->psych_state == PSYCH_PINNED ? 0.20f : 0.0f) +
+                           (sp >= 0.45f ? 0.16f : 0.0f) + recoil_pen;
         float cov_aim = (u->garrison_bldg >= 0 ? 0.08f : 0.0f) + (shooter_t == TERRAIN_TRENCH ? 0.07f : 0.0f);
         float anti_air_bonus = (best_e >= 0 && unit_is_air((unit_kind_t)w->units[best_e].kind) &&
                                 (uk == UNIT_MG || uk == UNIT_SNIPER)) ? 0.16f : 0.0f;
         float hit_prob = prec - range_pen - stance_pen + cov_aim + anti_air_bonus;
-        if (hit_prob < 0.18f) hit_prob = 0.18f;
+        if (hit_prob < 0.06f) hit_prob = 0.06f;
         if (hit_prob > 0.98f) hit_prob = 0.98f;
 
         float rec_inc = (uk == UNIT_MG) ? 0.45f : ((uk == UNIT_SNIPER) ? 0.22f : 0.32f);
@@ -2628,7 +2637,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         bool stray_shot = random_suppressive || (!first_aimed && rng_float(&w->fx_rng) > hit_prob);
         float imp_x = tx_pos, imp_y = ty_pos;
         if (stray_shot && !random_suppressive) {
-            float spread = (1.18f - prec) * (is_indirect ? 3.2f : ((uk == UNIT_MG) ? 2.6f : 2.1f));
+            float spread = (1.18f - prec + 0.25f * rookie_instab) * (is_indirect ? 3.2f : ((uk == UNIT_MG) ? 2.6f : 2.1f));
             if (spread < 0.35f) spread = 0.35f;
             float ang = rng_float(&w->fx_rng) * TWO_PI_F;
             float rad = (0.35f + rng_float(&w->fx_rng) * 0.65f) * spread;

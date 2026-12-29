@@ -960,6 +960,42 @@ static void test_atlas_integrity(void) {
     ASSERT_EQ_INT(a->rects[SPR_AIR_MARKER].ph, 10);
     ASSERT_TRUE(a->rects[SPR_AIRCRAFT_E].py + a->rects[SPR_AIRCRAFT_E].ph <= 624);
 
+    // Smooth 3D terrain mesh 24x24 opaque square textures (33 tiles in y=622..674)
+    for (int id = SPR_MESH_GRASS0; id <= SPR_MESH_CLIFF_STONE; id++) {
+        const sprite_rect_t* r = &a->rects[id];
+        ASSERT_EQ_INT(r->pw, 24);
+        ASSERT_EQ_INT(r->ph, 24);
+        ASSERT_TRUE(r->py >= 622 && r->py + r->ph <= 680);
+        for (int yy = 0; yy < 24; yy++) {
+            for (int xx = 0; xx < 24; xx++) {
+                uint32_t px = a->pixels[(r->py + yy) * ATLAS_W + (r->px + xx)];
+                ASSERT_EQ_INT((int)(px >> 24), 255);
+            }
+        }
+    }
+
+    // 9 new landscape detail prop sprites (y=680..720)
+    const int prop_specs[9][3] = {
+        { SPR_PROP_BOULDER0, 16, 12 }, { SPR_PROP_BOULDER1, 16, 12 },
+        { SPR_PROP_LOG0, 18, 10 },     { SPR_PROP_LOG1, 18, 10 },
+        { SPR_PROP_TALL_GRASS0, 16, 10 }, { SPR_PROP_TALL_GRASS1, 16, 10 },
+        { SPR_PROP_HAYSTACK, 18, 14 }, { SPR_PROP_STONE_WALL, 22, 12 },
+        { SPR_PROP_BRIDGE_POST, 8, 12 }
+    };
+    for (int k = 0; k < 9; k++) {
+        const sprite_rect_t* r = &a->rects[prop_specs[k][0]];
+        ASSERT_EQ_INT(r->pw, prop_specs[k][1]);
+        ASSERT_EQ_INT(r->ph, prop_specs[k][2]);
+        ASSERT_TRUE(r->py >= 680 && r->py + r->ph <= 720);
+        int opaque = 0;
+        for (int yy = 0; yy < r->ph; yy++) {
+            for (int xx = 0; xx < r->pw; xx++) {
+                if ((a->pixels[(r->py + yy) * ATLAS_W + (r->px + xx)] >> 24) > 0u) opaque++;
+            }
+        }
+        ASSERT_TRUE(opaque >= 16);
+    }
+
     // Verify pairwise non-overlap of all sprite rectangles
     for (int i = 0; i < SPR_COUNT; i++) {
         const sprite_rect_t* ri = &a->rects[i];

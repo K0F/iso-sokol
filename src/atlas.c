@@ -1955,6 +1955,377 @@ static void draw_aircraft_sprites(atlas_t* a, int ox0, int oy) {
     put_px(a, mox, oy, 8, 5, 16, 10, yel);
 }
 
+// Smooth 3D Terrain Mesh: 33 rich 100%-opaque 24x24 square terrain textures aligned to tile (u,v) axes
+static void draw_mesh_terrain_tile(atlas_t* a, sprite_id_t id, int ox, int oy, int kind, uint32_t salt) {
+    const int sz = 24;
+    register_rect(a, id, ox, oy, sz, sz, 12.0f, 12.0f);
+    for (int y = 0; y < sz; y++) {
+        for (int x = 0; x < sz; x++) {
+            uint32_t h = hash2d(x, y, salt);
+            int d = ((int)(h % 13u)) - 6;
+            uint32_t col = shade_rgb(76, 90, 58, d);
+
+            switch (kind) {
+                case 0: // GRASS0: muted Central-European meadow with micro blade texture
+                    if ((h % 9u) == 0u) col = shade_rgb(88, 104, 66, d);
+                    else if ((h % 13u) == 0u) col = shade_rgb(60, 74, 48, d);
+                    else col = shade_rgb(74, 88, 58, d);
+                    break;
+                case 1: // GRASS1: clover pasture with sparse pale chamomile/ochre wildflowers
+                    if ((h % 37u) == 0u) col = shade_rgb(186, 182, 146, d / 2);
+                    else if ((h % 41u) == 0u) col = shade_rgb(156, 138, 76, d / 2);
+                    else if ((h % 11u) == 0u) col = shade_rgb(62, 82, 50, d);
+                    else col = shade_rgb(78, 94, 60, d);
+                    break;
+                case 2: // GRASS2: dry highland autumn pasture with ochre tufts & moss
+                    if ((h % 8u) == 0u) col = shade_rgb(108, 98, 62, d);
+                    else if ((h % 17u) == 0u) col = shade_rgb(88, 76, 56, d);
+                    else if ((h % 15u) == 0u) col = shade_rgb(56, 72, 46, d);
+                    else col = shade_rgb(72, 84, 54, d);
+                    break;
+                case 3: { // GRASS3: tilled fallow field furrows along tile u-axis
+                    int fur = (y % 4);
+                    if (fur == 0) col = shade_rgb(64, 58, 44, d);
+                    else if (fur == 1) col = shade_rgb(86, 80, 56, d);
+                    else if (fur == 2) col = shade_rgb(96, 94, 62, d);
+                    else col = shade_rgb(74, 78, 52, d);
+                    break;
+                }
+                case 4: // MUD0: churned wet dark autumn loam
+                    if ((h % 7u) == 0u) col = shade_rgb(52, 42, 32, d);
+                    else if ((h % 13u) == 0u) col = shade_rgb(82, 68, 52, d);
+                    else col = shade_rgb(66, 54, 42, d);
+                    break;
+                case 5: { // MUD1: waterlogged mud with dark slate rain puddle
+                    int dx = x - 12, dy = y - 12;
+                    if (dx * dx + dy * dy <= 34 + (int)(h & 7u)) {
+                        int gl = (((x + y) & 3) == 0) ? 12 : 0;
+                        col = shade_rgb(52, 62, 68, d / 2 + gl);
+                    } else {
+                        col = shade_rgb(62, 50, 38, d);
+                    }
+                    break;
+                }
+                case 6: // MUD2: wheel-rutted ochre clay with pebbles
+                    if (y == 6 || y == 7 || y == 16 || y == 17) col = shade_rgb(48, 38, 28, d);
+                    else if ((h % 14u) == 0u) col = shade_rgb(98, 94, 88, d);
+                    else col = shade_rgb(76, 62, 46, d);
+                    break;
+                case 7: // SAND0: fine warm river sand
+                    col = shade_rgb(126, 116, 92, d);
+                    if ((h % 11u) == 0u) col = shade_rgb(142, 132, 106, d / 2);
+                    break;
+                case 8: // SAND1: pebbled river gravel shoal
+                    if ((h % 6u) == 0u) col = shade_rgb(94, 92, 88, d);
+                    else if ((h % 9u) == 0u) col = shade_rgb(138, 130, 108, d);
+                    else col = shade_rgb(112, 104, 86, d);
+                    break;
+                case 9: { // SAND2: pale drifted silt ripples
+                    int rip = ((x + y * 2) & 3) == 0 ? 8 : -4;
+                    col = shade_rgb(130, 120, 96, d / 2 + rip);
+                    break;
+                }
+                case 10: // ROAD0: weathered tarmac with gravel shoulder & frost cracks
+                    if (y <= 1 || y >= 22) col = shade_rgb(72, 64, 52, d);
+                    else if (((x * 3 - y * 2) & 15) == 0 && (h & 1u)) col = shade_rgb(48, 50, 54, d / 2);
+                    else col = shade_rgb(84, 86, 88, d / 2);
+                    break;
+                case 11: { // ROAD1: Prague granite cobblestone setts
+                    int bx = (x + ((y / 4) & 1) * 2) % 4;
+                    int by = y % 4;
+                    bool seam = (bx == 0 || by == 0);
+                    col = seam ? shade_rgb(56, 58, 62, d / 2) : shade_rgb(96, 98, 102, d);
+                    break;
+                }
+                case 12: // ROAD2: rural rutted dirt cart track with grassy center ridge
+                    if (y == 6 || y == 7 || y == 16 || y == 17) col = shade_rgb(66, 54, 40, d);
+                    else if (y >= 10 && y <= 13 && (h % 3u) != 0u) col = shade_rgb(78, 86, 56, d);
+                    else if (y <= 2 || y >= 21) col = shade_rgb(76, 84, 56, d);
+                    else col = shade_rgb(96, 84, 66, d);
+                    break;
+                case 13: { // ROAD3: granite bridge deck paving with pale stone curbs
+                    if (y <= 2 || y >= 21) {
+                        int jt = (x % 6 == 0) ? -18 : 0;
+                        col = shade_rgb(134, 136, 140, d / 2 + jt);
+                    } else {
+                        int seam = ((x % 6 == 0) || (y % 4 == 0)) ? -16 : 0;
+                        col = shade_rgb(98, 100, 104, d / 2 + seam);
+                    }
+                    break;
+                }
+                case 14: { // DEPOT: concrete supply pad with hazard rim & cross
+                    int dx = abs(x - 12), dy = abs(y - 12);
+                    if (x == 0 || x == 23 || y == 0 || y == 23) col = shade_rgb(60, 64, 68, d / 2);
+                    else if ((x <= 2 || x >= 21 || y <= 2 || y >= 21) && (((x + y) & 4) != 0)) col = shade_rgb(206, 166, 54, d / 2);
+                    else if ((dx <= 1 && dy <= 5) || (dy <= 1 && dx <= 5)) col = shade_rgb(224, 184, 62, d / 2);
+                    else col = shade_rgb(108, 112, 116, d / 2);
+                    break;
+                }
+                case 15: // FOREST0: dark pine needle humus
+                    if ((h % 7u) == 0u) col = shade_rgb(68, 56, 40, d);
+                    else if ((h % 11u) == 0u) col = shade_rgb(44, 62, 42, d);
+                    else col = shade_rgb(50, 58, 42, d);
+                    break;
+                case 16: // FOREST1: mossy spruce floor with root streaks
+                    if (((x + y) % 9 == 0) && (h & 1u)) col = shade_rgb(70, 56, 40, d);
+                    else if ((h % 6u) == 0u) col = shade_rgb(52, 74, 46, d);
+                    else col = shade_rgb(46, 58, 40, d);
+                    break;
+                case 17: // FOREST2: autumn birch leaf litter & twigs
+                    if ((h % 7u) == 0u) col = shade_rgb(124, 104, 54, d);
+                    else if ((h % 11u) == 0u) col = shade_rgb(108, 74, 46, d);
+                    else col = shade_rgb(58, 66, 46, d);
+                    break;
+                case 18: // RUBBLE0: broken plaster, ash & dark slate
+                    if ((h % 6u) == 0u) col = shade_rgb(108, 104, 98, d);
+                    else if ((h % 9u) == 0u) col = shade_rgb(46, 44, 42, d);
+                    else col = shade_rgb(76, 72, 68, d);
+                    break;
+                case 19: // RUBBLE1: shattered grey concrete chunks
+                    if ((h % 5u) == 0u) col = shade_rgb(118, 116, 112, d);
+                    else if ((h % 10u) == 0u) col = shade_rgb(48, 48, 48, d);
+                    else col = shade_rgb(80, 78, 76, d);
+                    break;
+                case 20: // RUBBLE2: collapsed red Vinohrady brick & mortar
+                    if ((h % 5u) == 0u) col = shade_rgb(132, 70, 56, d);
+                    else if ((h % 9u) == 0u) col = shade_rgb(56, 60, 66, d);
+                    else col = shade_rgb(84, 76, 70, d);
+                    break;
+                case 21: { // WATER0: cold rippled river shallows
+                    int wave = (((x * 2 + y) & 7) == 0) ? 14 : 0;
+                    col = shade_rgb(48, 70, 92, d / 2 + wave);
+                    break;
+                }
+                case 22: { // WATER1: deeper swirling river current
+                    int wave = (((x - y * 2) & 7) == 0) ? 12 : ((((x + y) & 7) == 0) ? -8 : 0);
+                    col = shade_rgb(38, 58, 80, d / 2 + wave);
+                    break;
+                }
+                case 23: { // ICE0: blue-white fractured winter river ice
+                    int crack = (((x * 2 - y * 3) & 15) == 0) ? -22 : 0;
+                    col = shade_rgb(156, 176, 194, d / 2 + crack);
+                    break;
+                }
+                case 24: { // ICE1: snow-drifted ridged winter ice
+                    int snow = ((h % 5u) == 0u) ? 22 : 0;
+                    int seam = (((x - y * 3) & 15) == 0) ? -18 : 0;
+                    col = shade_rgb(166, 184, 200, d / 2 + snow + seam);
+                    break;
+                }
+                case 25: // TRENCH_PIT
+                case 26: // TRENCH_NS (channel along v: x=7..16)
+                case 27: // TRENCH_EW (channel along u: y=7..16)
+                case 28: { // TRENCH_HUB
+                    bool in_ch = false, in_lip = false;
+                    bool ns = (kind == 26 || kind == 28);
+                    bool ew = (kind == 27 || kind == 28);
+                    if (kind == 25) {
+                        in_ch = (x >= 6 && x <= 17 && y >= 6 && y <= 17);
+                        in_lip = !in_ch && (x >= 4 && x <= 19 && y >= 4 && y <= 19);
+                    } else {
+                        if (ns && x >= 7 && x <= 16) in_ch = true;
+                        if (ew && y >= 7 && y <= 16) in_ch = true;
+                        if (!in_ch) {
+                            if (ns && x >= 5 && x <= 18) in_lip = true;
+                            if (ew && y >= 5 && y <= 18) in_lip = true;
+                        }
+                    }
+                    if (in_ch) {
+                        bool duck = (kind == 26) ? ((y % 3) == 0) : ((kind == 27) ? ((x % 3) == 0) : (((x + y) % 3) == 0));
+                        col = duck ? shade_rgb(78, 64, 46, d / 2) : shade_rgb(36, 32, 26, d / 2);
+                    } else if (in_lip) {
+                        col = (((x + y) & 2) != 0) ? shade_rgb(114, 96, 70, d) : shade_rgb(92, 76, 56, d);
+                    } else {
+                        col = shade_rgb(70, 62, 48, d);
+                    }
+                    break;
+                }
+                case 29: // SLOPE_EARTH: steep hillside exposed clay, roots & dry grass streaks
+                    if ((y % 5 == 0) && (h & 1u)) col = shade_rgb(84, 72, 54, d);
+                    else if ((h % 7u) == 0u) col = shade_rgb(78, 86, 56, d);
+                    else if ((h % 11u) == 0u) col = shade_rgb(108, 96, 74, d);
+                    else col = shade_rgb(96, 82, 62, d);
+                    break;
+                case 30: // SLOPE_ROCK: steep highland limestone scree, strata & moss
+                    if ((y % 6 == 0) || ((x + y * 2) % 13 == 0)) col = shade_rgb(66, 66, 64, d);
+                    else if ((h % 8u) == 0u) col = shade_rgb(74, 86, 58, d);
+                    else if ((h % 6u) == 0u) col = shade_rgb(124, 122, 116, d);
+                    else col = shade_rgb(98, 96, 92, d);
+                    break;
+                case 31: { // CLIFF_EARTH: vertical stratified hillside earth & overhanging turf
+                    if (y <= 2) col = shade_rgb(72, 88, 54, d);
+                    else if (y <= 4) col = shade_rgb(76, 62, 46, d);
+                    else {
+                        int st = ((y % 5) == 0) ? -14 : 0;
+                        int bot = (y >= 21) ? -22 : 0;
+                        col = shade_rgb(100, 84, 64, d + st + bot);
+                    }
+                    break;
+                }
+                default: { // CLIFF_STONE: vertical ashlar masonry / limestone cliff face
+                    if (y <= 2) {
+                        col = shade_rgb(138, 140, 144, d / 2);
+                    } else {
+                        int row = y / 5;
+                        bool mort = ((y % 5) == 0) || (((x + (row & 1) * 4) % 8) == 0);
+                        int bot = (y >= 21) ? -20 : 0;
+                        col = mort ? shade_rgb(64, 66, 70, d / 2 + bot) : shade_rgb(108, 112, 116, d + bot);
+                    }
+                    break;
+                }
+            }
+            put_px(a, ox, oy, x, y, sz, sz, col);
+        }
+    }
+}
+
+static void draw_landscape_detail_props(atlas_t* a, int ox0, int oy) {
+    // 1. PROP_BOULDER0/1 (16x12): mossy granite fieldstones & split scree
+    for (int v = 0; v < 2; v++) {
+        int ox = ox0 + v * 20;
+        register_rect(a, (v == 0) ? SPR_PROP_BOULDER0 : SPR_PROP_BOULDER1, ox, oy, 16, 12, 8.0f, 10.0f);
+        for (int y = 2; y <= 10; y++) {
+            for (int x = 1; x <= 14; x++) {
+                uint32_t h = hash2d(x, y, (uint32_t)(1901u + v * 37u));
+                float d1 = ((float)x - 6.5f) * ((float)x - 6.5f) / 24.0f + ((float)y - 6.8f) * ((float)y - 6.8f) / 14.0f;
+                float d2 = ((float)x - 11.0f) * ((float)x - 11.0f) / 14.0f + ((float)y - 7.5f) * ((float)y - 7.5f) / 10.0f;
+                bool solid = (v == 0) ? (d1 <= 0.95f || d2 <= 0.85f) : (d1 <= 0.78f || d2 <= 0.95f);
+                if (!solid) continue;
+                int n = ((int)(h % 9u)) - 4;
+                uint32_t col;
+                if (y <= 4 && (h % 4u) == 0u) col = shade_rgb(76, 94, 58, n); /* moss cap */
+                else if (y <= 5) col = shade_rgb(138, 136, 130, n);
+                else if (x < 8) col = shade_rgb(112, 110, 106, n);
+                else col = shade_rgb(76, 76, 78, n);
+                put_px(a, ox, oy, x, y, 16, 12, col);
+            }
+        }
+        for (int y = 1; y < 11; y++) {
+            for (int x = 1; x < 15; x++) {
+                if ((get_px(a, ox, oy, x, y, 16, 12) >> 24) == 0u) continue;
+                if ((get_px(a, ox, oy, x, y + 1, 16, 12) >> 24) == 0u) {
+                    put_px(a, ox, oy, x, y, 16, 12, rgba(38, 40, 42, 255));
+                }
+            }
+        }
+    }
+
+    // 2. PROP_LOG0/1 (18x10): fallen silver birch trunk & mossy pine log
+    for (int v = 0; v < 2; v++) {
+        int ox = ox0 + 40 + v * 22;
+        register_rect(a, (v == 0) ? SPR_PROP_LOG0 : SPR_PROP_LOG1, ox, oy, 18, 10, 9.0f, 7.0f);
+        for (int i = 0; i < 13; i++) {
+            int lx = 2 + i;
+            int ly = 4 + ((v == 0) ? (i / 4) : (2 - i / 4));
+            for (int dy = -1; dy <= 1; dy++) {
+                uint32_t h = hash2d(lx, ly + dy, (uint32_t)(1951u + v * 23u));
+                int n = ((int)(h % 9u)) - 4;
+                uint32_t col;
+                if (v == 0) {
+                    bool lent = (dy == 0 && (i % 3 == 1));
+                    col = lent ? rgba(48, 46, 44, 255)
+                               : ((dy < 0) ? shade_rgb(186, 184, 174, n)
+                                           : ((dy == 0) ? shade_rgb(154, 150, 140, n) : shade_rgb(92, 88, 80, n)));
+                } else {
+                    bool moss = (dy < 0 && (i % 3 == 0));
+                    col = moss ? shade_rgb(72, 92, 54, n)
+                               : ((dy < 0) ? shade_rgb(106, 84, 62, n)
+                                           : ((dy == 0) ? shade_rgb(84, 64, 46, n) : shade_rgb(52, 40, 30, n)));
+                }
+                put_px(a, ox, oy, lx, ly + dy, 18, 10, col);
+            }
+        }
+        // Cut end heartwood circle
+        int ex = 15, ey = (v == 0) ? 7 : 3;
+        put_px(a, ox, oy, ex, ey, 18, 10, rgba(164, 134, 94, 255));
+        put_px(a, ox, oy, ex, ey - 1, 18, 10, rgba(120, 94, 64, 255));
+    }
+
+    // 3. PROP_TALL_GRASS0/1 (16x10): wild meadow sedge/flowers & dry highland heather
+    for (int v = 0; v < 2; v++) {
+        int ox = ox0 + 84 + v * 20;
+        register_rect(a, (v == 0) ? SPR_PROP_TALL_GRASS0 : SPR_PROP_TALL_GRASS1, ox, oy, 16, 10, 8.0f, 8.0f);
+        static const int8_t gx[7] = { 2, 4, 6, 8, 10, 12, 13 };
+        static const int8_t gt[7] = { 4, 2, 3, 1, 3, 2, 5 };
+        for (int k = 0; k < 7; k++) {
+            int x = gx[k], top = gt[k];
+            for (int y = top; y <= 8; y++) {
+                int bend = (y <= top + 1) ? ((k & 1) ? 1 : -1) : 0;
+                uint32_t col;
+                if (v == 0) {
+                    col = (y <= top + 1) ? rgba(112, 126, 74, 255) : rgba(72, 88, 52, 255);
+                } else {
+                    col = (y <= top + 1) ? rgba(142, 124, 72, 255) : rgba(92, 84, 54, 255);
+                }
+                put_px(a, ox, oy, x + bend, y, 16, 10, col);
+            }
+            if (v == 0 && (k == 1 || k == 5)) {
+                put_px(a, ox, oy, x, top, 16, 10, rgba(206, 200, 152, 255)); /* tiny wildflower */
+            } else if (v == 1 && (k == 2 || k == 4)) {
+                put_px(a, ox, oy, x, top, 16, 10, rgba(138, 104, 118, 255)); /* muted heather bloom */
+            }
+        }
+    }
+
+    // 4. PROP_HAYSTACK (18x14, ox=ox0+124): domed rural straw haystack with center pole
+    {
+        int ox = ox0 + 124;
+        register_rect(a, SPR_PROP_HAYSTACK, ox, oy, 18, 14, 9.0f, 12.0f);
+        put_px(a, ox, oy, 8, 1, 18, 14, rgba(84, 68, 48, 255));
+        put_px(a, ox, oy, 8, 2, 18, 14, rgba(84, 68, 48, 255));
+        for (int y = 3; y <= 12; y++) {
+            float t = (float)(y - 3) / 9.0f;
+            float hw = 2.0f + 5.6f * sqrtf(t);
+            for (int x = 1; x <= 16; x++) {
+                if (fabsf((float)x - 8.5f) > hw) continue;
+                uint32_t h = hash2d(x, y, 1993u);
+                int n = ((int)(h % 13u)) - 6;
+                int side = (x < 9) ? 14 : -18;
+                int top_l = (y < 7) ? 10 : -8;
+                uint32_t col = shade_rgb(154, 134, 78, side + top_l + n);
+                if (y == 12) col = shade_rgb(88, 76, 46, n);
+                put_px(a, ox, oy, x, y, 18, 14, col);
+            }
+        }
+    }
+
+    // 5. PROP_STONE_WALL (22x12, ox=ox0+146): low mossy dry-stacked fieldstone terrace wall
+    {
+        int ox = ox0 + 146;
+        register_rect(a, SPR_PROP_STONE_WALL, ox, oy, 22, 12, 11.0f, 9.0f);
+        for (int i = 0; i < 16; i++) {
+            int wx = 3 + i;
+            int wy = 4 + (i / 4);
+            for (int dy = 0; dy < 5; dy++) {
+                uint32_t h = hash2d(wx, wy + dy, 2011u);
+                int n = ((int)(h % 11u)) - 5;
+                bool seam = (dy == 2 && (i % 4 == 0)) || ((i % 4 == 3) && dy > 0);
+                uint32_t col;
+                if (dy == 0) col = ((h % 3u) == 0u) ? shade_rgb(76, 94, 58, n) : shade_rgb(142, 140, 134, n);
+                else if (seam) col = rgba(52, 54, 56, 255);
+                else if (dy == 4) col = shade_rgb(64, 66, 68, n);
+                else col = shade_rgb(108, 110, 112, n);
+                put_px(a, ox, oy, wx, wy + dy, 22, 12, col);
+            }
+        }
+    }
+
+    // 6. PROP_BRIDGE_POST (8x12, ox=ox0+172): stone/timber bridge side bollard
+    {
+        int ox = ox0 + 172;
+        register_rect(a, SPR_PROP_BRIDGE_POST, ox, oy, 8, 12, 4.0f, 10.0f);
+        for (int y = 2; y <= 10; y++) {
+            put_px(a, ox, oy, 2, y, 8, 12, (y == 2) ? rgba(164, 166, 168, 255) : rgba(124, 120, 112, 255));
+            put_px(a, ox, oy, 3, y, 8, 12, (y == 2) ? rgba(154, 156, 158, 255) : rgba(108, 104, 96, 255));
+            put_px(a, ox, oy, 4, y, 8, 12, (y == 2) ? rgba(124, 126, 128, 255) : rgba(78, 76, 72, 255));
+            put_px(a, ox, oy, 5, y, 8, 12, rgba(46, 46, 48, 255));
+        }
+        put_px(a, ox, oy, 2, 5, 8, 12, rgba(56, 58, 62, 255)); /* iron band */
+        put_px(a, ox, oy, 3, 5, 8, 12, rgba(56, 58, 62, 255));
+        put_px(a, ox, oy, 4, 5, 8, 12, rgba(42, 44, 48, 255));
+    }
+}
+
 void atlas_generate(atlas_t* a) {
     memset(a, 0, sizeof(*a));
 
@@ -2145,4 +2516,15 @@ void atlas_generate(atlas_t* a) {
 
     // Row 23 (y=590..616): CAS Fighter-Bomber E/W (32x26), Aircraft Shadow (32x20) & Target Flare Marker (16x10)
     draw_aircraft_sprites(a, 2, 590);
+
+    // Rows 24-25 (y=622..672): 33 opaque 24x24 smooth 3D terrain mesh textures (stride 26, 19 per row)
+    for (int k = 0; k < 19; k++) {
+        draw_mesh_terrain_tile(a, (sprite_id_t)(SPR_MESH_GRASS0 + k), 2 + k * 26, 622, k, (uint32_t)(2101u + k * 19u));
+    }
+    for (int k = 0; k < 14; k++) {
+        draw_mesh_terrain_tile(a, (sprite_id_t)(SPR_MESH_RUBBLE1 + k), 2 + k * 26, 648, 19 + k, (uint32_t)(2473u + k * 23u));
+    }
+
+    // Row 26 (y=682..696): 9 landscape micro-detail prop sprites
+    draw_landscape_detail_props(a, 2, 682);
 }

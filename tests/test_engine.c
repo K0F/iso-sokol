@@ -3903,6 +3903,139 @@ static void test_m3b1_fix_drone_fow_audio_scout_armor_autonomy(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_supply_truck_repairs_vehicles_and_buildings(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. Supply truck aura (2.5 tiles) repairs friendly damaged ground vehicles (incl. other supply trucks),
+    //    consumes cargo_supply (0.5/HP), emits spark + action audio; does NOT self-repair, heal infantry, or repair enemy
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int sup1 = units_spawn(w, m, UNIT_SUPPLY,    0u, 10.5f, 10.5f);
+    int tk   = units_spawn(w, m, UNIT_TANK,      0u, 12.2f, 10.5f);
+    int ar   = units_spawn(w, m, UNIT_ARTILLERY, 0u, 10.5f, 12.2f);
+    int sup2 = units_spawn(w, m, UNIT_SUPPLY,    0u,  8.8f, 10.5f);
+    int inf  = units_spawn(w, m, UNIT_SOLDIER,   0u, 10.5f,  8.8f);
+    int drn  = units_spawn(w, m, UNIT_DRONE,     0u, 11.5f, 11.5f);
+    ASSERT_TRUE(sup1 >= 0 && tk >= 0 && ar >= 0 && sup2 >= 0 && inf >= 0 && drn >= 0);
+    w->units[sup1].hp = 70.0f;
+    w->units[sup1].cargo_supply = 200.0f;
+    w->units[sup2].hp = 60.0f;
+    w->units[sup2].cargo_supply = 0.0f; /* empty cargo -> cannot repair sup1 */
+    w->units[tk].hp = 100.0f;
+    w->units[ar].hp = 60.0f;
+    w->units[inf].hp = 50.0f;
+    w->units[drn].hp = 20.0f;
+
+    bool saw_repair_audio = false;
+    bool saw_spark = false;
+    for (int t = 0; t < 120; t++) { /* 2.0 s -> ~28 HP repaired per vehicle */
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        for (int i = 0; i < w->audio_event_count; i++) {
+            if (w->audio_events[i].kind == AUDIO_EVT_ACTION &&
+                w->audio_events[i].subtype == 2u && w->audio_events[i].flag == 1u) {
+                saw_repair_audio = true;
+            }
+        }
+        for (int i = 0; i < w->particle_count; i++) {
+            if (w->particles[i].kind == PARTICLE_SPARK) saw_spark = true;
+        }
+        units_clear_audio_events(w);
+    }
+    ASSERT_TRUE(w->units[tk].hp > 120.0f);
+    ASSERT_TRUE(w->units[ar].hp > 80.0f);
+    ASSERT_TRUE(w->units[sup2].hp > 80.0f);
+    ASSERT_NEAR(w->units[sup1].hp, 70.0f, 0.01);  /* no self-repair */
+    ASSERT_NEAR(w->units[inf].hp,  50.0f, 0.01);  /* infantry not repaired by supply truck */
+    ASSERT_NEAR(w->units[drn].hp,  20.0f, 0.01);  /* air unit not repaired by ground truck */
+    ASSERT_TRUE(w->units[sup1].cargo_supply < 175.0f && w->units[sup1].cargo_supply > 140.0f);
+    ASSERT_TRUE(saw_repair_audio);
+    ASSERT_TRUE(saw_spark);
+
+    // Enemy damaged tank beside friendly supply truck must NOT be repaired
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int fsup = units_spawn(w, m, UNIT_SUPPLY, 0u, 10.5f, 10.5f);
+    int etk  = units_spawn(w, m, UNIT_TANK,   1u, 12.0f, 10.5f);
+    ASSERT_TRUE(fsup >= 0 && etk >= 0);
+    w->units[etk].hp = 100.0f;
+    w->units[etk].ammo = 0u;
+    for (int t = 0; t < 60; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(w->units[etk].hp, 100.0f, 0.01);
+
+    // 2. Building repair: restores friendly & friendly-occupied buildings from SHELL -> INTACT,
+    //    ignores enemy, enemy-occupied, and unoccupied neutral buildings
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int bf   = map_add_building(m, 14, 10, BLDG_HOUSE,   0u, 0u);
+    int bn   = map_add_building(m, 10, 14, BLDG_COTTAGE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+    int be   = map_add_building(m, 10,  6, BLDG_HOUSE,   1u, 0u);
+    int bneu = map_add_building(m,  6, 10, BLDG_HOUSE,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+    ASSERT_TRUE(bf >= 0 && bn >= 0 && be >= 0 && bneu >= 0);
+    m->buildings[bf].hp = 50.0f;   /* 25% -> SHELL (stage 2) */
+    m->buildings[bn].hp = 35.0f;   /* 29% -> SHELL (stage 2) */
+    m->buildings[bn].occupant_faction = 0u;
+    m->buildings[bn].occupant_count = 1u;
+    m->buildings[be].hp = 50.0f;
+    m->buildings[bneu].hp = 50.0f;
+    ASSERT_EQ_INT(building_damage_stage(&m->buildings[bf]), 2);
+    ASSERT_EQ_INT(building_damage_stage(&m->buildings[bn]), 2);
+
+    int sb1 = units_spawn(w, m, UNIT_SUPPLY, 0u, 12.5f, 10.5f); /* beside bf */
+    int sb2 = units_spawn(w, m, UNIT_SUPPLY, 0u, 10.5f, 12.5f); /* beside bn */
+    int sb3 = units_spawn(w, m, UNIT_SUPPLY, 0u,  8.5f,  8.5f); /* within 2.5 of be & bneu */
+    ASSERT_TRUE(sb1 >= 0 && sb2 >= 0 && sb3 >= 0);
+    w->units[sb1].selected = true;
+    w->units[sb2].selected = true;
+    w->units[sb3].selected = true;
+    float sb1_cargo0 = w->units[sb1].cargo_supply;
+
+    for (int t = 0; t < 600; t++) { /* 10.0 s at 16 HP/s -> up to +160 HP */
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        units_clear_audio_events(w);
+    }
+    ASSERT_EQ_INT(building_damage_stage(&m->buildings[bf]), 0); /* restored SHELL -> INTACT */
+    ASSERT_EQ_INT(building_damage_stage(&m->buildings[bn]), 0); /* occupied neutral restored -> INTACT */
+    ASSERT_NEAR(m->buildings[be].hp,   50.0f, 0.01);            /* enemy untouched */
+    ASSERT_NEAR(m->buildings[bneu].hp, 50.0f, 0.01);            /* unoccupied neutral untouched */
+    ASSERT_TRUE(w->units[sb1].cargo_supply < sb1_cargo0 - 60.0f);
+
+    // 3. Idle unselected supply truck auto-dispatches (<= 14 tiles) to damaged friendly vehicle
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int asup = units_spawn(w, m, UNIT_SUPPLY, 0u,  6.5f, 10.5f);
+    int dtk  = units_spawn(w, m, UNIT_TANK,   0u, 14.5f, 10.5f);
+    ASSERT_TRUE(asup >= 0 && dtk >= 0);
+    w->units[dtk].hp = 100.0f; /* < 85% HP, full ammo & full supply */
+    for (int t = 0; t < 360; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[dtk].hp > 115.0f);
+
+    // 4. Idle unselected supply truck auto-dispatches (<= 14 tiles) to damaged friendly 2x2 building
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int bfac = map_add_building(m, 14, 10, BLDG_FACTORY, 0u, 0u);
+    ASSERT_TRUE(bfac >= 0);
+    m->buildings[bfac].hp = 120.0f; /* < 85% HP */
+    int bsup = units_spawn(w, m, UNIT_SUPPLY, 0u, 6.5f, 10.5f);
+    ASSERT_TRUE(bsup >= 0);
+    for (int t = 0; t < 420; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(m->buildings[bfac].hp > 140.0f);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -4037,6 +4170,7 @@ int main(void) {
     RUN_TEST(test_m3b1_fog_of_war_pov_ai_and_airstrikes);
     RUN_TEST(test_m3b1_audio_weapons_and_air);
     RUN_TEST(test_m3b1_fix_drone_fow_audio_scout_armor_autonomy);
+    RUN_TEST(test_supply_truck_repairs_vehicles_and_buildings);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

@@ -2171,6 +2171,49 @@ static void update_weather_and_temp(unit_world_t* w, map_t* m, float dt) {
     }
 }
 
+static bool building_repairable_by_faction(const building_t* b, uint8_t faction) {
+    if (!b || !b->active || b->hp <= 0.0f || b->hp >= b->hp_max) return false;
+    if (b->occupant_count > 0u && b->occupant_faction != faction) return false;
+    return (b->faction == faction) || (b->occupant_count > 0u && b->occupant_faction == faction);
+}
+
+static float dist2_point_to_bldg(float px, float py, const building_t* b) {
+    float x0 = (float)b->tx;
+    float y0 = (float)b->ty;
+    float x1 = x0 + (float)b->w;
+    float y1 = y0 + (float)b->h;
+    float cx = (px < x0) ? x0 : ((px > x1) ? x1 : px);
+    float cy = (py < y0) ? y0 : ((py > y1) ? y1 : py);
+    float dx = px - cx;
+    float dy = py - cy;
+    return dx * dx + dy * dy;
+}
+
+static bool find_bldg_repair_approach(const map_t* m, const building_t* b, float ux, float uy, int* out_tx, int* out_ty) {
+    int best_x = -1, best_y = -1;
+    float best_d2 = 1e30f;
+    for (int ay = (int)b->ty - 1; ay <= (int)b->ty + (int)b->h; ay++) {
+        for (int ax = (int)b->tx - 1; ax <= (int)b->tx + (int)b->w; ax++) {
+            if (ax >= (int)b->tx && ax < (int)b->tx + (int)b->w &&
+                ay >= (int)b->ty && ay < (int)b->ty + (int)b->h) continue;
+            if (!map_in_bounds(m, ax, ay)) continue;
+            if (map_tile_move_cost(m, ax, ay, true) == 0u) continue;
+            float dx = ((float)ax + 0.5f) - ux;
+            float dy = ((float)ay + 0.5f) - uy;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_x = ax;
+                best_y = ay;
+            }
+        }
+    }
+    if (best_x < 0) return false;
+    *out_tx = best_x;
+    *out_ty = best_y;
+    return true;
+}
+
 void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, float dt) {
     if (dt <= 0.0f) return;
     if (w->move_marker_timer > 0.0f) {
@@ -2813,7 +2856,51 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         }
     }
 
-    // 5. Logistics, canteen/medic auras, psychology, steering, tracks, prop crushing, obstacle resolution
+    // 5. Logistics, canteen/medic auras, repair auras, psychology, steering, tracks, prop crushing, obstacle resolution
+    // 5a. Friendly mobile supply truck building repair pass (radius 2.5 tiles from footprint, 16 HP/s, 0.5 cargo/HP)
+    if (supply_truck_count > 0 && m->building_count > 0) {
+        for (int b = 0; b < m->building_count; b++) {
+            building_t* bl = &m->buildings[b];
+            if (!bl->active || bl->hp <= 0.0f || bl->hp >= bl->hp_max) continue;
+            for (int ti = 0; ti < supply_truck_count; ti++) {
+                unit_t* o = &w->units[supply_trucks[ti]];
+                if (!o->active || o->state == UNIT_STATE_ROUTED || o->cargo_supply <= 0.0f) continue;
+                if (!building_repairable_by_faction(bl, o->faction)) continue;
+                if (dist2_point_to_bldg(o->x, o->y, bl) > 6.25f) continue;
+                float rep = 16.0f * dt;
+                float need = bl->hp_max - bl->hp;
+                if (rep > need) rep = need;
+                float max_from_cargo = o->cargo_supply * 2.0f;
+                if (rep > max_from_cargo) rep = max_from_cargo;
+                if (rep > 0.0f) {
+                    bl->hp += rep;
+                    if (bl->hp > bl->hp_max) bl->hp = bl->hp_max;
+                    o->cargo_supply -= rep * 0.5f;
+                    if (o->cargo_supply < 0.0f) o->cargo_supply = 0.0f;
+                    if (o->heal_fx_timer <= 0.0f) {
+                        o->heal_fx_timer = 0.45f;
+                        float bx = (float)bl->tx + (float)bl->w * 0.5f;
+                        float by = (float)bl->ty + (float)bl->h * 0.5f;
+                        push_audio_event(w, bx, by, AUDIO_EVT_ACTION, 2u, 1u);
+                        for (int s = 0; s < 2; s++) {
+                            float ang = rng_float(&w->fx_rng) * TWO_PI_F;
+                            float spd = 0.6f + rng_float(&w->fx_rng) * 0.9f;
+                            push_particle(w, (particle_t){
+                                .x = bx, .y = by, .z = 0.65f,
+                                .vx = cosf(ang) * spd, .vy = sinf(ang) * spd,
+                                .vz = 1.5f + rng_float(&w->fx_rng) * 0.8f,
+                                .life = 0.35f, .max_life = 0.35f,
+                                .kind = PARTICLE_SPARK,
+                                .color = abgr_u(255, 205, 82, 255)
+                            });
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
     for (int i = 0; i < MAX_UNITS; i++) {
         unit_t* u = &w->units[i];
         if (!u->active) continue;
@@ -2931,6 +3018,47 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             }
         }
 
+        // Friendly mobile supply truck vehicle repair aura (radius 2.5 tiles, ground vehicles excluding self)
+        if (is_veh && !is_air && u->hp < u->hp_max) {
+            for (int ti = 0; ti < supply_truck_count; ti++) {
+                int tid = supply_trucks[ti];
+                if (tid == i) continue; /* no self-repair */
+                unit_t* o = &w->units[tid];
+                if (!o->active || o->faction != u->faction || o->state == UNIT_STATE_ROUTED ||
+                    o->cargo_supply <= 0.0f) continue;
+                float dx = u->x - o->x, dy = u->y - o->y;
+                if (dx * dx + dy * dy > 6.25f) continue;
+                float rep = 14.0f * dt;
+                float need = u->hp_max - u->hp;
+                if (rep > need) rep = need;
+                float max_from_cargo = o->cargo_supply * 2.0f; /* 0.5 cargo_supply per 1 HP */
+                if (rep > max_from_cargo) rep = max_from_cargo;
+                if (rep > 0.0f) {
+                    u->hp += rep;
+                    if (u->hp > u->hp_max) u->hp = u->hp_max;
+                    o->cargo_supply -= rep * 0.5f;
+                    if (o->cargo_supply < 0.0f) o->cargo_supply = 0.0f;
+                    if (u->heal_fx_timer <= 0.0f) {
+                        u->heal_fx_timer = 0.45f;
+                        push_audio_event(w, u->x, u->y, AUDIO_EVT_ACTION, 2u, 1u);
+                        for (int s = 0; s < 2; s++) {
+                            float ang = rng_float(&w->fx_rng) * TWO_PI_F;
+                            float spd = 0.6f + rng_float(&w->fx_rng) * 0.9f;
+                            push_particle(w, (particle_t){
+                                .x = u->x, .y = u->y, .z = 0.42f,
+                                .vx = cosf(ang) * spd, .vy = sinf(ang) * spd,
+                                .vz = 1.4f + rng_float(&w->fx_rng) * 0.8f,
+                                .life = 0.35f, .max_life = 0.35f,
+                                .kind = PARTICLE_SPARK,
+                                .color = abgr_u(255, 205, 82, 255)
+                            });
+                        }
+                    }
+                }
+                break;
+            }
+        }
+
         // Friendly medic active healing aura (radius 2.5 tiles, infantry only)
         bool being_healed = false;
         uint8_t uf = (u->faction < 2u) ? u->faction : 0u;
@@ -2966,37 +3094,65 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             }
         }
 
-        // Idle unselected supply truck auto-dispatches to low-ammo / low-supply teammates (<= 14 tiles)
+        // Idle unselected supply truck auto-dispatches to low-ammo / low-supply / damaged vehicles & buildings (<= 14 tiles)
         if (uk == UNIT_SUPPLY && !u->selected && u->state == UNIT_STATE_IDLE && u->garrison_bldg < 0 &&
-            (u->cargo_ammo > 10u || u->cargo_supply > 25.0f) && !u->path_pending && u->cover_seek_cd <= 0.0f) {
-            int best_n = -1;
+            (u->cargo_ammo > 10u || u->cargo_supply > 15.0f) && !u->path_pending && u->cover_seek_cd <= 0.0f) {
+            bool already_servicing = false;
+            int best_gx = -1, best_gy = -1;
             float best_score_s = 1e9f;
             for (int fi = 0; fi < fac_cnt[uf]; fi++) {
                 int j = fac_ids[uf][fi];
                 if (j == i) continue;
                 const unit_t* ally = &w->units[j];
-                if (!ally->active || ally->kind == UNIT_SUPPLY || unit_is_air((unit_kind_t)ally->kind) ||
+                if (!ally->active || unit_is_air((unit_kind_t)ally->kind) ||
                     ally->state == UNIT_STATE_ROUTED) continue;
-                bool low_ammo = (ally->ammo_max > 0u && ally->ammo * 5u <= ally->ammo_max * 2u && u->cargo_ammo > 0u);
-                bool low_sup  = (ally->supply < 45.0f && u->cargo_supply > 10.0f);
+                bool low_ammo = (ally->kind != UNIT_SUPPLY && ally->ammo_max > 0u &&
+                                 ally->ammo * 5u <= ally->ammo_max * 2u && u->cargo_ammo > 0u);
+                bool low_sup  = (ally->kind != UNIT_SUPPLY && ally->supply < 45.0f && u->cargo_supply > 10.0f);
                 bool low_med  = (ally->kind == UNIT_MEDIC && ally->cargo_supply < 60.0f && u->cargo_supply > 20.0f);
-                if (!low_ammo && !low_sup && !low_med) continue;
+                bool dmg_veh  = (unit_is_vehicle((unit_kind_t)ally->kind) &&
+                                 ally->hp < ally->hp_max * 0.85f && u->cargo_supply > 15.0f);
+                if (!low_ammo && !low_sup && !low_med && !dmg_veh) continue;
                 float dx = ally->x - u->x, dy = ally->y - u->y;
                 float d2 = dx * dx + dy * dy;
-                if (d2 > 5.76f && d2 <= 196.0f) {
-                    float sc = d2 - (low_ammo ? 25.0f : 0.0f);
+                if (d2 <= 5.76f) {
+                    already_servicing = true;
+                    break;
+                }
+                if (d2 <= 196.0f) {
+                    float sc = d2 - (low_ammo ? 25.0f : (dmg_veh ? 20.0f : 0.0f));
                     if (sc < best_score_s) {
                         best_score_s = sc;
-                        best_n = j;
+                        best_gx = (int)floorf(ally->x);
+                        best_gy = (int)floorf(ally->y);
                     }
                 }
             }
-            if (best_n >= 0) {
+            if (!already_servicing && u->cargo_supply > 15.0f) {
+                for (int b = 0; b < m->building_count; b++) {
+                    const building_t* bl = &m->buildings[b];
+                    if (!building_repairable_by_faction(bl, uf)) continue;
+                    if (bl->hp >= bl->hp_max * 0.85f) continue;
+                    float bd2 = dist2_point_to_bldg(u->x, u->y, bl);
+                    if (bd2 <= 5.76f) {
+                        already_servicing = true;
+                        break;
+                    }
+                    if (bd2 > 196.0f) continue;
+                    int ax = -1, ay = -1;
+                    if (!find_bldg_repair_approach(m, bl, u->x, u->y, &ax, &ay)) continue;
+                    float sc = bd2 - 10.0f;
+                    if (sc < best_score_s) {
+                        best_score_s = sc;
+                        best_gx = ax;
+                        best_gy = ay;
+                    }
+                }
+            }
+            if (!already_servicing && best_gx >= 0) {
                 u->cover_seek_cd = 2.5f;
-                int gx = (int)floorf(w->units[best_n].x);
-                int gy = (int)floorf(w->units[best_n].y);
-                u->goal_tx = (int16_t)gx;
-                u->goal_ty = (int16_t)gy;
+                u->goal_tx = (int16_t)best_gx;
+                u->goal_ty = (int16_t)best_gy;
                 u->goal_ox = 0.5f;
                 u->goal_oy = 0.5f;
                 u->wp_count = 0;

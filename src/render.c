@@ -1243,7 +1243,7 @@ static void emit_hud_batch(
 
             if (u->kind == UNIT_SUPPLY) {
                 snprintf(buf, sizeof(buf),
-                    "CARGO: SUPPLY %.0f/%.0f   AMMO %u/%u   AURA: 2.5 TILES (AUTO-DISPATCHES TO NEEDY UNITS)",
+                    "CARGO: SUP %.0f/%.0f  AMMO %u/%u  AURA 2.5: RESUPPLY + REPAIR VEH/BLDG (+14/+16 HP/s)",
                     u->cargo_supply, u->cargo_supply_max,
                     (unsigned)u->cargo_ammo, (unsigned)u->cargo_ammo_max);
                 push_semplice_text(r, atlas, 8.0f, by + 29.0f, buf, abgr(130, 232, 248, 255));

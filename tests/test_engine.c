@@ -2443,13 +2443,52 @@ static void test_m3ap_demo_height_invariants_and_raycast(void) {
             }
         }
     }
-    // Demo map must visibly use all 4 elevation tiers (river 0, banks 1, Vinohrady 2, ridges 3)
+    // Demo map must visibly use lowlands, urban terraces, AND elevated 4..8 ridges
     ASSERT_TRUE(h_counts[0] > 200);
-    ASSERT_TRUE(h_counts[1] > 2000);
+    ASSERT_TRUE(h_counts[1] > 1500);
     ASSERT_TRUE(h_counts[2] > 1000);
-    ASSERT_TRUE(h_counts[3] > 200);
+    ASSERT_TRUE(h_counts[3] > 500);
+    int high_tiles = 0, peak_tiles = 0, max_h = 0;
+    for (int lvl = 0; lvl <= (int)MAP_MAX_HEIGHT; lvl++) {
+        if (h_counts[lvl] > 0) max_h = lvl;
+        if (lvl >= 4) high_tiles += h_counts[lvl];
+        if (lvl >= 6) peak_tiles += h_counts[lvl];
+    }
+    ASSERT_TRUE(max_h >= 6);
+    ASSERT_TRUE(high_tiles > 2000);
+    ASSERT_TRUE(peak_tiles > 300);
 
-    // Every active building footprint (including 2x2 warehouses) must be level
+    // Every ROAD/DEPOT must step smoothly (|dh| <= 1) along adjacent roads/depots
+    for (int y = 0; y < m->h; y++) {
+        for (int x = 0; x < m->w; x++) {
+            terrain_t t = map_get_terrain(m, x, y);
+            if (t != TERRAIN_ROAD && t != TERRAIN_DEPOT) continue;
+            int h = (int)map_get_height(m, x, y);
+            if (x + 1 < m->w) {
+                terrain_t rt = map_get_terrain(m, x + 1, y);
+                if (rt == TERRAIN_ROAD || rt == TERRAIN_DEPOT) {
+                    ASSERT_TRUE(abs(h - (int)map_get_height(m, x + 1, y)) <= 1);
+                }
+            }
+            if (y + 1 < m->h) {
+                terrain_t dt = map_get_terrain(m, x, y + 1);
+                if (dt == TERRAIN_ROAD || dt == TERRAIN_DEPOT) {
+                    ASSERT_TRUE(abs(h - (int)map_get_height(m, x, y + 1)) <= 1);
+                }
+            }
+        }
+    }
+
+    // Cast shadows precomputed on demo map with substantial hill shadow relief
+    ASSERT_EQ_INT((int)m->light_generation, (int)m->generation);
+    int shadowed_verts = 0;
+    int nv = (m->w + 1) * (m->h + 1);
+    for (int vi = 0; vi < nv; vi++) {
+        if (m->vshadow[vi] < 0.90f) shadowed_verts++;
+    }
+    ASSERT_TRUE(shadowed_verts >= 500);
+
+    // Every active building footprint (including 2x2 warehouses) must be level in height & corners
     for (int b = 0; b < m->building_count; b++) {
         const building_t* bl = &m->buildings[b];
         if (!bl->active) continue;
@@ -2457,6 +2496,9 @@ static void test_m3ap_demo_height_invariants_and_raycast(void) {
         for (int dy = 0; dy < (int)bl->h; dy++) {
             for (int dx = 0; dx < (int)bl->w; dx++) {
                 ASSERT_EQ_INT(map_get_height(m, bl->tx + dx, bl->ty + dy), h0);
+                float bch[4];
+                map_tile_corner_heights(m, bl->tx + dx, bl->ty + dy, bch);
+                for (int k = 0; k < 4; k++) ASSERT_NEAR(bch[k], (float)h0, 1e-4);
             }
         }
     }
@@ -2744,6 +2786,30 @@ static void test_terrain_cast_shadows_and_raycast_high_peaks(void) {
         ASSERT_NEAR(out.y, qpts[i][1], 0.12);
     }
 
+    free(m);
+}
+
+static void test_demo_landscape_detail_props(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    map_generate_demo(m, 128, 128, 42u);
+    int n_boulder = 0, n_log = 0, n_tall_grass = 0, n_haystack = 0, n_stone_wall = 0, n_bridge_post = 0;
+    for (int i = 0; i < m->w * m->h; i++) {
+        switch ((map_prop_t)m->prop_kind[i]) {
+            case PROP_BOULDER:     n_boulder++; break;
+            case PROP_LOG:         n_log++; break;
+            case PROP_TALL_GRASS:  n_tall_grass++; break;
+            case PROP_HAYSTACK:    n_haystack++; break;
+            case PROP_STONE_WALL:  n_stone_wall++; break;
+            case PROP_BRIDGE_POST: n_bridge_post++; break;
+            default: break;
+        }
+    }
+    ASSERT_TRUE(n_boulder >= 15);
+    ASSERT_TRUE(n_log >= 12);
+    ASSERT_TRUE(n_tall_grass >= 60);
+    ASSERT_TRUE(n_haystack >= 4);
+    ASSERT_TRUE(n_stone_wall >= 10);
+    ASSERT_TRUE(n_bridge_post >= 8);
     free(m);
 }
 
@@ -3816,6 +3882,7 @@ int main(void) {
     RUN_TEST(test_m3ap_fix_map_init_continuity_los_and_bldg_range);
     RUN_TEST(test_smooth_terrain_vheight_continuity_and_slopes);
     RUN_TEST(test_terrain_cast_shadows_and_raycast_high_peaks);
+    RUN_TEST(test_demo_landscape_detail_props);
     RUN_TEST(test_m3app_new_buildings_props_and_debris_cover);
     RUN_TEST(test_m3app_less_panic_prone_and_inplace_cover);
     RUN_TEST(test_m3app_ms_reload_frag_xp_and_collateral_shots);

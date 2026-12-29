@@ -968,13 +968,13 @@ void map_recompute_shadows(map_t* m) {
     int vh = m->h + 1;
     const float sun_dx = -0.94f;
     const float sun_dy =  0.34f;
-    const float tan_sun = 0.34f;
+    const float tan_sun = 0.22f;
 
     for (int vy = 0; vy < vh; vy++) {
         for (int vx = 0; vx < vw; vx++) {
             float h0 = m->vheight[vy * vw + vx];
             float max_occl = 0.0f;
-            for (int s = 1; s <= 14; s++) {
+            for (int s = 1; s <= 18; s++) {
                 float sx = (float)vx + sun_dx * (float)s;
                 float sy = (float)vy + sun_dy * (float)s;
                 if (sx < 0.0f || sy < 0.0f || sx > (float)m->w || sy > (float)m->h) break;
@@ -1209,6 +1209,24 @@ static int river_center_x(int w, int h, int y) {
     return w / 2 + (int)lroundf(sinf(phase * 1.5f) * (float)(w / 14));
 }
 
+static float smooth_noise2d(float x, float y, uint32_t seed) {
+    int ix = (int)floorf(x);
+    int iy = (int)floorf(y);
+    float fx = x - (float)ix;
+    float fy = y - (float)iy;
+    float ux = fx * fx * (3.0f - 2.0f * fx);
+    float uy = fy * fy * (3.0f - 2.0f * fy);
+    int sx = (int)(seed * 17u);
+    int sy = (int)(seed * 31u);
+    float v00 = (float)(coord_hash(ix + sx,     iy + sy)     & 0xFFFFu) / 65535.0f;
+    float v10 = (float)(coord_hash(ix + 1 + sx, iy + sy)     & 0xFFFFu) / 65535.0f;
+    float v01 = (float)(coord_hash(ix + sx,     iy + 1 + sy) & 0xFFFFu) / 65535.0f;
+    float v11 = (float)(coord_hash(ix + 1 + sx, iy + 1 + sy) & 0xFFFFu) / 65535.0f;
+    float a = v00 + (v10 - v00) * ux;
+    float b = v01 + (v11 - v01) * ux;
+    return a + (b - a) * uy;
+}
+
 static void try_place_trench(map_t* m, int tx, int ty) {
     if (!map_in_bounds(m, tx, ty)) return;
     int idx = ty * m->w + tx;
@@ -1354,9 +1372,135 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
     map_add_depot(m, west_dx, mid_y, 0u);
     map_add_depot(m, east_dx, mid_y, 1u);
 
-    // 4b. Sculpt stepped terrain elevation (h=0 riverbed, h=1 banks/bridges/suburbs,
-    //     h=2 Vinohrady urban hills & wooded slopes, h=3 commanding flank ridges)
+    // 4b. Sculpt smooth multi-octave 0..8 rolling elevation on continuous vertex grid vheight
+    //     (h=0 river channel, h=1 banks/bridges/depots, h=2..3 Vinohrady urban hills,
+    //      h=4..5 rolling countryside hills & saddles, h=6..8 commanding flank ridges)
     if (w >= 32 && h >= 32) {
+        static float tmp_vh[MAP_MAX_VERTS];
+        int vw = w + 1;
+        int vh = h + 1;
+        uint32_t nseed = seed ? seed : 42u;
+
+        for (int vy = 0; vy < vh; vy++) {
+            int cy_clamped = (vy < h) ? vy : (h - 1);
+            int rx = river_center_x(w, h, cy_clamped);
+            for (int vx = 0; vx < vw; vx++) {
+                // Check if vertex touches water
+                bool touches_water = false;
+                int cx4[4] = { vx - 1, vx, vx, vx - 1 };
+                int cy4[4] = { vy - 1, vy - 1, vy, vy };
+                for (int k = 0; k < 4; k++) {
+                    if (map_in_bounds(m, cx4[k], cy4[k]) &&
+                        m->terrain[cy4[k] * m->w + cx4[k]] == TERRAIN_WATER) {
+                        touches_water = true;
+                        break;
+                    }
+                }
+                if (touches_water) {
+                    m->vheight[vy * vw + vx] = 0.0f;
+                    continue;
+                }
+
+                float dist_r = fabsf((float)vx - (float)rx);
+                float fbm = 0.52f * smooth_noise2d((float)vx / 15.0f, (float)vy / 15.0f, nseed + 1u)
+                          + 0.32f * smooth_noise2d((float)vx / 8.0f,  (float)vy / 8.0f,  nseed + 7u)
+                          + 0.16f * smooth_noise2d((float)vx / 4.2f,  (float)vy / 4.2f,  nseed + 19u);
+                float rn = smooth_noise2d((float)vx / 18.0f, (float)vy / 18.0f, nseed + 37u);
+                float ridge = 1.0f - fabsf(2.0f * rn - 1.0f);
+
+                float span = (float)w * 0.42f;
+                if (span < 12.0f) span = 12.0f;
+                float t_flank = (dist_r - 4.5f) / span;
+                if (t_flank < 0.0f) t_flank = 0.0f;
+                if (t_flank > 1.0f) t_flank = 1.0f;
+
+                float elev;
+                if (dist_r <= 4.5f) {
+                    float bt = (dist_r - 2.5f) / 2.0f;
+                    if (bt < 0.0f) bt = 0.0f;
+                    if (bt > 1.0f) bt = 1.0f;
+                    elev = 0.75f + 0.45f * bt;
+                } else {
+                    float base = 1.15f + 5.15f * powf(t_flank, 1.10f);
+                    float undul = (fbm - 0.45f) * (3.10f + 3.00f * t_flank);
+                    float crest = 1.65f * ridge * t_flank * t_flank;
+                    elev = base + undul + crest;
+                }
+
+                // Gentle urban terrace profile around central Vinohrady hills
+                float dy_mid = fabsf((float)vy - (float)mid_y);
+                if (dist_r >= 6.0f && dist_r <= 20.0f && dy_mid <= 12.0f) {
+                    float ur = 1.0f - (dy_mid / 12.0f);
+                    float target_u = 2.0f + 1.1f * ((dist_r - 6.0f) / 14.0f);
+                    elev = elev * (1.0f - 0.45f * ur) + target_u * (0.45f * ur);
+                }
+
+                // Smooth amphitheater bowls around both depot staging pads (level at 1.0)
+                float dw = hypotf((float)vx - ((float)west_dx + 0.5f), (float)vy - ((float)mid_y + 0.5f));
+                float de = hypotf((float)vx - ((float)east_dx + 0.5f), (float)vy - ((float)mid_y + 0.5f));
+                float d_dep = (dw < de) ? dw : de;
+                if (d_dep <= 4.0f) {
+                    elev = 1.0f;
+                } else if (d_dep < 12.0f) {
+                    float dt = (d_dep - 4.0f) / 8.0f;
+                    float sm = dt * dt * (3.0f - 2.0f * dt);
+                    elev = 1.0f + (elev - 1.0f) * sm;
+                }
+
+                // Keep bridge approaches gently leveled at 1.0 near riverbanks
+                if (dist_r <= 5.5f) {
+                    for (int b = 0; b < 3; b++) {
+                        if (fabsf((float)vy - ((float)bridges[b] + 0.5f)) <= 2.5f) {
+                            elev = 1.0f;
+                            break;
+                        }
+                    }
+                }
+
+                if (elev < 0.35f) elev = 0.35f;
+                if (elev > (float)MAP_MAX_HEIGHT) elev = (float)MAP_MAX_HEIGHT;
+                m->vheight[vy * vw + vx] = elev;
+            }
+        }
+
+        // 4 weighted Laplacian smoothing passes for natural rolling contours
+        for (int pass = 0; pass < 4; pass++) {
+            for (int vy = 0; vy < vh; vy++) {
+                for (int vx = 0; vx < vw; vx++) {
+                    int vidx = vy * vw + vx;
+                    bool pinned = false;
+                    int cx4[4] = { vx - 1, vx, vx, vx - 1 };
+                    int cy4[4] = { vy - 1, vy - 1, vy, vy };
+                    for (int k = 0; k < 4; k++) {
+                        if (!map_in_bounds(m, cx4[k], cy4[k])) continue;
+                        int tidx = cy4[k] * m->w + cx4[k];
+                        if (m->terrain[tidx] == TERRAIN_WATER || tile_is_bridge_deck(m, cx4[k], cy4[k])) {
+                            pinned = true;
+                            break;
+                        }
+                    }
+                    if (!pinned &&
+                        ((abs(vx - west_dx) <= 3 && abs(vy - mid_y) <= 3) ||
+                         (abs(vx - east_dx) <= 3 && abs(vy - mid_y) <= 3))) {
+                        pinned = true;
+                    }
+                    if (pinned) {
+                        tmp_vh[vidx] = m->vheight[vidx];
+                        continue;
+                    }
+                    float sum = m->vheight[vidx] * 2.0f;
+                    float wsum = 2.0f;
+                    if (vx > 0)      { sum += m->vheight[vidx - 1];  wsum += 1.0f; }
+                    if (vx + 1 < vw) { sum += m->vheight[vidx + 1];  wsum += 1.0f; }
+                    if (vy > 0)      { sum += m->vheight[vidx - vw]; wsum += 1.0f; }
+                    if (vy + 1 < vh) { sum += m->vheight[vidx + vw]; wsum += 1.0f; }
+                    tmp_vh[vidx] = sum / wsum;
+                }
+            }
+            memcpy(m->vheight, tmp_vh, (size_t)(vw * vh) * sizeof(float));
+        }
+
+        // Quantize discrete tile height[] from smooth vertex corners
         for (int y = 0; y < h; y++) {
             int rx = river_center_x(w, h, y);
             for (int x = 0; x < w; x++) {
@@ -1366,48 +1510,26 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
                     m->height[idx] = 0u;
                     continue;
                 }
-                int dist_r = abs(x - rx);
-                uint8_t elev = 1u; /* valley floor, riverbanks, bridges & muddy suburbs */
-
-                // Smooth undulating macro hills rising away from the river valley
-                float fx = (float)x / (float)w;
-                float fy = (float)y / (float)h;
-                float ridge = sinf(fx * 9.5f + 0.6f) * cosf(fy * 7.2f - 0.4f)
-                            + 0.45f * sinf((fx + fy) * 14.0f);
-
-                // Vinohrady urban terrace flanking central bridge + mid-bank slopes -> h=2
-                if (dist_r >= 7 && dist_r <= 24 && abs(y - mid_y) <= 14) {
-                    elev = 2u;
-                } else if (dist_r >= 8 && ridge > 0.12f) {
-                    elev = 2u;
+                if (tile_is_bridge_deck(m, x, y) ||
+                    (abs(x - west_dx) <= 3 && abs(y - mid_y) <= 3) ||
+                    (abs(x - east_dx) <= 3 && abs(y - mid_y) <= 3)) {
+                    m->height[idx] = 1u;
+                    continue;
                 }
-
-                // Commanding high-ground ridges (h=3) on western & eastern flanks
-                if (dist_r >= 15 && ridge > 0.58f) {
-                    elev = 3u;
-                }
-                if (t == TERRAIN_FOREST && dist_r >= 10 && elev < 3u && ridge > -0.15f) {
-                    elev = (uint8_t)(elev + 1u);
-                }
-                if (t == TERRAIN_ROCK && dist_r >= 7 && elev < 3u) {
-                    elev = (uint8_t)(elev + 1u);
-                }
-
-                // Keep riverbanks (within 4 tiles of river center) at h=1 for traversable winter ice crossings
-                if (dist_r <= 5) {
-                    elev = 1u;
-                }
-                // Keep depot staging pads level at h=1
-                if ((abs(x - west_dx) <= 4 && abs(y - mid_y) <= 4) ||
-                    (abs(x - east_dx) <= 4 && abs(y - mid_y) <= 4)) {
-                    elev = 1u;
-                }
-                m->height[idx] = elev;
+                float avg = 0.25f * (
+                    m->vheight[y * vw + x] + m->vheight[y * vw + (x + 1)] +
+                    m->vheight[(y + 1) * vw + (x + 1)] + m->vheight[(y + 1) * vw + x]
+                );
+                int qi = (int)lroundf(avg);
+                if (qi < 1) qi = 1;
+                if (qi > (int)MAP_MAX_HEIGHT) qi = (int)MAP_MAX_HEIGHT;
+                if (abs(x - rx) <= 4) qi = 1; /* keep riverbanks at h=1 for frozen-river crossings */
+                m->height[idx] = (uint8_t)qi;
             }
         }
 
-        // Smooth unintended cliff steps (|dh| > 1) along roads, bridges, and riverbanks
-        for (int pass = 0; pass < 4; pass++) {
+        // Enforce |dh| <= 1 along all roads, bridges, and riverbanks (symmetric ramp clamping)
+        for (int pass = 0; pass < 10; pass++) {
             for (int y = 1; y < h - 1; y++) {
                 for (int x = 1; x < w - 1; x++) {
                     int idx = y * m->w + x;
@@ -1418,7 +1540,6 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
                     }
                     bool important = (t == TERRAIN_ROAD || t == TERRAIN_DEPOT);
                     if (!important) {
-                        // Also smooth tiles directly adjacent to roads or water so approaches have ramps
                         if (m->terrain[idx - 1] == TERRAIN_ROAD || m->terrain[idx + 1] == TERRAIN_ROAD ||
                             m->terrain[idx - m->w] == TERRAIN_ROAD || m->terrain[idx + m->w] == TERRAIN_ROAD ||
                             m->terrain[idx - 1] == TERRAIN_WATER || m->terrain[idx + 1] == TERRAIN_WATER ||
@@ -1435,6 +1556,7 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
                     }
                     if (m->height[idx] > (uint8_t)(min_nb + 1u)) {
                         m->height[idx] = (uint8_t)(min_nb + 1u);
+                        map_sync_vertices_around_tile(m, x, y);
                     }
                 }
             }
@@ -1549,7 +1671,12 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
                 (void)map_add_building(m, cx, cy, (building_kind_t)k_cot[k][2], (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)(k & 1));
                 try_place_prop(m, cx + 1, cy, PROP_FENCE, 35u);
                 try_place_prop(m, cx - 1, cy + 1, PROP_BUSH, 20u);
+                try_place_prop(m, cx + ((k & 1) ? 2 : -2), cy, PROP_HAYSTACK, 30u);
+                try_place_prop(m, cx, cy + ((k_cot[k][1] < 0) ? -2 : 2), PROP_HAYSTACK, 30u);
             }
+            // Rural dirt tracks connecting northern & southern cottages/barns back to main bridge roads
+            paint_road_line(m, brx - 9, by - 3, brx - 9, by, 0);
+            paint_road_line(m, brx + 9, by + 3, brx + 9, by, 0);
         }
 
         // 2 Field Canteens (west faction 0 behind town, east faction 1 behind defense line)
@@ -1609,7 +1736,101 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
             int by = 4 + (int)(xorshift32(&rng) % (uint32_t)(h - 8));
             try_place_prop(m, bx, by, PROP_BUSH, 20u);
         }
+
+        // Bridge entrance bollards flanking all 3 river crossings
+        for (int b = 0; b < 3; b++) {
+            int by = bridges[b];
+            int brx = river_center_x(w, h, by);
+            static const int k_bp[4][2] = { { -3, -2 }, { -3, 2 }, { 3, -2 }, { 3, 2 } };
+            for (int k = 0; k < 4; k++) {
+                int px = brx + k_bp[k][0], py = by + k_bp[k][1];
+                if (map_in_bounds(m, px, py)) {
+                    int pidx = py * m->w + px;
+                    if (m->bldg_at[pidx] < 0 && m->terrain[pidx] != TERRAIN_WATER) {
+                        m->prop_kind[pidx] = (uint8_t)PROP_BRIDGE_POST;
+                        m->prop_hp[pidx] = 25u;
+                    }
+                }
+            }
+        }
+
+        // Low fieldstone terrace walls along Vinohrady hills & mid-elevation rural contours
+        for (int y = 6; y < h - 6; y += 2) {
+            for (int x = 6; x < w - 6; x += 3) {
+                int idx = y * m->w + x;
+                if (m->bldg_at[idx] >= 0 || m->prop_kind[idx] != PROP_NONE) continue;
+                terrain_t t = (terrain_t)m->terrain[idx];
+                if (t != TERRAIN_GRASS && t != TERRAIN_SAND) continue;
+                uint8_t eh = m->height[idx];
+                if (eh >= 2u && eh <= 4u && (xorshift32(&rng) % 7u) == 0u) {
+                    bool slope_edge = (m->height[idx - 1] != eh || m->height[idx + 1] != eh ||
+                                       m->height[idx - m->w] != eh || m->height[idx + m->w] != eh);
+                    if (slope_edge) {
+                        try_place_prop(m, x, y, PROP_STONE_WALL, 65u);
+                    }
+                }
+            }
+        }
+
+        // Fallen logs near forest margins, mossy hillside boulders & lush tall meadow grass/heather
+        for (int y = 4; y < h - 4; y++) {
+            for (int x = 4; x < w - 4; x++) {
+                int idx = y * m->w + x;
+                if (m->bldg_at[idx] >= 0 || m->prop_kind[idx] != PROP_NONE) continue;
+                terrain_t t = (terrain_t)m->terrain[idx];
+                if (t != TERRAIN_GRASS && t != TERRAIN_SAND && t != TERRAIN_MUD) continue;
+                uint32_t rv = xorshift32(&rng);
+                bool near_forest = (m->terrain[idx - 1] == TERRAIN_FOREST || m->terrain[idx + 1] == TERRAIN_FOREST ||
+                                    m->terrain[idx - m->w] == TERRAIN_FOREST || m->terrain[idx + m->w] == TERRAIN_FOREST);
+                bool near_rock   = (m->terrain[idx - 1] == TERRAIN_ROCK || m->terrain[idx + 1] == TERRAIN_ROCK ||
+                                    m->terrain[idx - m->w] == TERRAIN_ROCK || m->terrain[idx + m->w] == TERRAIN_ROCK);
+                if (near_forest && (rv % 19u) == 0u) {
+                    try_place_prop(m, x, y, PROP_LOG, 35u);
+                } else if ((near_rock || m->height[idx] >= 4u) && (rv % 37u) == 0u) {
+                    try_place_prop(m, x, y, PROP_BOULDER, 0u);
+                } else if (t == TERRAIN_GRASS && (rv % 29u) == 0u) {
+                    try_place_prop(m, x, y, PROP_TALL_GRASS, 10u);
+                }
+            }
+        }
+
+        // Re-ensure all building vertex rings stay perfectly level and rural tracks step cleanly (|dh| <= 1)
+        int vstride = m->w + 1;
+        for (int b = 0; b < m->building_count; b++) {
+            const building_t* bl = &m->buildings[b];
+            if (!bl->active) continue;
+            float bh = (float)map_get_height(m, bl->tx, bl->ty);
+            for (int vy = bl->ty; vy <= bl->ty + (int)bl->h; vy++) {
+                for (int vx = bl->tx; vx <= bl->tx + (int)bl->w; vx++) {
+                    if (vx >= 0 && vx <= m->w && vy >= 0 && vy <= m->h) {
+                        m->vheight[vy * vstride + vx] = bh;
+                    }
+                }
+            }
+        }
+        for (int pass = 0; pass < 4; pass++) {
+            for (int y = 1; y < h - 1; y++) {
+                for (int x = 1; x < w - 1; x++) {
+                    int idx = y * m->w + x;
+                    terrain_t t = (terrain_t)m->terrain[idx];
+                    if (t != TERRAIN_ROAD && t != TERRAIN_DEPOT) continue;
+                    uint8_t min_nb = m->height[idx];
+                    const int nbs[4] = { idx - 1, idx + 1, idx - m->w, idx + m->w };
+                    for (int k = 0; k < 4; k++) {
+                        terrain_t nt = (terrain_t)m->terrain[nbs[k]];
+                        if ((nt == TERRAIN_ROAD || nt == TERRAIN_DEPOT) && m->height[nbs[k]] < min_nb) {
+                            min_nb = m->height[nbs[k]];
+                        }
+                    }
+                    if (m->height[idx] > (uint8_t)(min_nb + 1u)) {
+                        m->height[idx] = (uint8_t)(min_nb + 1u);
+                        map_sync_vertices_around_tile(m, x, y);
+                    }
+                }
+            }
+        }
     }
 
     m->generation = 1u;
+    map_recompute_shadows(m);
 }

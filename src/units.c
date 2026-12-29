@@ -203,6 +203,49 @@ float unit_damage_mult(const unit_t* u) {
     return (m > 2.05f) ? 2.05f : m;
 }
 
+float unit_damage_taken_mult(const unit_t* u) {
+    if (!u) return 1.0f;
+    uint8_t rk = unit_rank_from_xp(u->xp);
+    if (u->rank > rk) rk = u->rank;
+    if (rk > 3u) rk = 3u;
+    uint16_t fc = (u->frags > 10u) ? 10u : u->frags;
+    float m = 1.0f - 0.11f * (float)rk - 0.0065f * sqrtf((float)u->xp) - 0.010f * (float)fc;
+    if (m < 0.46f) m = 0.46f;
+    if (m > 1.00f) m = 1.00f;
+    return m;
+}
+
+float unit_supp_taken_mult(const unit_t* u) {
+    if (!u) return 1.0f;
+    uint8_t rk = unit_rank_from_xp(u->xp);
+    if (u->rank > rk) rk = u->rank;
+    if (rk > 3u) rk = 3u;
+    float m = 1.0f - 0.10f * (float)rk - 0.0045f * sqrtf((float)u->xp);
+    if (m < 0.55f) m = 0.55f;
+    if (m > 1.00f) m = 1.00f;
+    return m;
+}
+
+uint32_t unit_kill_bounty(unit_kind_t k) {
+    switch (k) {
+        case UNIT_SOLDIER:    return 15u;
+        case UNIT_GRENADIER:  return 20u;
+        case UNIT_MG:         return 24u;
+        case UNIT_SNIPER:     return 32u;
+        case UNIT_AT:         return 30u;
+        case UNIT_SCOUT:      return 20u;
+        case UNIT_MEDIC:      return 22u;
+        case UNIT_SUPPLY:     return 28u;
+        case UNIT_LIGHT_TANK: return 50u;
+        case UNIT_TANK:       return 80u;
+        case UNIT_HEAVY_TANK: return 115u;
+        case UNIT_ARTILLERY:  return 85u;
+        case UNIT_HEAVY_ARTY: return 110u;
+        case UNIT_DRONE:      return 38u;
+        default:              return 15u;
+    }
+}
+
 float unit_precision(const unit_t* u) {
     if (!u) return 0.28f;
     float base = 0.28f;
@@ -629,6 +672,19 @@ uint8_t units_tile_fog(const unit_world_t* w, uint8_t faction, int tx, int ty) {
     if (!w || !w->fog_enabled) return FOG_VISIBLE;
     if (faction >= 2u || tx < 0 || ty < 0 || tx >= w->fog_w || ty >= w->fog_h) return FOG_UNEXPLORED;
     return w->fog[faction][ty * w->fog_w + tx];
+}
+
+uint8_t units_bldg_fog(const unit_world_t* w, uint8_t faction, const building_t* b) {
+    if (!w || !b) return FOG_UNEXPLORED;
+    if (!w->fog_enabled) return FOG_VISIBLE;
+    uint8_t best = FOG_UNEXPLORED;
+    for (int dy = 0; dy < (int)b->h; dy++) {
+        for (int dx = 0; dx < (int)b->w; dx++) {
+            uint8_t f = units_tile_fog(w, faction, (int)b->tx + dx, (int)b->ty + dy);
+            if (f > best) best = f;
+        }
+    }
+    return best;
 }
 
 static bool fog_ground_los_clear(
@@ -1340,7 +1396,8 @@ void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar
         if (!unit_is_vehicle((unit_kind_t)u->kind) && !unit_is_air((unit_kind_t)u->kind)) has_inf = true;
     }
 
-    bool can_inf_enter = (b->occupant_count == 0u) || (b->occupant_faction == 0u && b->occupant_count < b->capacity);
+    bool can_inf_enter = (b->kind != BLDG_HQ || b->faction == 0u) &&
+                         ((b->occupant_count == 0u) || (b->occupant_faction == 0u && b->occupant_count < b->capacity));
     bool hostile_bldg = (b->occupant_count > 0u && b->occupant_faction != 0u) ||
                         (b->occupant_count == 0u && b->faction == 1u);
 
@@ -1660,6 +1717,11 @@ static void kill_unit(
         }
     }
 
+    if (m && vf < 2u) {
+        uint8_t opp_f = (vf == 0u) ? 1u : 0u;
+        w->bounty_earned[opp_f] += unit_kill_bounty(vk);
+    }
+
     if (killer_id >= 0 && killer_id < MAX_UNITS && w->units[killer_id].active) {
         unit_t* k = &w->units[killer_id];
         uint8_t prev_rank = k->rank;
@@ -1688,7 +1750,7 @@ static void apply_building_hit(
     float bcy = (float)b->ty + (float)b->h * 0.5f;
 
     // Structural damage uses dmg_veh * weapon multiplier
-    float struct_mult = (b->kind == BLDG_BUNKER) ? 0.10f : 0.20f;
+    float struct_mult = (b->kind == BLDG_BUNKER) ? 0.10f : ((b->kind == BLDG_HQ) ? 0.14f : 0.20f);
     if (atk_kind == UNIT_LIGHT_TANK) struct_mult = 0.85f;
     else if (atk_kind == UNIT_TANK) struct_mult = 1.25f;
     else if (atk_kind == UNIT_HEAVY_TANK) struct_mult = 1.85f;
@@ -1720,6 +1782,12 @@ static void apply_building_hit(
 
     if (collapsed) {
         push_audio_event_ex(w, bcx, bcy, AUDIO_EVT_COLLAPSE, b->kind, 1u, 255u);
+        if (b->faction < 2u) {
+            uint8_t opp_f = (b->faction == 0u) ? 1u : 0u;
+            uint32_t bb = (b->kind == BLDG_HQ) ? 120u :
+                          ((b->kind == BLDG_FACTORY || b->kind == BLDG_WAREHOUSE || b->kind == BLDG_BUNKER) ? 60u : 40u);
+            w->bounty_earned[opp_f] += bb;
+        }
         for (int oi = 0; oi < occ_n; oi++) {
             int uid = occ_ids[oi];
             unit_t* o = &w->units[uid];
@@ -1753,8 +1821,8 @@ static void apply_building_hit(
             int target_uid = (primary_uid >= 0 && w->units[primary_uid].active && w->units[primary_uid].garrison_bldg == bid)
                              ? primary_uid : occ_ids[0];
             unit_t* o = &w->units[target_uid];
-            o->hp -= dmg_inf * cov_dmg * scale;
-            o->suppression += supp_hit * cov_supp * scale;
+            o->hp -= dmg_inf * cov_dmg * scale * unit_damage_taken_mult(o);
+            o->suppression += supp_hit * cov_supp * scale * unit_supp_taken_mult(o);
             o->morale -= mor_hit * cov_supp * scale;
             if (o->suppression > 100.0f) o->suppression = 100.0f;
             if (o->morale < 0.0f) o->morale = 0.0f;
@@ -1769,8 +1837,8 @@ static void apply_building_hit(
                 unit_t* o = &w->units[uid];
                 if (!o->active) continue;
                 float mult = (uid == prim) ? 1.0f : 0.50f;
-                o->hp -= dmg_inf * cov_dmg * mult * scale;
-                o->suppression += supp_hit * cov_supp * scale;
+                o->hp -= dmg_inf * cov_dmg * mult * scale * unit_damage_taken_mult(o);
+                o->suppression += supp_hit * cov_supp * scale * unit_supp_taken_mult(o);
                 o->morale -= mor_hit * cov_supp * mult * scale;
                 if (o->suppression > 100.0f) o->suppression = 100.0f;
                 if (o->morale < 0.0f) o->morale = 0.0f;
@@ -1917,9 +1985,9 @@ static void update_airstrikes(unit_world_t* w, map_t* m, path_queue_t* q, float 
                 float csupp = map_tile_cover_supp(m, utx, uty, uv);
                 float fall = 1.0f - 0.55f * (sqrtf(d2) / br);
                 if (fall < 0.35f) fall = 0.35f;
-                float dmg = (uv ? 110.0f : 90.0f) * cdmg * fall;
+                float dmg = (uv ? 110.0f : 90.0f) * cdmg * fall * unit_damage_taken_mult(u);
                 u->hp -= dmg;
-                u->suppression += 85.0f * csupp * fall;
+                u->suppression += 85.0f * csupp * fall * unit_supp_taken_mult(u);
                 u->morale -= 30.0f * csupp * fall;
                 if (u->suppression > 100.0f) u->suppression = 100.0f;
                 if (u->morale < 0.0f) u->morale = 0.0f;
@@ -2505,15 +2573,17 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             }
         }
 
-        // 4c. Armor, AT, Grenadiers & Artillery auto-target hostile faction buildings when no enemy unit in range
-        if (fire_bldg < 0 && best_e < 0 &&
-            (unit_is_armored(uk) || is_indirect || uk == UNIT_AT || uk == UNIT_GRENADIER)) {
+        // 4c. Auto-target hostile buildings when no enemy unit in range (all armed units auto-target BLDG_HQ;
+        //     armor, AT, grenadiers & artillery also auto-target other hostile faction buildings)
+        if (fire_bldg < 0 && best_e < 0) {
+            bool can_demolish_any = (unit_is_armored(uk) || is_indirect || uk == UNIT_AT || uk == UNIT_GRENADIER);
             float bd2_best = max_scan_range * max_scan_range + 1.0f;
             for (int b = 0; b < m->building_count; b++) {
                 const building_t* bl = &m->buildings[b];
                 if (!bl->active) continue;
                 if (bl->faction == u->faction || bl->faction == (uint8_t)DEPOT_FACTION_NEUTRAL) continue;
-                if (w->fog_enabled && units_tile_fog(w, uf_c, bl->tx, bl->ty) != FOG_VISIBLE) continue;
+                if (!can_demolish_any && bl->kind != BLDG_HQ) continue;
+                if (w->fog_enabled && units_bldg_fog(w, uf_c, bl) != FOG_VISIBLE) continue;
                 float bcx = (float)bl->tx + (float)bl->w * 0.5f;
                 float bcy = (float)bl->ty + (float)bl->h * 0.5f;
                 float dx = bcx - u->x, dy = bcy - u->y;
@@ -2626,7 +2696,15 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         float cov_aim = (u->garrison_bldg >= 0 ? 0.08f : 0.0f) + (shooter_t == TERRAIN_TRENCH ? 0.07f : 0.0f);
         float anti_air_bonus = (best_e >= 0 && unit_is_air((unit_kind_t)w->units[best_e].kind) &&
                                 (uk == UNIT_MG || uk == UNIT_SNIPER)) ? 0.16f : 0.0f;
-        float hit_prob = prec - range_pen - stance_pen + cov_aim + anti_air_bonus;
+        float tgt_evasion = 0.0f;
+        if (best_e >= 0 && !is_indirect) {
+            const unit_t* etgt = &w->units[best_e];
+            uint8_t trk = unit_rank_from_xp(etgt->xp);
+            if (etgt->rank > trk) trk = etgt->rank;
+            if (trk > 3u) trk = 3u;
+            tgt_evasion = 0.04f * (float)trk;
+        }
+        float hit_prob = prec - range_pen - stance_pen - tgt_evasion + cov_aim + anti_air_bonus;
         if (hit_prob < 0.06f) hit_prob = 0.06f;
         if (hit_prob > 0.98f) hit_prob = 0.98f;
 
@@ -2727,13 +2805,13 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                         float cs = map_tile_cover_supp(m, ntx, nty, nv);
                         if (near_e->kind == UNIT_SCOUT && cdmg <= 0.75f) cdmg *= 0.80f;
                         float amult = armor_dmg_mult((unit_kind_t)near_e->kind, uk);
-                        float sd = (nv ? dmg_veh : dmg_inf) * 0.85f * cdmg * amult;
+                        float sd = (nv ? dmg_veh : dmg_inf) * 0.85f * cdmg * amult * unit_damage_taken_mult(near_e);
                         bool bounce = (amult < 0.5f);
                         if (!nv && !unit_is_air((unit_kind_t)near_e->kind) && near_e->psych_state == PSYCH_PINNED) {
                             sd *= (cdmg > 0.65f) ? 0.72f : 0.88f;
                         }
                         near_e->hp -= sd;
-                        near_e->suppression += supp_hit * 0.75f * cs;
+                        near_e->suppression += supp_hit * 0.75f * cs * unit_supp_taken_mult(near_e);
                         near_e->morale -= mor_hit * 0.75f * cs;
                         if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
                         if (near_e->morale < 0.0f) near_e->morale = 0.0f;
@@ -2750,7 +2828,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                         bool nv = unit_is_vehicle((unit_kind_t)near_e->kind);
                         int ntx = (int)floorf(near_e->x), nty = (int)floorf(near_e->y);
                         float cs = map_tile_cover_supp(m, ntx, nty, nv);
-                        near_e->suppression += supp_hit * 0.40f * cs;
+                        near_e->suppression += supp_hit * 0.40f * cs * unit_supp_taken_mult(near_e);
                         if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
                     }
                 }
@@ -2775,13 +2853,13 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 if (tgt->kind == UNIT_SCOUT && cov_d <= 0.75f) cov_d *= 0.80f;
 
                 float amult = armor_dmg_mult((unit_kind_t)tgt->kind, uk);
-                float eff_dmg = (tgt_veh ? dmg_veh : dmg_inf) * cov_d * amult;
+                float eff_dmg = (tgt_veh ? dmg_veh : dmg_inf) * cov_d * amult * unit_damage_taken_mult(tgt);
                 if (!tgt_veh && !tgt_air && tgt->psych_state == PSYCH_PINNED) {
                     eff_dmg *= (cov_d > 0.65f) ? 0.72f : 0.88f; /* hitting the dirt / prone cover */
                 }
                 bool armor_bounce = (amult < 0.5f);
                 float eff_mor = mor_hit * (1.0f - 0.12f * (float)tgt->rank) * cov_s;
-                float eff_supp = supp_hit * cov_s;
+                float eff_supp = supp_hit * cov_s * unit_supp_taken_mult(tgt);
 
                 tgt->hp -= eff_dmg;
                 tgt->morale -= eff_mor;
@@ -2833,10 +2911,10 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     if (wkind == 5u && !nv && cdmg < 0.85f) cdmg = 0.85f;
                     float fall = 1.0f - 0.55f * (sqrtf(sd2) / sr);
                     if (fall < 0.35f) fall = 0.35f;
-                    near_e->suppression += sp_supp * cs * fall;
+                    near_e->suppression += sp_supp * cs * fall * unit_supp_taken_mult(near_e);
                     near_e->morale -= sp_mor * cs * fall;
                     if (sp_dmg > 0.0f) {
-                        float sd = sp_dmg * r_bonus * cdmg * fall * armor_dmg_mult((unit_kind_t)near_e->kind, uk);
+                        float sd = sp_dmg * r_bonus * cdmg * fall * armor_dmg_mult((unit_kind_t)near_e->kind, uk) * unit_damage_taken_mult(near_e);
                         if (!nv && near_e->psych_state == PSYCH_PINNED) sd *= (cdmg > 0.65f) ? 0.72f : 0.88f;
                         near_e->hp -= sd;
                     }

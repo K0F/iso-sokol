@@ -63,7 +63,8 @@ typedef enum {
     BLDG_CHURCH = 5,
     BLDG_FACTORY = 6,
     BLDG_BARN = 7,
-    BLDG_CORNER_BLOCK = 8
+    BLDG_CORNER_BLOCK = 8,
+    BLDG_HQ = 9
 } building_kind_t;
 
 typedef struct {
@@ -129,6 +130,7 @@ void map_add_scrap(map_t* m, int tx, int ty, int amount);
 void map_create_crater(map_t* m, int tx, int ty);
 
 int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t faction, uint8_t variant);
+int map_place_hq(map_t* m, int tx, int ty, uint8_t faction, float hp);
 int building_damage_stage(const building_t* b);
 float building_cover_dmg(building_kind_t kind);
 float building_cover_supp(building_kind_t kind);

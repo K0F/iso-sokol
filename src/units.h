@@ -241,6 +241,7 @@ typedef struct {
 
     airstrike_t airstrikes[MAX_AIRSTRIKES];
     float air_cd[2];
+    uint32_t bounty_earned[2];
 
     uint32_t fx_rng;
     uint64_t total_astar_queries;
@@ -269,7 +270,10 @@ float unit_heal_aura_range(unit_kind_t k);
 float unit_fire_cooldown(unit_kind_t k);
 uint16_t unit_effective_reload_ms(const unit_t* u);
 float unit_damage_mult(const unit_t* u);
+float unit_damage_taken_mult(const unit_t* u);
+float unit_supp_taken_mult(const unit_t* u);
 float unit_precision(const unit_t* u);
+uint32_t unit_kill_bounty(unit_kind_t k);
 const char* unit_kind_name(unit_kind_t k);
 const char* unit_rank_name(uint8_t rank);
 const char* unit_psych_name(uint8_t psych);
@@ -290,6 +294,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
 void units_clear_audio_events(unit_world_t* w);
 void units_update_fog(unit_world_t* w, const map_t* m);
 uint8_t units_tile_fog(const unit_world_t* w, uint8_t faction, int tx, int ty);
+uint8_t units_bldg_fog(const unit_world_t* w, uint8_t faction, const building_t* b);
 bool units_call_airstrike(unit_world_t* w, const map_t* m, uint8_t faction, float tx, float ty);
 
 void units_debug_fire_selected(unit_world_t* w);

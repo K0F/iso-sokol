@@ -240,6 +240,11 @@ typedef enum {
     SPR_PROP_STONE_WALL,
     SPR_PROP_BRIDGE_POST,
 
+    /* Campaign 2x2 Command Headquarters (y=716..760, 56x44 x 3 stages) */
+    SPR_BLDG_HQ_OK,
+    SPR_BLDG_HQ_DMG,
+    SPR_BLDG_HQ_SHELL,
+
     SPR_COUNT
 } sprite_id_t;
 

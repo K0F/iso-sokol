@@ -4131,6 +4131,211 @@ static void test_rookie_vs_veteran_direct_hit_accuracy(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_veteran_survivability_and_evasion(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. Static survivability & suppression resistance curves
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int r0 = units_spawn(w, m, UNIT_SOLDIER, 1u, 10.5f, 10.5f);
+    int r1 = units_spawn(w, m, UNIT_SOLDIER, 1u, 12.5f, 10.5f);
+    int r2 = units_spawn(w, m, UNIT_SOLDIER, 1u, 14.5f, 10.5f);
+    int r3 = units_spawn(w, m, UNIT_SOLDIER, 1u, 16.5f, 10.5f);
+    ASSERT_TRUE(r0 >= 0 && r1 >= 0 && r2 >= 0 && r3 >= 0);
+    w->units[r1].xp = 120u; w->units[r1].frags = 2u; w->units[r1].rank = unit_rank_from_xp(120u);
+    w->units[r2].xp = 350u; w->units[r2].frags = 4u; w->units[r2].rank = unit_rank_from_xp(350u);
+    w->units[r3].xp = 750u; w->units[r3].frags = 8u; w->units[r3].rank = unit_rank_from_xp(750u);
+
+    ASSERT_NEAR(unit_damage_taken_mult(&w->units[r0]), 1.00f, 1e-4);
+    float d1 = unit_damage_taken_mult(&w->units[r1]);
+    float d2 = unit_damage_taken_mult(&w->units[r2]);
+    float d3 = unit_damage_taken_mult(&w->units[r3]);
+    ASSERT_TRUE(d1 >= 0.76f && d1 <= 0.84f);
+    ASSERT_TRUE(d2 >= 0.58f && d2 <= 0.66f);
+    ASSERT_NEAR(d3, 0.46f, 0.02);
+
+    ASSERT_NEAR(unit_supp_taken_mult(&w->units[r0]), 1.00f, 1e-4);
+    ASSERT_TRUE(unit_supp_taken_mult(&w->units[r2]) <= 0.74f);
+    ASSERT_TRUE(unit_supp_taken_mult(&w->units[r3]) <= 0.60f);
+    w->units[r3].xp = 1200u;
+    ASSERT_NEAR(unit_supp_taken_mult(&w->units[r3]), 0.55f, 1e-4);
+    w->units[r3].xp = 750u;
+
+    // 2. Controlled opening shot: elite target takes <= 0.50x HP & <= 0.62x suppression of rookie target
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int sh_a = units_spawn(w, m, UNIT_SOLDIER, 0u,  8.5f,  8.5f);
+    int tg_r = units_spawn(w, m, UNIT_SOLDIER, 1u, 11.5f,  8.5f);
+    int sh_b = units_spawn(w, m, UNIT_SOLDIER, 0u,  8.5f, 18.5f);
+    int tg_e = units_spawn(w, m, UNIT_SOLDIER, 1u, 11.5f, 18.5f);
+    ASSERT_TRUE(sh_a >= 0 && tg_r >= 0 && sh_b >= 0 && tg_e >= 0);
+    w->units[sh_a].xp = 350u; w->units[sh_a].frags = 4u; w->units[sh_a].rank = 2u;
+    w->units[sh_b].xp = 350u; w->units[sh_b].frags = 4u; w->units[sh_b].rank = 2u;
+    w->units[tg_r].ammo = 0u;
+    w->units[tg_e].ammo = 0u;
+    w->units[tg_e].xp = 750u; w->units[tg_e].frags = 8u; w->units[tg_e].rank = 3u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    float hp_loss_r = w->units[tg_r].hp_max - w->units[tg_r].hp;
+    float hp_loss_e = w->units[tg_e].hp_max - w->units[tg_e].hp;
+    ASSERT_TRUE(hp_loss_r > 10.0f && hp_loss_e > 0.0f);
+    ASSERT_TRUE(hp_loss_e <= hp_loss_r * 0.50f);
+    ASSERT_TRUE(w->units[tg_e].suppression <= w->units[tg_r].suppression * 0.62f);
+
+    // 3. Controlled 50-shot fieldcraft evasion: rank-3 elite target is hit directly fewer times than rank-0 target
+    int hits_on_r0 = 0, hits_on_r3 = 0;
+    for (int trial = 0; trial < 2; trial++) {
+        map_init(m, 32, 32, TERRAIN_GRASS);
+        astar_ctx_init(astar);
+        path_queue_init(q);
+        units_init(w);
+        int sh = units_spawn(w, m, UNIT_SOLDIER, 0u,  8.5f, 16.5f);
+        int tg = units_spawn(w, m, UNIT_SOLDIER, 1u, 11.5f, 16.5f);
+        w->units[sh].xp = 200u; w->units[sh].frags = 2u; w->units[sh].rank = 1u;
+        w->units[sh].shots_fired = 1u;
+        w->units[sh].ammo = 200u; w->units[sh].ammo_max = 200u;
+        w->units[tg].ammo = 0u;
+        w->units[tg].hp_max = 10000.0f; w->units[tg].hp = 10000.0f;
+        if (trial == 1) {
+            w->units[tg].xp = 750u; w->units[tg].frags = 8u; w->units[tg].rank = 3u;
+        }
+        int hits = 0;
+        for (int s = 0; s < 50; s++) {
+            w->units[sh].fire_cd = 0.0f;
+            w->units[sh].recoil = 0.15f;
+            w->units[sh].xp = 200u; w->units[sh].rank = 1u;
+            w->units[tg].morale = 100.0f; w->units[tg].suppression = 0.0f;
+            float before = w->units[tg].hp;
+            units_tick(w, m, astar, q, UNIT_FIXED_DT);
+            if (before - w->units[tg].hp > 5.0f) hits++;
+        }
+        if (trial == 0) hits_on_r0 = hits;
+        else            hits_on_r3 = hits;
+    }
+    ASSERT_TRUE(hits_on_r3 < hits_on_r0);
+
+    // 4. Debug wound helper remains exact on elite unit (42.0f)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int dbg_e = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 10.5f);
+    w->units[dbg_e].xp = 750u; w->units[dbg_e].frags = 8u; w->units[dbg_e].rank = 3u;
+    w->units[dbg_e].selected = true;
+    float dbg_hp0 = w->units[dbg_e].hp;
+    units_debug_wound_selected(w, q, 42.0f);
+    ASSERT_NEAR(dbg_hp0 - w->units[dbg_e].hp, 42.0f, 1e-3);
+
+    free(w); free(q); free(astar); free(m);
+}
+
+static void test_bldg_hq_placement_combat_bounty_and_atlas(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    atlas_t* a = calloc(1, sizeof(atlas_t));
+
+    // 1. map_place_hq places 2x2 BLDG_HQ with custom HP and refuses TERRAIN_DEPOT overlap
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    map_set_terrain(m, 10, 10, TERRAIN_ROCK);
+    int ehq = map_place_hq(m, 10, 10, 1u, 650.0f);
+    ASSERT_TRUE(ehq >= 0);
+    ASSERT_EQ_INT(m->buildings[ehq].kind, BLDG_HQ);
+    ASSERT_EQ_INT(m->buildings[ehq].w, 2);
+    ASSERT_EQ_INT(m->buildings[ehq].h, 2);
+    ASSERT_NEAR(m->buildings[ehq].hp, 650.0f, 1e-3);
+    ASSERT_NEAR(m->buildings[ehq].hp_max, 650.0f, 1e-3);
+
+    map_add_depot(m, 16, 16, 0u);
+    ASSERT_EQ_INT(map_place_hq(m, 15, 15, 0u, 900.0f), -1);
+    ASSERT_EQ_INT(map_get_terrain(m, 16, 16), TERRAIN_DEPOT);
+    int fhq = map_place_hq(m, 4, 10, 0u, 900.0f);
+    ASSERT_TRUE(fhq >= 0);
+
+    // 2. RMB on empty enemy BLDG_HQ ALWAYS attacks (never garrisons), while own BLDG_HQ allows garrison
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int inf = units_spawn(w, m, UNIT_SOLDIER, 0u, 8.5f, 10.5f);
+    int tnk = units_spawn(w, m, UNIT_TANK,    0u, 7.5f, 11.5f);
+    ASSERT_TRUE(inf >= 0 && tnk >= 0);
+    w->units[inf].selected = true;
+    w->units[tnk].selected = true;
+    units_order_building_interact(w, m, astar, q, ehq);
+    ASSERT_EQ_INT(w->units[inf].target_bldg, ehq);
+    ASSERT_EQ_INT(w->units[inf].enter_bldg, -1);
+    ASSERT_EQ_INT(w->units[tnk].target_bldg, ehq);
+    ASSERT_EQ_INT(w->units[tnk].enter_bldg, -1);
+
+    w->units[tnk].selected = false;
+    units_order_building_interact(w, m, astar, q, fhq);
+    ASSERT_EQ_INT(w->units[inf].enter_bldg, fhq);
+
+    // 3. Standing soldier auto-targets visible enemy BLDG_HQ; units_bldg_fog checks all 2x2 tiles
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->fog_enabled = true;
+    w->fog_w = m->w; w->fog_h = m->h;
+    memset(w->fog, 0, sizeof(w->fog));
+    w->fog[0][11 * m->w + 11] = FOG_VISIBLE; /* ONLY SE tile of 2x2 HQ (10..11, 10..11) visible */
+    ASSERT_EQ_INT(units_bldg_fog(w, 0u, &m->buildings[ehq]), FOG_VISIBLE);
+
+    w->fog_enabled = false;
+    int auto_s = units_spawn(w, m, UNIT_SOLDIER, 0u, 8.5f, 10.5f);
+    ASSERT_TRUE(auto_s >= 0);
+    float ehq_hp0 = m->buildings[ehq].hp;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(m->buildings[ehq].hp < ehq_hp0);
+
+    // 4. Kill bounty + HQ collapse bounty credited to w->bounty_earned[0]
+    int esol = units_spawn(w, m, UNIT_SOLDIER, 1u, 12.5f, 10.5f);
+    int ftk  = units_spawn(w, m, UNIT_TANK,    0u,  7.5f, 10.5f);
+    ASSERT_TRUE(esol >= 0 && ftk >= 0);
+    w->units[esol].hp = 1.0f; w->units[esol].ammo = 0u;
+    m->buildings[ehq].hp = 5.0f;
+    w->bounty_earned[0] = 0u;
+    for (int t = 0; t < 200 && (w->units[esol].active || m->buildings[ehq].active); t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_TRUE(!w->units[esol].active);
+    ASSERT_TRUE(!m->buildings[ehq].active);
+    ASSERT_TRUE(w->bounty_earned[0] >= unit_kill_bounty(UNIT_SOLDIER) + 120u);
+
+    // 5. Atlas integrity for SPR_BLDG_HQ_OK/DMG/SHELL (56x44 at y >= 716, non-empty, non-overlapping)
+    atlas_generate(a);
+    for (int st = 0; st < 3; st++) {
+        const sprite_rect_t* r = &a->rects[SPR_BLDG_HQ_OK + st];
+        ASSERT_EQ_INT(r->pw, 56);
+        ASSERT_EQ_INT(r->ph, 44);
+        ASSERT_TRUE(r->py >= 716 && r->py + r->ph <= ATLAS_H);
+        int nz = 0;
+        for (int y = r->py; y < r->py + r->ph; y++) {
+            for (int x = r->px; x < r->px + r->pw; x++) {
+                if ((a->pixels[y * ATLAS_W + x] >> 24) > 0u) nz++;
+            }
+        }
+        ASSERT_TRUE(nz > 400);
+        for (int o = 0; o < SPR_COUNT; o++) {
+            if (o == SPR_BLDG_HQ_OK + st) continue;
+            const sprite_rect_t* ro = &a->rects[o];
+            if (ro->pw <= 0 || ro->ph <= 0) continue;
+            bool overlap = !(r->px + r->pw <= ro->px || ro->px + ro->pw <= r->px ||
+                             r->py + r->ph <= ro->py || ro->py + ro->ph <= r->py);
+            ASSERT_TRUE(!overlap);
+        }
+    }
+
+    free(a); free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -4267,6 +4472,8 @@ int main(void) {
     RUN_TEST(test_m3b1_fix_drone_fow_audio_scout_armor_autonomy);
     RUN_TEST(test_supply_truck_repairs_vehicles_and_buildings);
     RUN_TEST(test_rookie_vs_veteran_direct_hit_accuracy);
+    RUN_TEST(test_veteran_survivability_and_evasion);
+    RUN_TEST(test_bldg_hq_placement_combat_bounty_and_atlas);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

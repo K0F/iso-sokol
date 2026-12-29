@@ -2324,6 +2324,151 @@ static void draw_landscape_detail_props(atlas_t* a, int ox0, int oy) {
     }
 }
 
+static inline uint8_t hq_clamp_u8(int v) {
+    if (v < 0) return 0u;
+    if (v > 255) return 255u;
+    return (uint8_t)v;
+}
+
+static void draw_hq_building(atlas_t* a, sprite_id_t id, int ox, int oy, int stage) {
+    const int sw = 56;
+    const int sh = 44;
+    const int cx = sw / 2;       /* 28 */
+    const int base_y = sh - 4;   /* 40 */
+    const int half_w = 24;
+    const int half_h = 12;
+    const int wall_h = 15;
+
+    register_rect(a, id, ox, oy, sw, sh, (float)cx, (float)(base_y - half_h));
+
+    // 1. Heavy reinforced concrete walls (bright-neutral slate so faction tint reads vividly)
+    for (int dx = -half_w; dx <= half_w; dx++) {
+        int px = cx + dx;
+        int adx = abs(dx);
+        int bot_y = base_y - (adx / 2);
+        int lh = wall_h;
+        if (stage == 2) {
+            uint32_t jh = hash2d(dx + 71, 19, 3137u);
+            int drop = 5 + (int)(jh % 8u);
+            lh = wall_h - drop;
+            if (lh < 4) lh = 4;
+        }
+        bool right_face = (dx > 0);
+        for (int dy = 0; dy < lh; dy++) {
+            int py = bot_y - dy;
+            if (py < 2 || py >= sh) continue;
+            uint32_t nh = hash2d(px, py, 2903u);
+            int shade = right_face ? -26 : 12;
+            if ((nh % 11u) == 0u) shade -= 8;
+            if (dy <= 2) shade -= 14; /* heavy plinth */
+            if (dy == lh - 1) shade += 16; /* armored cornice */
+            if (stage >= 1 && (hash2d(px / 2, py / 2, 4111u) % 7u) == 0u) shade -= 30; /* blast scorch */
+
+            uint8_t cr = hq_clamp_u8(152 + shade);
+            uint8_t cg = hq_clamp_u8(156 + shade);
+            uint8_t cb = hq_clamp_u8(150 + shade);
+            // Sandbagged bastion collar at lower wall
+            if (dy >= 1 && dy <= 4 && adx < half_w - 2) {
+                int sbs = right_face ? -18 : 10;
+                if (((px + dy * 2) % 4) == 0) sbs -= 12;
+                cr = hq_clamp_u8(146 + sbs);
+                cg = hq_clamp_u8(134 + sbs);
+                cb = hq_clamp_u8(104 + sbs);
+            }
+            // Armored observation slit embrasures
+            if (dy >= 8 && dy <= 10 && adx >= 4 && adx <= 18 && ((adx % 6) >= 1 && (adx % 6) <= 3)) {
+                cr = 26; cg = 30; cb = 34;
+            }
+            // Central steel command gate on left-front face
+            if (dx >= -14 && dx <= -8 && dy >= 2 && dy <= 9) {
+                cr = 46; cg = 50; cb = 54;
+                if (dx == -11) { cr = 28; cg = 30; cb = 34; }
+            }
+            put_px(a, ox, oy, px, py, sw, sh, rgba(cr, cg, cb, 255));
+        }
+    }
+
+    // 2. Reinforced flat bunker roof deck + tactical chevron emblem
+    if (stage < 2) {
+        int roof_cy = base_y - wall_h - half_h;
+        for (int dy = -half_h; dy <= half_h; dy++) {
+            int span = half_w - abs(dy) * 2;
+            for (int dx = -span; dx <= span; dx++) {
+                int px = cx + dx;
+                int py = roof_cy + dy + half_h;
+                if (px < 1 || px >= sw - 1 || py < 1 || py >= sh - 1) continue;
+                bool rim = (abs(dx) >= span - 2 || abs(dy) >= half_h - 1);
+                bool damaged_hole = (stage == 1 && (dx * dx + dy * dy * 4) < 36 && ((dx + dy) & 1) == 0);
+                if (damaged_hole) {
+                    put_px(a, ox, oy, px, py, sw, sh, rgba(38, 36, 34, 255));
+                } else if (rim) {
+                    put_px(a, ox, oy, px, py, sw, sh, rgba(176, 180, 174, 255));
+                } else {
+                    int n = (int)(hash2d(px, py, 3307u) % 9u) - 4;
+                    put_px(a, ox, oy, px, py, sw, sh, rgba(hq_clamp_u8(116 + n), hq_clamp_u8(120 + n), hq_clamp_u8(118 + n), 255));
+                }
+            }
+        }
+        // Raised command cupola / communications penthouse
+        for (int dy = -4; dy <= 3; dy++) {
+            for (int dx = -8; dx <= 8; dx++) {
+                if (abs(dx) + abs(dy) * 2 > 10) continue;
+                int px = cx + dx, py = roof_cy + half_h - 3 + dy;
+                if (px < 1 || px >= sw - 1 || py < 1 || py >= sh - 1) continue;
+                uint8_t v = (dy < 0) ? 186u : ((dx > 0) ? 118u : 154u);
+                put_px(a, ox, oy, px, py, sw, sh, rgba(v, v, hq_clamp_u8((int)v - 4), 255));
+            }
+        }
+        // Bright tactical star/cross roof beacon (high contrast)
+        for (int k = -3; k <= 3; k++) {
+            put_px(a, ox, oy, cx + k, roof_cy + half_h - 3, sw, sh, rgba(242, 240, 224, 255));
+            put_px(a, ox, oy, cx,     roof_cy + half_h - 3 + k / 2, sw, sh, rgba(242, 240, 224, 255));
+        }
+        // Twin radio mast & fluttering command flag pennant
+        int mast_x = cx - 4;
+        int mast_bot = roof_cy + half_h - 4;
+        int mast_top = (stage == 0) ? 2 : 6;
+        for (int py = mast_top; py <= mast_bot; py++) {
+            put_px(a, ox, oy, mast_x, py, sw, sh, rgba(210, 214, 218, 255));
+        }
+        // Antenna crossbars
+        if (stage == 0) {
+            for (int dx = -3; dx <= 3; dx++) {
+                put_px(a, ox, oy, mast_x + dx, mast_top + 2, sw, sh, rgba(226, 230, 234, 255));
+            }
+        }
+        // Command pennant flag
+        for (int fy = 0; fy < 4; fy++) {
+            int flen = 8 - fy;
+            for (int fx = 1; fx <= flen; fx++) {
+                uint8_t br = (fx < 3) ? 248u : 228u;
+                put_px(a, ox, oy, mast_x + fx, mast_top + fy, sw, sh, rgba(br, br, br, 255));
+            }
+        }
+        // Secondary dish/mast on east roof corner
+        int m2x = cx + 9;
+        for (int py = mast_top + 4; py <= mast_bot + 2; py++) {
+            put_px(a, ox, oy, m2x, py, sw, sh, rgba(180, 186, 190, 255));
+        }
+        put_px(a, ox, oy, m2x - 1, mast_top + 4, sw, sh, rgba(220, 224, 228, 255));
+        put_px(a, ox, oy, m2x + 1, mast_top + 4, sw, sh, rgba(220, 224, 228, 255));
+    } else {
+        // Stage 2 SHELL: blasted interior rubble & snapped radio mast
+        int floor_y = base_y - half_h + 2;
+        for (int dy = -6; dy <= 6; dy++) {
+            for (int dx = -14; dx <= 14; dx++) {
+                if (abs(dx) + abs(dy) * 2 > 16) continue;
+                uint32_t h = hash2d(cx + dx, floor_y + dy, 4909u);
+                uint8_t v = ((h & 3u) == 0u) ? 74u : 46u;
+                put_px(a, ox, oy, cx + dx, floor_y + dy, sw, sh, rgba(v, v, v, 255));
+            }
+        }
+        for (int k = 0; k < 8; k++) {
+            put_px(a, ox, oy, cx - 4 + k / 2, floor_y - 2 - k, sw, sh, rgba(160, 162, 166, 255));
+        }
+    }
+}
+
 void atlas_generate(atlas_t* a) {
     memset(a, 0, sizeof(*a));
 
@@ -2525,4 +2670,9 @@ void atlas_generate(atlas_t* a) {
 
     // Row 26 (y=682..696): 9 landscape micro-detail prop sprites
     draw_landscape_detail_props(a, 2, 682);
+
+    // Row 27 (y=716..760): Campaign 2x2 Command Headquarters (56x44 x 3 damage stages)
+    for (int st = 0; st < 3; st++) {
+        draw_hq_building(a, (sprite_id_t)(SPR_BLDG_HQ_OK + st), 2 + st * 60, 716, st);
+    }
 }

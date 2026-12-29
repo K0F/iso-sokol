@@ -326,6 +326,7 @@ float building_cover_dmg(building_kind_t kind) {
         case BLDG_FACTORY:      return 0.26f;
         case BLDG_BARN:         return 0.34f;
         case BLDG_CORNER_BLOCK: return 0.25f;
+        case BLDG_HQ:           return 0.20f;
     }
     return 0.30f;
 }
@@ -341,14 +342,15 @@ float building_cover_supp(building_kind_t kind) {
         case BLDG_FACTORY:      return 0.30f;
         case BLDG_BARN:         return 0.38f;
         case BLDG_CORNER_BLOCK: return 0.30f;
+        case BLDG_HQ:           return 0.25f;
     }
     return 0.35f;
 }
 
 int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t faction, uint8_t variant) {
     if (!m || m->building_count >= MAP_MAX_BUILDINGS) return -1;
-    uint8_t bw = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY) ? 2u : 1u;
-    uint8_t bh = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY) ? 2u : 1u;
+    uint8_t bw = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY || kind == BLDG_HQ) ? 2u : 1u;
+    uint8_t bh = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY || kind == BLDG_HQ) ? 2u : 1u;
 
     for (int dy = 0; dy < (int)bh; dy++) {
         for (int dx = 0; dx < (int)bw; dx++) {
@@ -373,6 +375,7 @@ int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t fac
         case BLDG_FACTORY:      hp = 340.0f; cap = 10u; break;
         case BLDG_BARN:         hp = 160.0f; cap = 5u; break;
         case BLDG_CORNER_BLOCK: hp = 240.0f; cap = 6u; break;
+        case BLDG_HQ:           hp = 900.0f; cap = 6u; break;
     }
 
     int id = m->building_count++;
@@ -415,6 +418,34 @@ int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t fac
     return id;
 }
 
+int map_place_hq(map_t* m, int tx, int ty, uint8_t faction, float hp) {
+    if (!m || m->building_count >= MAP_MAX_BUILDINGS) return -1;
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            int nx = tx + dx, ny = ty + dy;
+            if (!map_in_bounds(m, nx, ny)) return -1;
+            int idx = ny * m->w + nx;
+            if (m->bldg_at[idx] >= 0) return -1;
+            terrain_t t = (terrain_t)m->terrain[idx];
+            if (t == TERRAIN_WATER || t == TERRAIN_DEPOT) return -1;
+        }
+    }
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            int idx = (ty + dy) * m->w + (tx + dx);
+            m->terrain[idx] = (uint8_t)TERRAIN_ROAD;
+            m->prop_kind[idx] = (uint8_t)PROP_NONE;
+            m->prop_hp[idx] = 0u;
+        }
+    }
+    int bid = map_add_building(m, tx, ty, BLDG_HQ, faction, 0u);
+    if (bid >= 0 && hp > 0.0f) {
+        m->buildings[bid].hp = hp;
+        m->buildings[bid].hp_max = hp;
+    }
+    return bid;
+}
+
 bool map_damage_building(map_t* m, int bldg_id, float dmg) {
     if (!m || bldg_id < 0 || bldg_id >= m->building_count || dmg <= 0.0f) return false;
     building_t* b = &m->buildings[bldg_id];
@@ -426,8 +457,9 @@ bool map_damage_building(map_t* m, int bldg_id, float dmg) {
         b->active = false;
         b->occupant_count = 0u;
         b->occupant_faction = (uint8_t)DEPOT_FACTION_NEUTRAL;
-        int scrap_amt = (b->kind == BLDG_WAREHOUSE || b->kind == BLDG_BUNKER ||
-                         b->kind == BLDG_FACTORY || b->kind == BLDG_CHURCH) ? 55 : 35;
+        int scrap_amt = (b->kind == BLDG_HQ) ? 70 :
+                        ((b->kind == BLDG_WAREHOUSE || b->kind == BLDG_BUNKER ||
+                          b->kind == BLDG_FACTORY || b->kind == BLDG_CHURCH) ? 55 : 35);
         for (int dy = 0; dy < (int)b->h; dy++) {
             for (int dx = 0; dx < (int)b->w; dx++) {
                 int nx = b->tx + dx;

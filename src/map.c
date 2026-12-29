@@ -112,11 +112,15 @@ static uint32_t xorshift32(uint32_t* state) {
     return x;
 }
 
-static uint32_t coord_hash(int tx, int ty) {
-    uint32_t h = (uint32_t)tx * 374761393u + (uint32_t)ty * 668265263u + 1442695041u;
+static uint32_t coord_hash_u32(uint32_t tx, uint32_t ty) {
+    uint32_t h = tx * 374761393u + ty * 668265263u + 1442695041u;
     h ^= h >> 13;
     h *= 1274126177u;
     return h ^ (h >> 16);
+}
+
+static uint32_t coord_hash(int tx, int ty) {
+    return coord_hash_u32((uint32_t)tx, (uint32_t)ty);
 }
 
 static void populate_forest_prop(map_t* m, int tx, int ty) {
@@ -898,7 +902,7 @@ void map_tile_corner_heights(const map_t* m, int tx, int ty, float out_h[4]) {
 
         if (self_is_road && has_bridge && bridge_cnt > 0) {
             out_h[c] = bridge_sum / (float)bridge_cnt;
-        } else if (!self_is_road && has_water) {
+        } else if (has_water) {
             out_h[c] = 0.0f;
         } else if (has_bldg && bldg_cnt > 0) {
             out_h[c] = bldg_sum / (float)bldg_cnt;
@@ -950,13 +954,27 @@ float map_get_height_at(const map_t* m, float wx, float wy) {
     return out;
 }
 
+static bool vertex_touches_water(const map_t* m, int vx, int vy) {
+    int cx[4] = { vx - 1, vx, vx, vx - 1 };
+    int cy[4] = { vy - 1, vy - 1, vy, vy };
+    for (int k = 0; k < 4; k++) {
+        if (!map_in_bounds(m, cx[k], cy[k])) continue;
+        if (m->terrain[cy[k] * m->w + cx[k]] == TERRAIN_WATER) return true;
+    }
+    return false;
+}
+
 static bool vertex_locked_for_sculpt(const map_t* m, int vx, int vy) {
     int cx[4] = { vx - 1, vx, vx, vx - 1 };
     int cy[4] = { vy - 1, vy - 1, vy, vy };
     for (int k = 0; k < 4; k++) {
         if (!map_in_bounds(m, cx[k], cy[k])) continue;
         int idx = cy[k] * m->w + cx[k];
-        if (m->terrain[idx] == TERRAIN_WATER || m->bldg_at[idx] >= 0) return true;
+        if (m->terrain[idx] == TERRAIN_WATER ||
+            m->bldg_at[idx] >= 0 ||
+            tile_is_bridge_deck(m, cx[k], cy[k])) {
+            return true;
+        }
     }
     return false;
 }
@@ -1020,6 +1038,96 @@ void map_recompute_shadows(map_t* m) {
     m->light_generation = m->generation;
 }
 
+static void sculpt_spread_edge(map_t* m, int vw, int x0, int y0, int pw,
+                               const uint8_t* locked, uint8_t* active,
+                               int ax, int ay, int bx, int by,
+                               float max_step, bool raising, bool* io_moved) {
+    int la = (ay - y0) * pw + (ax - x0);
+    int lb = (by - y0) * pw + (bx - x0);
+    if (!active[la] && !active[lb]) return;
+    int ga = ay * vw + ax;
+    int gb = by * vw + bx;
+    float va = m->vheight[ga];
+    float vb = m->vheight[gb];
+    if (raising) {
+        if (!locked[lb] && va > vb + max_step + 1e-5f) {
+            float nv = va - max_step;
+            if (nv > (float)MAP_MAX_HEIGHT) nv = (float)MAP_MAX_HEIGHT;
+            m->vheight[gb] = nv;
+            active[lb] = 1u;
+            *io_moved = true;
+        } else if (!locked[la] && vb > va + max_step + 1e-5f) {
+            float nv = vb - max_step;
+            if (nv > (float)MAP_MAX_HEIGHT) nv = (float)MAP_MAX_HEIGHT;
+            m->vheight[ga] = nv;
+            active[la] = 1u;
+            *io_moved = true;
+        }
+    } else {
+        if (!locked[lb] && vb > va + max_step + 1e-5f) {
+            float nv = va + max_step;
+            if (nv < 0.0f) nv = 0.0f;
+            m->vheight[gb] = nv;
+            active[lb] = 1u;
+            *io_moved = true;
+        } else if (!locked[la] && va > vb + max_step + 1e-5f) {
+            float nv = vb + max_step;
+            if (nv < 0.0f) nv = 0.0f;
+            m->vheight[ga] = nv;
+            active[la] = 1u;
+            *io_moved = true;
+        }
+    }
+}
+
+static void sculpt_clamp_edge(map_t* m, int vw, int x0, int y0, int pw,
+                              const float* orig, const uint8_t* locked, const uint8_t* active,
+                              int ax, int ay, int bx, int by,
+                              float max_step, bool raising, bool* io_moved) {
+    int la = (ay - y0) * pw + (ax - x0);
+    int lb = (by - y0) * pw + (bx - x0);
+    if (!active[la] && !active[lb]) return;
+    int ga = ay * vw + ax;
+    int gb = by * vw + bx;
+    float va = m->vheight[ga];
+    float vb = m->vheight[gb];
+    if (raising) {
+        if (!locked[la] && va > vb + max_step + 1e-5f) {
+            float nv = vb + max_step;
+            if (nv < orig[la]) nv = orig[la];
+            if (nv < va - 1e-5f) {
+                m->vheight[ga] = nv;
+                *io_moved = true;
+            }
+        }
+        if (!locked[lb] && vb > va + max_step + 1e-5f) {
+            float nv = va + max_step;
+            if (nv < orig[lb]) nv = orig[lb];
+            if (nv < vb - 1e-5f) {
+                m->vheight[gb] = nv;
+                *io_moved = true;
+            }
+        }
+    } else {
+        if (!locked[la] && va < vb - max_step - 1e-5f) {
+            float nv = vb - max_step;
+            if (nv > orig[la]) nv = orig[la];
+            if (nv > va + 1e-5f) {
+                m->vheight[ga] = nv;
+                *io_moved = true;
+            }
+        }
+        if (!locked[lb] && vb < va - max_step - 1e-5f) {
+            float nv = va - max_step;
+            if (nv > orig[lb]) nv = orig[lb];
+            if (nv > vb + 1e-5f) {
+                m->vheight[gb] = nv;
+                *io_moved = true;
+            }
+        }
+    }
+}
+
 void map_sculpt_height(map_t* m, int tx, int ty, float delta) {
     if (!m || !map_in_bounds(m, tx, ty) || fabsf(delta) < 1e-5f) return;
     int vw = m->w + 1;
@@ -1027,16 +1135,39 @@ void map_sculpt_height(map_t* m, int tx, int ty, float delta) {
     float cx = (float)tx + 0.5f;
     float cy = (float)ty + 0.5f;
     const float rad = 2.2f;
+    const int pad = 11; /* covers full 0..8 angle-of-repose propagation (max 24x24 patch) */
+    bool raising = (delta > 0.0f);
+
+    int x0 = tx - pad;     if (x0 < 0) x0 = 0;
+    int x1 = tx + 1 + pad; if (x1 >= vw) x1 = vw - 1;
+    int y0 = ty - pad;     if (y0 < 0) y0 = 0;
+    int y1 = ty + 1 + pad; if (y1 >= vh) y1 = vh - 1;
+    int pw = x1 - x0 + 1;
+
+    float orig[24 * 24];
+    uint8_t locked[24 * 24];
+    uint8_t active[24 * 24];
+    for (int vy = y0; vy <= y1; vy++) {
+        for (int vx = x0; vx <= x1; vx++) {
+            int li = (vy - y0) * pw + (vx - x0);
+            orig[li] = m->vheight[vy * vw + vx];
+            bool border_lock = (vx == x0 && x0 > 0) || (vx == x1 && x1 < vw - 1) ||
+                               (vy == y0 && y0 > 0) || (vy == y1 && y1 < vh - 1);
+            locked[li] = (border_lock || vertex_locked_for_sculpt(m, vx, vy)) ? 1u : 0u;
+            active[li] = 0u;
+        }
+    }
+
+    int min_vx = tx - 2; if (min_vx < x0) min_vx = x0;
+    int max_vx = tx + 3; if (max_vx > x1) max_vx = x1;
+    int min_vy = ty - 2; if (min_vy < y0) min_vy = y0;
+    int max_vy = ty + 3; if (max_vy > y1) max_vy = y1;
+
     bool changed = false;
-
-    int min_vx = tx - 2; if (min_vx < 0) min_vx = 0;
-    int max_vx = tx + 3; if (max_vx >= vw) max_vx = vw - 1;
-    int min_vy = ty - 2; if (min_vy < 0) min_vy = 0;
-    int max_vy = ty + 3; if (max_vy >= vh) max_vy = vh - 1;
-
     for (int vy = min_vy; vy <= max_vy; vy++) {
         for (int vx = min_vx; vx <= max_vx; vx++) {
-            if (vertex_locked_for_sculpt(m, vx, vy)) continue;
+            int li = (vy - y0) * pw + (vx - x0);
+            if (locked[li]) continue;
             float d = hypotf((float)vx - cx, (float)vy - cy);
             if (d > rad) continue;
             float t = 1.0f - (d / rad);
@@ -1047,6 +1178,7 @@ void map_sculpt_height(map_t* m, int tx, int ty, float delta) {
             if (nxt > (float)MAP_MAX_HEIGHT) nxt = (float)MAP_MAX_HEIGHT;
             if (fabsf(nxt - cur) > 1e-5f) {
                 m->vheight[vy * vw + vx] = nxt;
+                active[li] = 1u;
                 changed = true;
             }
         }
@@ -1054,19 +1186,109 @@ void map_sculpt_height(map_t* m, int tx, int ty, float delta) {
 
     if (!changed) return;
 
-    int min_tx = min_vx - 1; if (min_tx < 0) min_tx = 0;
-    int max_tx = max_vx;     if (max_tx >= m->w) max_tx = m->w - 1;
-    int min_ty = min_vy - 1; if (min_ty < 0) min_ty = 0;
-    int max_ty = max_vy;     if (max_ty >= m->h) max_ty = m->h - 1;
+    // Phase 1: monotone angle-of-repose cone/basin spread across unlocked vertices (<= 0.90/edge)
+    // Phase 2: monotone clamp against locked water/building/bridge/border constraints
+    const float max_step = 0.90f;
+    for (int pass = 0; pass < 24; pass++) {
+        bool moved = false;
+        if ((pass & 1) == 0) {
+            for (int vy = y0; vy <= y1; vy++) {
+                for (int vx = x0; vx < x1; vx++) {
+                    sculpt_spread_edge(m, vw, x0, y0, pw, locked, active, vx, vy, vx + 1, vy, max_step, raising, &moved);
+                }
+            }
+            for (int vy = y0; vy < y1; vy++) {
+                for (int vx = x0; vx <= x1; vx++) {
+                    sculpt_spread_edge(m, vw, x0, y0, pw, locked, active, vx, vy, vx, vy + 1, max_step, raising, &moved);
+                }
+            }
+        } else {
+            for (int vy = y1; vy >= y0; vy--) {
+                for (int vx = x1 - 1; vx >= x0; vx--) {
+                    sculpt_spread_edge(m, vw, x0, y0, pw, locked, active, vx, vy, vx + 1, vy, max_step, raising, &moved);
+                }
+            }
+            for (int vy = y1 - 1; vy >= y0; vy--) {
+                for (int vx = x1; vx >= x0; vx--) {
+                    sculpt_spread_edge(m, vw, x0, y0, pw, locked, active, vx, vy, vx, vy + 1, max_step, raising, &moved);
+                }
+            }
+        }
+        if (!moved) break;
+    }
+    for (int pass = 0; pass < 24; pass++) {
+        bool moved = false;
+        if ((pass & 1) == 0) {
+            for (int vy = y0; vy <= y1; vy++) {
+                for (int vx = x0; vx < x1; vx++) {
+                    sculpt_clamp_edge(m, vw, x0, y0, pw, orig, locked, active, vx, vy, vx + 1, vy, max_step, raising, &moved);
+                }
+            }
+            for (int vy = y0; vy < y1; vy++) {
+                for (int vx = x0; vx <= x1; vx++) {
+                    sculpt_clamp_edge(m, vw, x0, y0, pw, orig, locked, active, vx, vy, vx, vy + 1, max_step, raising, &moved);
+                }
+            }
+        } else {
+            for (int vy = y1; vy >= y0; vy--) {
+                for (int vx = x1 - 1; vx >= x0; vx--) {
+                    sculpt_clamp_edge(m, vw, x0, y0, pw, orig, locked, active, vx, vy, vx + 1, vy, max_step, raising, &moved);
+                }
+            }
+            for (int vy = y1 - 1; vy >= y0; vy--) {
+                for (int vx = x1; vx >= x0; vx--) {
+                    sculpt_clamp_edge(m, vw, x0, y0, pw, orig, locked, active, vx, vy, vx, vy + 1, max_step, raising, &moved);
+                }
+            }
+        }
+        if (!moved) break;
+    }
+
+    bool any_vchanged = false;
+    uint8_t vchanged[24 * 24];
+    for (int vy = y0; vy <= y1; vy++) {
+        for (int vx = x0; vx <= x1; vx++) {
+            int li = (vy - y0) * pw + (vx - x0);
+            bool vc = fabsf(m->vheight[vy * vw + vx] - orig[li]) > 1e-5f;
+            vchanged[li] = vc ? 1u : 0u;
+            if (vc) any_vchanged = true;
+        }
+    }
+    if (!any_vchanged) return;
+
+    int min_tx = x0 - 1; if (min_tx < 0) min_tx = 0;
+    int max_tx = x1;     if (max_tx >= m->w) max_tx = m->w - 1;
+    int min_ty = y0 - 1; if (min_ty < 0) min_ty = 0;
+    int max_ty = y1;     if (max_ty >= m->h) max_ty = m->h - 1;
 
     for (int y = min_ty; y <= max_ty; y++) {
         for (int x = min_tx; x <= max_tx; x++) {
             int idx = y * m->w + x;
-            if (m->terrain[idx] == TERRAIN_WATER || m->bldg_at[idx] >= 0) continue;
-            float avg = 0.25f * (
-                m->vheight[y * vw + x] + m->vheight[y * vw + (x + 1)] +
-                m->vheight[(y + 1) * vw + (x + 1)] + m->vheight[(y + 1) * vw + x]
-            );
+            if (m->terrain[idx] == TERRAIN_WATER ||
+                m->bldg_at[idx] >= 0 ||
+                tile_is_bridge_deck(m, x, y)) {
+                continue;
+            }
+            int cvx[4] = { x, x + 1, x + 1, x };
+            int cvy[4] = { y, y, y + 1, y + 1 };
+            bool tile_touched = false;
+            float dry_sum = 0.0f;
+            int dry_cnt = 0;
+            float all_sum = 0.0f;
+            for (int c = 0; c < 4; c++) {
+                int vx = cvx[c], vy = cvy[c];
+                float hval = m->vheight[vy * vw + vx];
+                all_sum += hval;
+                if (!vertex_touches_water(m, vx, vy)) {
+                    dry_sum += hval;
+                    dry_cnt++;
+                }
+                if (vx >= x0 && vx <= x1 && vy >= y0 && vy <= y1) {
+                    if (vchanged[(vy - y0) * pw + (vx - x0)]) tile_touched = true;
+                }
+            }
+            if (!tile_touched) continue;
+            float avg = (dry_cnt > 0) ? (dry_sum / (float)dry_cnt) : (0.25f * all_sum);
             int qi = (int)lroundf(avg);
             if (qi < 0) qi = 0;
             if (qi > (int)MAP_MAX_HEIGHT) qi = (int)MAP_MAX_HEIGHT;
@@ -1216,12 +1438,14 @@ static float smooth_noise2d(float x, float y, uint32_t seed) {
     float fy = y - (float)iy;
     float ux = fx * fx * (3.0f - 2.0f * fx);
     float uy = fy * fy * (3.0f - 2.0f * fy);
-    int sx = (int)(seed * 17u);
-    int sy = (int)(seed * 31u);
-    float v00 = (float)(coord_hash(ix + sx,     iy + sy)     & 0xFFFFu) / 65535.0f;
-    float v10 = (float)(coord_hash(ix + 1 + sx, iy + sy)     & 0xFFFFu) / 65535.0f;
-    float v01 = (float)(coord_hash(ix + sx,     iy + 1 + sy) & 0xFFFFu) / 65535.0f;
-    float v11 = (float)(coord_hash(ix + 1 + sx, iy + 1 + sy) & 0xFFFFu) / 65535.0f;
+    uint32_t ux0 = (uint32_t)ix + seed * 17u;
+    uint32_t ux1 = ux0 + 1u;
+    uint32_t uy0 = (uint32_t)iy + seed * 31u;
+    uint32_t uy1 = uy0 + 1u;
+    float v00 = (float)(coord_hash_u32(ux0, uy0) & 0xFFFFu) / 65535.0f;
+    float v10 = (float)(coord_hash_u32(ux1, uy0) & 0xFFFFu) / 65535.0f;
+    float v01 = (float)(coord_hash_u32(ux0, uy1) & 0xFFFFu) / 65535.0f;
+    float v11 = (float)(coord_hash_u32(ux1, uy1) & 0xFFFFu) / 65535.0f;
     float a = v00 + (v10 - v00) * ux;
     float b = v01 + (v11 - v01) * ux;
     return a + (b - a) * uy;

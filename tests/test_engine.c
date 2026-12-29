@@ -2849,6 +2849,111 @@ static void test_demo_landscape_detail_props(void) {
     free(m);
 }
 
+static void test_fix_sculpt_preserves_bridges_and_untouched_banks(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+
+    // Fix #1: map_sculpt_height near 1-tile and 3-tile bridges must NOT sink bridge decks or untouched banks
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 0; y < 32; y++) {
+        for (int x = 0; x < 32; x++) map_set_height(m, x, y, 1u);
+    }
+    for (int y = 0; y < 32; y++) map_set_terrain(m, 15, y, TERRAIN_WATER);
+    // 1-tile bridge at (15, 8) and 3-tile wide bridge at (15, 19..21)
+    map_set_terrain(m, 15, 8, TERRAIN_ROAD);  map_set_height(m, 15, 8, 1u);
+    for (int y = 19; y <= 21; y++) {
+        map_set_terrain(m, 15, y, TERRAIN_ROAD);
+        map_set_height(m, 15, y, 1u);
+    }
+    map_sculpt_height(m, 13, 8, +0.65f);
+    map_sculpt_height(m, 13, 20, -0.65f);
+    map_sculpt_height(m, 17, 20, +0.65f);
+    ASSERT_EQ_INT(map_get_height(m, 15, 8), 1);
+    ASSERT_EQ_INT(map_get_height(m, 15, 19), 1);
+    ASSERT_EQ_INT(map_get_height(m, 15, 20), 1);
+    ASSERT_EQ_INT(map_get_height(m, 15, 21), 1);
+    ASSERT_EQ_INT(map_get_height(m, 14, 10), 1); /* untouched riverbank stays h=1 */
+
+    free(m);
+}
+
+static void test_fix_non_bridge_road_diagonal_water_c0(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+
+    // Fix #2: Non-bridge ROAD(1) diagonally touching WATER(0) stays C0-continuous with adjacent GRASS(1)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    for (int y = 0; y < 32; y++) {
+        for (int x = 0; x < 32; x++) map_set_height(m, x, y, 1u);
+    }
+    map_set_terrain(m, 10, 10, TERRAIN_WATER);
+    map_set_terrain(m, 11, 11, TERRAIN_ROAD);
+    map_set_height(m, 11, 11, 1u);
+    float r_ch[4], g_ch[4];
+    map_tile_corner_heights(m, 11, 11, r_ch);
+    map_tile_corner_heights(m, 11, 10, g_ch);
+    ASSERT_NEAR(r_ch[0], g_ch[3], 1e-4); /* shared corner (11,11) matches smoothly */
+    ASSERT_TRUE(fabsf(map_get_height_at(m, 11.25f, 10.999f) - map_get_height_at(m, 11.25f, 11.001f)) < 0.02f);
+    ASSERT_TRUE(fabsf(map_get_height_at(m, 10.999f, 11.25f) - map_get_height_at(m, 11.001f, 11.25f)) < 0.02f);
+
+    free(m);
+}
+
+static void test_fix_sculpt_clamps_slope_no_backfold(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+
+    // Fix #3: Repeated [Y] sculpting must never create back-folded/inverted triangles (ch[2]-hc < 1.20)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    int bldg = map_add_building(m, 18, 16, BLDG_HOUSE, 0u, 0u);
+    ASSERT_TRUE(bldg >= 0);
+    for (int k = 0; k < 10; k++) {
+        map_sculpt_height(m, 16, 16, +0.65f);
+        for (int y = 10; y <= 22; y++) {
+            for (int x = 10; x <= 22; x++) {
+                float ch[4];
+                map_tile_corner_heights(m, x, y, ch);
+                float hc = 0.25f * (ch[0] + ch[1] + ch[2] + ch[3]);
+                ASSERT_TRUE(ch[2] - hc < 1.20f);
+                ASSERT_TRUE(hc - ch[0] < 1.20f);
+            }
+        }
+    }
+    float peak_h = map_get_height_at(m, 16.5f, 16.5f);
+    ASSERT_TRUE(peak_h > 1.1f); /* sculpting raises slope next to locked building without back-folding */
+    iso_vec2_t peak_iso = iso_world_to_screen_h(16.5f, 16.5f, peak_h);
+    iso_vec2_t pick = { 0 };
+    ASSERT_TRUE(map_screen_to_world_h(m, peak_iso.x, peak_iso.y, &pick));
+    ASSERT_NEAR(pick.x, 16.5f, 0.15);
+    ASSERT_NEAR(pick.y, 16.5f, 0.15);
+
+    // On open terrain, 10 sculpt clicks still build a tall smooth hill (>3.5) with zero back-folding
+    for (int k = 0; k < 10; k++) {
+        map_sculpt_height(m, 8, 8, +0.65f);
+        for (int y = 2; y <= 14; y++) {
+            for (int x = 2; x <= 14; x++) {
+                float ch[4];
+                map_tile_corner_heights(m, x, y, ch);
+                float hc = 0.25f * (ch[0] + ch[1] + ch[2] + ch[3]);
+                ASSERT_TRUE(ch[2] - hc < 1.20f);
+                ASSERT_TRUE(hc - ch[0] < 1.20f);
+            }
+        }
+    }
+    ASSERT_TRUE(map_get_height_at(m, 8.5f, 8.5f) > 3.5f);
+
+    free(m);
+}
+
+static void test_fix_demo_large_seed_no_ub(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+
+    // Fix #4: Large uint32_t seeds in map_generate_demo must trigger zero signed-overflow UB under UBSan
+    map_generate_demo(m, 48, 48, 69273665u);
+    map_generate_demo(m, 48, 48, 126322548u);
+    map_generate_demo(m, 48, 48, 0xFFFFFFFFu);
+    ASSERT_TRUE(m->w == 48 && m->h == 48);
+
+    free(m);
+}
+
 static void test_m3app_new_buildings_props_and_debris_cover(void) {
     map_t* m = calloc(1, sizeof(map_t));
     map_init(m, 32, 32, TERRAIN_GRASS);
@@ -3919,6 +4024,10 @@ int main(void) {
     RUN_TEST(test_smooth_terrain_vheight_continuity_and_slopes);
     RUN_TEST(test_terrain_cast_shadows_and_raycast_high_peaks);
     RUN_TEST(test_demo_landscape_detail_props);
+    RUN_TEST(test_fix_sculpt_preserves_bridges_and_untouched_banks);
+    RUN_TEST(test_fix_non_bridge_road_diagonal_water_c0);
+    RUN_TEST(test_fix_sculpt_clamps_slope_no_backfold);
+    RUN_TEST(test_fix_demo_large_seed_no_ub);
     RUN_TEST(test_m3app_new_buildings_props_and_debris_cover);
     RUN_TEST(test_m3app_less_panic_prone_and_inplace_cover);
     RUN_TEST(test_m3app_ms_reload_frag_xp_and_collateral_shots);

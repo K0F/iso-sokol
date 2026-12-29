@@ -810,6 +810,7 @@ bool campaign_load_from_path(campaign_t* c, const char* path) {
     char line[256];
     bool ok = false;
     bool magic_ok = false;
+    int expected_roster = 0;
     while (fgets(line, sizeof(line), fp)) {
         if (!magic_ok) {
             char magic[64] = { 0 };
@@ -834,7 +835,7 @@ bool campaign_load_from_path(campaign_t* c, const char* path) {
             c->campaign_completed = (a == 1);
         } else if (strncmp(line, "roster_count ", 13) == 0) {
             if (sscanf(line, "%31s %d", key, &a) != 2 || a < 0 || a > CAMPAIGN_MAX_ROSTER) { ok = false; break; }
-            c->roster_count = a;
+            expected_roster = a;
         } else if (strncmp(line, "u ", 2) == 0) {
             if (sscanf(line, "%31s %d %d %d %d", key, &a, &b, &d, &e) != 5 ||
                 a < 0 || a >= UNIT_KIND_COUNT || b < 0 || b > 65535 ||
@@ -848,7 +849,7 @@ bool campaign_load_from_path(campaign_t* c, const char* path) {
         }
     }
     fclose(fp);
-    if (!ok || c->current_mission > c->unlocked_mission) {
+    if (!ok || c->roster_count != expected_roster || c->current_mission > c->unlocked_mission) {
         campaign_init(c);
         return false;
     }

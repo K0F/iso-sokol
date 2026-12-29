@@ -4534,6 +4534,181 @@ static void test_campaign_ai_production_and_honest_fow_hq_spot(void) {
 
     free(c); free(w); free(q); free(astar); free(m);
 }
+
+static void test_campaign_5_missions_victory_defeat_and_veteran_carryover(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    campaign_t* c = calloc(1, sizeof(campaign_t));
+
+    static const int k_dims[CAMPAIGN_MISSION_COUNT][2] = {
+        { 96, 96 }, { 112, 112 }, { 112, 112 }, { 128, 128 }, { 128, 128 }
+    };
+    static const float k_ehp[CAMPAIGN_MISSION_COUNT] = {
+        650.0f, 850.0f, 1000.0f, 1150.0f, 1350.0f
+    };
+    for (int i = 0; i < CAMPAIGN_MISSION_COUNT; i++) {
+        campaign_new(c);
+        campaign_start_mission(c, i, m, w, astar, q);
+        ASSERT_EQ_INT(m->w, k_dims[i][0]);
+        ASSERT_EQ_INT(m->h, k_dims[i][1]);
+        ASSERT_TRUE(c->econ[0].hq_bldg_id >= 0);
+        ASSERT_TRUE(c->econ[1].hq_bldg_id >= 0);
+        ASSERT_EQ_INT(m->buildings[c->econ[0].hq_bldg_id].kind, BLDG_HQ);
+        ASSERT_EQ_INT(m->buildings[c->econ[1].hq_bldg_id].kind, BLDG_HQ);
+        ASSERT_NEAR(m->buildings[c->econ[1].hq_bldg_id].hp_max, k_ehp[i], 0.01);
+        int neu_wh = 0;
+        for (int b = 0; b < m->building_count; b++) {
+            if (m->buildings[b].active && m->buildings[b].kind == BLDG_WAREHOUSE &&
+                m->buildings[b].faction == DEPOT_FACTION_NEUTRAL) neu_wh++;
+        }
+        ASSERT_TRUE(neu_wh >= 2);
+        if (i == 2) {
+            ASSERT_NEAR(m->freeze_level, 1.0f, 0.01);
+            ASSERT_NEAR(m->temperature_c, -12.0f, 0.01);
+        }
+    }
+
+    // Frontier victory: award 3 survivors XP/frags, damage them, collapse enemy HQ
+    campaign_new(c);
+    campaign_start_mission(c, 0, m, w, astar, q);
+    static const uint16_t k_xp[3] = { 500u, 300u, 100u };
+    static const uint16_t k_fr[3] = { 6u, 3u, 1u };
+    int vids[3] = { -1, -1, -1 };
+    for (int i = 0; i < MAX_UNITS && vids[2] < 0; i++) {
+        unit_t* u = &w->units[i];
+        if (!u->active || u->faction != 0u) continue;
+        int k = (vids[0] < 0) ? 0 : ((vids[1] < 0) ? 1 : 2);
+        vids[k] = i;
+        u->xp = k_xp[k];
+        u->frags = k_fr[k];
+        u->rank = unit_rank_from_xp(u->xp);
+        u->hp = u->hp_max * 0.25f;
+        u->ammo = 0u;
+    }
+    ASSERT_TRUE(vids[0] >= 0 && vids[1] >= 0 && vids[2] >= 0);
+    map_damage_building(m, c->econ[1].hq_bldg_id, 9999.0f);
+    ASSERT_EQ_INT(campaign_check_outcome(c, m), CAMP_OUTCOME_VICTORY);
+    campaign_on_victory(c, w, NULL);
+    ASSERT_EQ_INT(c->current_mission, 1);
+    ASSERT_EQ_INT(c->unlocked_mission, 1);
+    ASSERT_EQ_INT(c->missions_won, 1);
+    ASSERT_TRUE(c->roster_count >= 3);
+    ASSERT_TRUE(c->roster[0].xp >= c->roster[1].xp);
+    ASSERT_TRUE(c->roster[1].xp >= c->roster[2].xp);
+
+    // Next mission: veterans carry over with preserved identity and restored stats
+    campaign_start_mission(c, 1, m, w, astar, q);
+    int found_vets = 0;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        const unit_t* u = &w->units[i];
+        if (!u->active || u->faction != 0u || u->xp != 500u) continue;
+        found_vets++;
+        ASSERT_EQ_INT(u->frags, 6);
+        ASSERT_EQ_INT(u->rank, unit_rank_from_xp(500u));
+        ASSERT_NEAR(u->hp, u->hp_max, 0.01);
+        ASSERT_EQ_INT(u->ammo, (int)u->ammo_max);
+        ASSERT_NEAR(u->supply, u->supply_max, 0.01);
+    }
+    ASSERT_EQ_INT(found_vets, 1);
+
+    // Defeat keeps pre-mission roster snapshot intact for RETRY
+    veteran_entry_t snap[CAMPAIGN_MAX_ROSTER];
+    int snap_n = c->roster_count;
+    memcpy(snap, c->roster, sizeof(veteran_entry_t) * (size_t)snap_n);
+    map_damage_building(m, c->econ[0].hq_bldg_id, 9999.0f);
+    ASSERT_EQ_INT(campaign_check_outcome(c, m), CAMP_OUTCOME_DEFEAT);
+    campaign_on_defeat(c);
+    ASSERT_EQ_INT(c->roster_count, snap_n);
+    ASSERT_EQ_INT(memcmp(snap, c->roster, sizeof(veteran_entry_t) * (size_t)snap_n), 0);
+
+    free(c); free(w); free(q); free(astar); free(m);
+}
+
+static void test_campaign_save_load_reserve_and_replay_protection(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    campaign_t* c = calloc(1, sizeof(campaign_t));
+    campaign_t* loaded = calloc(1, sizeof(campaign_t));
+
+    campaign_new(c);
+    c->roster_count = 60;
+    for (int i = 0; i < 60; i++) {
+        c->roster[i].kind = (uint8_t)(i % UNIT_KIND_COUNT);
+        c->roster[i].xp = (uint16_t)(100 + i * 10);
+        c->roster[i].frags = (uint16_t)(i / 5);
+        c->roster[i].rank = unit_rank_from_xp(c->roster[i].xp);
+    }
+    campaign_start_mission(c, 0, m, w, astar, q);
+    ASSERT_EQ_INT(c->deployed_veterans, 40);
+    ASSERT_EQ_INT(c->reserve_count, 20);
+    map_damage_building(m, c->econ[1].hq_bldg_id, 9999.0f);
+    campaign_on_victory(c, w, NULL);
+    ASSERT_EQ_INT(c->roster_count, 60);
+    ASSERT_EQ_INT(c->roster[0].xp, 690);
+    ASSERT_EQ_INT(c->roster[59].xp, 100); /* all 20 reserve veterans survived */
+
+    // Replaying an earlier mission must not regress frontier progress or roster
+    c->unlocked_mission = 3;
+    c->current_mission = 3;
+    c->missions_won = 3;
+    veteran_entry_t snap[CAMPAIGN_MAX_ROSTER];
+    memcpy(snap, c->roster, sizeof(veteran_entry_t) * (size_t)c->roster_count);
+    int snap_n = c->roster_count;
+    campaign_start_mission(c, 0, m, w, astar, q);
+    map_damage_building(m, c->econ[1].hq_bldg_id, 9999.0f);
+    campaign_on_victory(c, w, NULL);
+    ASSERT_EQ_INT(c->current_mission, 3);
+    ASSERT_EQ_INT(c->unlocked_mission, 3);
+    ASSERT_EQ_INT(c->missions_won, 3);
+    ASSERT_EQ_INT(c->roster_count, snap_n);
+    ASSERT_EQ_INT(memcmp(snap, c->roster, sizeof(veteran_entry_t) * (size_t)snap_n), 0);
+
+    // Real file round-trip
+    const char* path = "/tmp/iso_sokol_test_camp.sav";
+    ASSERT_TRUE(campaign_save_to_path(c, path));
+    ASSERT_TRUE(campaign_load_from_path(loaded, path));
+    ASSERT_EQ_INT(loaded->unlocked_mission, c->unlocked_mission);
+    ASSERT_EQ_INT(loaded->current_mission, c->current_mission);
+    ASSERT_EQ_INT(loaded->missions_won, c->missions_won);
+    ASSERT_EQ_INT(loaded->roster_count, c->roster_count);
+    ASSERT_EQ_INT(memcmp(snap, loaded->roster, sizeof(veteran_entry_t) * (size_t)snap_n), 0);
+    (void)unlink(path);
+
+    // Corrupt / truncated / out-of-range save falls back to clean defaults
+    const char* bad = "/tmp/iso_sokol_test_corrupt.sav";
+    FILE* fp = fopen(bad, "w");
+    ASSERT_TRUE(fp != NULL);
+    fprintf(fp, "%s\nunlocked 99\nroster_count 9999\nu 99 500 2 9\n",
+            "ISO_SOKOL_CAMPAIGN_V1");
+    fclose(fp);
+    ASSERT_TRUE(!campaign_load_from_path(loaded, bad));
+    ASSERT_EQ_INT(loaded->unlocked_mission, 0);
+    ASSERT_EQ_INT(loaded->current_mission, 0);
+    ASSERT_EQ_INT(loaded->roster_count, 0);
+    (void)unlink(bad);
+
+    free(loaded); free(c); free(w); free(q); free(astar); free(m);
+}
+
+static void test_ui_hit_test_bounds_and_disabled(void) {
+    ui_button_t btns[3] = {
+        { 10.0f, 10.0f, 100.0f, 30.0f, 7, "ENABLED", true },
+        { 10.0f, 50.0f, 100.0f, 30.0f, 8, "DISABLED", false },
+        { 200.0f, 10.0f, 80.0f, 24.0f, 9, "OTHER", true }
+    };
+    ASSERT_EQ_INT(ui_hit_test(btns, 3, 50.0f, 20.0f), 7);
+    ASSERT_EQ_INT(ui_hit_test(btns, 3, 10.0f, 10.0f), 7);
+    ASSERT_EQ_INT(ui_hit_test(btns, 3, 110.0f, 40.0f), 7);
+    ASSERT_EQ_INT(ui_hit_test(btns, 3, 50.0f, 60.0f), -1); /* disabled */
+    ASSERT_EQ_INT(ui_hit_test(btns, 3, 5.0f, 20.0f), -1);
+    ASSERT_EQ_INT(ui_hit_test(btns, 3, 111.0f, 20.0f), -1);
+    ASSERT_EQ_INT(ui_hit_test(btns, 3, 240.0f, 20.0f), 9);
+    ASSERT_EQ_INT(ui_hit_test(NULL, 0, 50.0f, 20.0f), -1);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -4674,6 +4849,9 @@ int main(void) {
     RUN_TEST(test_bldg_hq_placement_combat_bounty_and_atlas);
     RUN_TEST(test_campaign_economy_production_rally_and_scrap);
     RUN_TEST(test_campaign_ai_production_and_honest_fow_hq_spot);
+    RUN_TEST(test_campaign_5_missions_victory_defeat_and_veteran_carryover);
+    RUN_TEST(test_campaign_save_load_reserve_and_replay_protection);
+    RUN_TEST(test_ui_hit_test_bounds_and_disabled);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

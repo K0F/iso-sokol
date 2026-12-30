@@ -898,7 +898,7 @@ bool units_call_airstrike(unit_world_t* w, const map_t* m, uint8_t faction, floa
         as->drop_y[k] = by;
     }
 
-    w->air_cd[faction] = (faction == 0u) ? 25.0f : 45.0f;
+    w->air_cd[faction] = (!w->ai_enabled || faction == 0u) ? 25.0f : 45.0f;
     push_audio_event_ex(w, tx, ty, AUDIO_EVT_AIR, faction, 0u, 200u);
     return true;
 }
@@ -1410,16 +1410,39 @@ static void unit_begin_retreat_path(
     path_queue_enqueue_ex(q, (uint16_t)u_idx, u->goal_tx, u->goal_ty, 0.5f, 0.5f, true, is_veh);
 }
 
+void units_order_move_list(
+    unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q,
+    uint8_t faction, const uint16_t* ids, int count, int gx, int gy, bool set_marker)
+{
+    if (!w || !m || !astar || !q || !ids || count <= 0) return;
+    uint16_t valid[MAX_UNITS];
+    bool seen[MAX_UNITS];
+    memset(seen, 0, sizeof(seen));
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        uint16_t id = ids[i];
+        if (id >= MAX_UNITS || seen[id]) continue;
+        seen[id] = true;
+        unit_t* u = &w->units[id];
+        if (!u->active || u->faction != faction || u->state == UNIT_STATE_ROUTED) continue;
+        clear_unit_retreat_override(u);
+        valid[n++] = id;
+    }
+    if (n > 0) {
+        order_group_to_tile(w, m, astar, q, valid, n, gx, gy, set_marker, true);
+    }
+}
+
 void units_order_move(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int gx, int gy) {
     uint16_t ids[MAX_UNITS];
     int n = 0;
     for (int i = 0; i < MAX_UNITS; i++) {
-        if (w->units[i].active && w->units[i].selected && w->units[i].state != UNIT_STATE_ROUTED) {
-            clear_unit_retreat_override(&w->units[i]);
+        if (w->units[i].active && w->units[i].faction == 0u &&
+            w->units[i].selected && w->units[i].state != UNIT_STATE_ROUTED) {
             ids[n++] = (uint16_t)i;
         }
     }
-    order_group_to_tile(w, m, astar, q, ids, n, gx, gy, true, true);
+    units_order_move_list(w, m, astar, q, 0u, ids, n, gx, gy, true);
 }
 
 static inline float elev_direct_range(float base_eff_range, int shooter_h, int target_h) {
@@ -1434,31 +1457,45 @@ static inline bool building_is_military_base(uint8_t kind) {
     return kind == BLDG_HQ || kind == BLDG_BARRACKS || kind == BLDG_TANK_FACTORY;
 }
 
-void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int bldg_id) {
-    if (!m || bldg_id < 0 || bldg_id >= m->building_count) return;
+void units_order_building_interact_list(
+    unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q,
+    uint8_t faction, const uint16_t* ids, int count, int bldg_id)
+{
+    if (!w || !m || !astar || !q || !ids || count <= 0) return;
+    if (bldg_id < 0 || bldg_id >= m->building_count) return;
     building_t* b = &m->buildings[bldg_id];
     if (!b->active) return;
 
+    uint16_t valid[MAX_UNITS];
+    bool seen[MAX_UNITS];
+    memset(seen, 0, sizeof(seen));
+    int vn = 0;
     bool has_inf = false;
-    uint16_t move_ids[MAX_UNITS];
-    int move_n = 0;
-    for (int i = 0; i < MAX_UNITS; i++) {
-        const unit_t* u = &w->units[i];
-        if (!u->active || !u->selected || u->state == UNIT_STATE_ROUTED) continue;
+    for (int k = 0; k < count; k++) {
+        uint16_t id = ids[k];
+        if (id >= MAX_UNITS || seen[id]) continue;
+        seen[id] = true;
+        const unit_t* u = &w->units[id];
+        if (!u->active || u->faction != faction || u->state == UNIT_STATE_ROUTED) continue;
+        valid[vn++] = id;
         if (!unit_is_vehicle((unit_kind_t)u->kind) && !unit_is_air((unit_kind_t)u->kind)) has_inf = true;
     }
+    if (vn <= 0) return;
 
-    bool can_inf_enter = (!building_is_military_base(b->kind) || b->faction == 0u) &&
-                         ((b->occupant_count == 0u) || (b->occupant_faction == 0u && b->occupant_count < b->capacity));
-    bool hostile_bldg = (b->occupant_count > 0u && b->occupant_faction != 0u) ||
-                        (b->occupant_count == 0u && b->faction == 1u);
+    uint8_t enemy_f = (faction == 0u) ? 1u : 0u;
+    bool can_inf_enter = (!building_is_military_base(b->kind) || b->faction == faction) &&
+                         ((b->occupant_count == 0u) || (b->occupant_faction == faction && b->occupant_count < b->capacity));
+    bool hostile_bldg = (b->occupant_count > 0u && b->occupant_faction != faction) ||
+                        (b->occupant_count == 0u && b->faction == enemy_f);
 
     float bcx = (float)b->tx + (float)b->w * 0.5f;
     float bcy = (float)b->ty + (float)b->h * 0.5f;
 
-    for (int i = 0; i < MAX_UNITS; i++) {
-        unit_t* u = &w->units[i];
-        if (!u->active || !u->selected || u->state == UNIT_STATE_ROUTED) continue;
+    uint16_t move_ids[MAX_UNITS];
+    int move_n = 0;
+    for (int k = 0; k < vn; k++) {
+        uint16_t id = valid[k];
+        unit_t* u = &w->units[id];
         clear_unit_retreat_override(u);
         bool is_veh = unit_is_vehicle((unit_kind_t)u->kind);
         bool is_air = unit_is_air((unit_kind_t)u->kind);
@@ -1467,15 +1504,15 @@ void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar
             if (u->garrison_bldg == bldg_id) continue;
             u->enter_bldg = (int8_t)bldg_id;
             u->target_bldg = -1;
-            move_ids[move_n++] = (uint16_t)i;
+            move_ids[move_n++] = id;
         } else if (is_veh && has_inf && can_inf_enter &&
-                   (b->occupant_count == 0u || b->occupant_faction == 0u)) {
+                   (b->occupant_count == 0u || b->occupant_faction == faction)) {
             // Mixed infantry+vehicle safety: accompanying tanks move beside enterable building without blowing it up!
             u->enter_bldg = -1;
             u->target_bldg = -1;
-            move_ids[move_n++] = (uint16_t)i;
+            move_ids[move_n++] = id;
         } else if (unit_attack_range((unit_kind_t)u->kind) > 0.0f &&
-                   (hostile_bldg || (is_veh && !has_inf && b->faction != 0u))) {
+                   (hostile_bldg || (is_veh && !has_inf && b->faction != faction))) {
             u->target_bldg = (int8_t)bldg_id;
             u->enter_bldg = -1;
             float r = unit_attack_range((unit_kind_t)u->kind);
@@ -1500,19 +1537,18 @@ void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar
                 if (rx >= m->w - 1) rx = m->w - 2;
                 if (ry < 1) ry = 1;
                 if (ry >= m->h - 1) ry = m->h - 2;
-                uint16_t single_id = (uint16_t)i;
-                order_group_to_tile(w, m, astar, q, &single_id, 1, rx, ry, true, false);
+                order_group_to_tile(w, m, astar, q, &id, 1, rx, ry, true, false);
                 u->target_bldg = (int8_t)bldg_id;
             } else {
                 bool need_approach = (d > r) || (!is_ind && !astar_los_clear_ex(m, u->x, u->y, bcx, bcy, u->garrison_bldg, bldg_id));
                 if (need_approach) {
-                    move_ids[move_n++] = (uint16_t)i;
+                    move_ids[move_n++] = id;
                 }
             }
         } else {
             u->enter_bldg = -1;
             u->target_bldg = -1;
-            move_ids[move_n++] = (uint16_t)i;
+            move_ids[move_n++] = id;
         }
     }
 
@@ -1521,15 +1557,44 @@ void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar
     }
 }
 
-void units_eject_garrison_selected(unit_world_t* w, map_t* m) {
-    if (!m) return;
+void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int bldg_id) {
+    uint16_t ids[MAX_UNITS];
+    int n = 0;
     for (int i = 0; i < MAX_UNITS; i++) {
-        unit_t* u = &w->units[i];
-        if (!u->active || !u->selected) continue;
-        if (u->garrison_bldg >= 0) {
-            eject_unit_from_garrison(w, m, i);
+        if (w->units[i].active && w->units[i].faction == 0u &&
+            w->units[i].selected && w->units[i].state != UNIT_STATE_ROUTED) {
+            ids[n++] = (uint16_t)i;
         }
     }
+    units_order_building_interact_list(w, m, astar, q, 0u, ids, n, bldg_id);
+}
+
+void units_eject_garrison_list(unit_world_t* w, map_t* m, uint8_t faction, const uint16_t* ids, int count) {
+    if (!w || !m || !ids || count <= 0) return;
+    bool seen[MAX_UNITS];
+    memset(seen, 0, sizeof(seen));
+    for (int k = 0; k < count; k++) {
+        uint16_t id = ids[k];
+        if (id >= MAX_UNITS || seen[id]) continue;
+        seen[id] = true;
+        unit_t* u = &w->units[id];
+        if (!u->active || u->faction != faction) continue;
+        if (u->garrison_bldg >= 0) {
+            eject_unit_from_garrison(w, m, (int)id);
+        }
+    }
+}
+
+void units_eject_garrison_selected(unit_world_t* w, map_t* m) {
+    if (!w || !m) return;
+    uint16_t ids[MAX_UNITS];
+    int n = 0;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (w->units[i].active && w->units[i].faction == 0u && w->units[i].selected) {
+            ids[n++] = (uint16_t)i;
+        }
+    }
+    units_eject_garrison_list(w, m, 0u, ids, n);
 }
 
 void units_order_all_cross_map(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q) {
@@ -2660,13 +2725,22 @@ bool units_find_nearest_repair(const unit_world_t* w, const map_t* m, const unit
     return find_nearest_repair_ex(w, m, u, u_idx, false, -1, -1, out_tx, out_ty);
 }
 
-int units_order_retreat_to_repair(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q) {
+int units_order_retreat_to_repair_list(
+    unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q,
+    uint8_t faction, const uint16_t* ids, int count)
+{
     (void)astar;
-    if (!w || !m || !q) return 0;
+    if (!w || !m || !q || !ids || count <= 0) return 0;
+    bool seen[MAX_UNITS];
+    memset(seen, 0, sizeof(seen));
     int ordered = 0;
-    for (int i = 0; i < MAX_UNITS; i++) {
+    for (int k = 0; k < count; k++) {
+        uint16_t id = ids[k];
+        if (id >= MAX_UNITS || seen[id]) continue;
+        seen[id] = true;
+        int i = (int)id;
         unit_t* u = &w->units[i];
-        if (!u->active || u->faction != 0u || !u->selected) continue;
+        if (!u->active || u->faction != faction) continue;
         if (u->state == UNIT_STATE_ROUTED || unit_is_air((unit_kind_t)u->kind)) continue;
 
         int rtx = -1, rty = -1;
@@ -2676,7 +2750,7 @@ int units_order_retreat_to_repair(unit_world_t* w, map_t* m, astar_ctx_t* astar,
 
         if (u->garrison_bldg >= 0) {
             const building_t* gb = (u->garrison_bldg < m->building_count) ? &m->buildings[u->garrison_bldg] : NULL;
-            if (!gb || (gb->kind != BLDG_HQ && gb->kind != BLDG_BARRACKS) || !is_friendly_facility_active(gb, 0u)) {
+            if (!gb || (gb->kind != BLDG_HQ && gb->kind != BLDG_BARRACKS) || !is_friendly_facility_active(gb, faction)) {
                 eject_unit_from_garrison(w, m, i);
             }
         }
@@ -2698,6 +2772,18 @@ int units_order_retreat_to_repair(unit_world_t* w, map_t* m, astar_ctx_t* astar,
         ordered++;
     }
     return ordered;
+}
+
+int units_order_retreat_to_repair(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q) {
+    if (!w || !m || !q) return 0;
+    uint16_t ids[MAX_UNITS];
+    int n = 0;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (w->units[i].active && w->units[i].faction == 0u && w->units[i].selected) {
+            ids[n++] = (uint16_t)i;
+        }
+    }
+    return units_order_retreat_to_repair_list(w, m, astar, q, 0u, ids, n);
 }
 
 void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, float dt) {
@@ -4153,7 +4239,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         if (!is_veh && !is_air && !u->retreating && u->state == UNIT_STATE_IDLE && !u->path_pending &&
             u->enter_bldg < 0 && u->target_bldg < 0 && u->cover_seek_cd <= 0.0f) {
             bool did_auto = false;
-            if (!u->selected && u->hp < u->hp_max * 0.35f && (u->suppression >= 10.0f || w->ai_enabled) && medic_cnt[uf] > 0) {
+            if ((w->pvp_mode || !u->selected) && u->hp < u->hp_max * 0.35f && (u->suppression >= 10.0f || w->ai_enabled) && medic_cnt[uf] > 0) {
                 int best_m = -1;
                 float best_md2 = 100.0f;
                 for (int mi = 0; mi < medic_cnt[uf]; mi++) {

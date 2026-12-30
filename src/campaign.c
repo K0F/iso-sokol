@@ -731,8 +731,10 @@ void campaign_tick(campaign_t* c, map_t* m, unit_world_t* w, astar_ctx_t* astar,
     tick_income(c, m, w, dt);
     tick_scrap_salvage(c, m, w, dt);
     tick_production(c, m, w, q, dt);
-    tick_ai_production(c, m, w, dt);
-    tick_ai_hq_spot_and_wave(c, m, w, q);
+    if (!c->pvp_mode) {
+        tick_ai_production(c, m, w, dt);
+        tick_ai_hq_spot_and_wave(c, m, w, q);
+    }
 }
 
 const campaign_mission_t* campaign_get_mission(int idx) {
@@ -1056,6 +1058,7 @@ void campaign_start_mission(campaign_t* c, int mission_idx, map_t* m,
 
     c->active_mission = mission_idx;
     c->replay_mode = (mission_idx < c->current_mission);
+    c->pvp_mode = false;
     c->ai_hq_wave_sent = false;
     c->mission_time = 0.0f;
     c->enemy_kia = 0u;
@@ -1066,11 +1069,130 @@ void campaign_start_mission(campaign_t* c, int mission_idx, map_t* m,
     units_update_fog(w, m);
 }
 
-campaign_outcome_t campaign_check_outcome(const campaign_t* c, const map_t* m) {
+void campaign_start_pvp_mission(
+    campaign_t* c, int mission_idx, uint32_t seed, bool fog_enabled,
+    map_t* m, unit_world_t* w, astar_ctx_t* astar, path_queue_t* q)
+{
+    if (!c || !m || !w || !astar || !q) return;
+    if (mission_idx < 0) mission_idx = 0;
+    if (mission_idx >= CAMPAIGN_MISSION_COUNT) mission_idx = CAMPAIGN_MISSION_COUNT - 1;
+    const campaign_mission_t* ms = campaign_get_mission(mission_idx);
+    if (!ms) return;
+
+    campaign_map_layout_t lay;
+    map_generate_campaign(m, mission_idx, ms->map_w, ms->map_h, seed ? seed : ms->seed, &lay);
+
+    // PvP map symmetry post-pass: neutralize all pre-baked midfield bunkers, corner blocks, and factories
+    for (int b = 0; b < m->building_count; b++) {
+        building_t* bl = &m->buildings[b];
+        if (!bl->active) continue;
+        if (bl->kind == BLDG_BUNKER || bl->kind == BLDG_CORNER_BLOCK || bl->kind == BLDG_FACTORY) {
+            bl->faction = (uint8_t)DEPOT_FACTION_NEUTRAL;
+        }
+    }
+
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->ai_enabled = false;
+    w->pvp_mode = true;
+    w->fog_enabled = fog_enabled;
+    w->air_cd[0] = 0.0f;
+    w->air_cd[1] = 0.0f;
+    w->weather.auto_weather = false;
+    w->weather.auto_temp = false;
+    w->weather.kind = ms->weather;
+    m->temperature_c = ms->temp_c;
+    m->freeze_level = (ms->temp_c <= -8.0f) ? 1.0f : ((ms->temp_c <= -4.0f) ? 0.70f : 0.0f);
+    m->generation++;
+
+    int hq_id[2] = { -1, -1 }, brk_id[2] = { -1, -1 }, tfac_id[2] = { -1, -1 };
+    for (int f = 0; f < 2; f++) {
+        hq_id[f]   = place_facility_near(m, lay.hq_tx[f],   lay.hq_ty[f],   BLDG_HQ,           (uint8_t)f, ms->player_hq_hp);
+        brk_id[f]  = place_facility_near(m, lay.brk_tx[f],  lay.brk_ty[f],  BLDG_BARRACKS,     (uint8_t)f, 550.0f);
+        tfac_id[f] = place_facility_near(m, lay.tfac_tx[f], lay.tfac_ty[f], BLDG_TANK_FACTORY, (uint8_t)f, 750.0f);
+        if (hq_id[f] >= 0) {
+            uint8_t hq_h = map_get_height(m, m->buildings[hq_id[f]].tx, m->buildings[hq_id[f]].ty);
+            if (brk_id[f] >= 0) {
+                map_set_height(m, m->buildings[brk_id[f]].tx, m->buildings[brk_id[f]].ty, hq_h);
+                connect_road_spur(m, m->buildings[brk_id[f]].tx + 1, m->buildings[brk_id[f]].ty + 1,
+                                  m->buildings[hq_id[f]].tx + 1, m->buildings[hq_id[f]].ty + 1, hq_h);
+            }
+            if (tfac_id[f] >= 0) {
+                map_set_height(m, m->buildings[tfac_id[f]].tx, m->buildings[tfac_id[f]].ty, hq_h);
+                connect_road_spur(m, m->buildings[tfac_id[f]].tx + 1, m->buildings[tfac_id[f]].ty + 1,
+                                  m->buildings[hq_id[f]].tx + 1, m->buildings[hq_id[f]].ty + 1, hq_h);
+            }
+        }
+    }
+    map_recompute_shadows(m);
+
+    for (int f = 0; f < CAMPAIGN_MAX_FACTIONS; f++) {
+        faction_econ_t* e = &c->econ[f];
+        memset(e, 0, sizeof(*e));
+        e->hq_bldg_id = -1;
+        e->barracks_bldg_id = -1;
+        e->tank_factory_bldg_id = -1;
+        e->income_mult = 1.0f;
+    }
+
+    static const unit_kind_t k_pvp_mix[14] = {
+        UNIT_SOLDIER, UNIT_TANK, UNIT_MG, UNIT_SOLDIER, UNIT_AT, UNIT_SUPPLY,
+        UNIT_GRENADIER, UNIT_LIGHT_TANK, UNIT_ARTILLERY, UNIT_SNIPER, UNIT_MEDIC,
+        UNIT_SCOUT, UNIT_SOLDIER, UNIT_HEAVY_TANK
+    };
+
+    for (int f = 0; f < 2; f++) {
+        c->econ[f].hq_bldg_id = (int8_t)hq_id[f];
+        c->econ[f].barracks_bldg_id = (int8_t)brk_id[f];
+        c->econ[f].tank_factory_bldg_id = (int8_t)tfac_id[f];
+        c->econ[f].prod_split = true;
+        c->econ[f].req = ms->start_req;
+        c->econ[f].pop_cap = ms->player_pop_cap;
+        c->econ[f].income_mult = 1.0f;
+        campaign_hq_set_rally(c, m, (uint8_t)f, lay.rally_tx[f], lay.rally_ty[f]);
+
+        float hq_x  = (hq_id[f] >= 0)   ? (float)m->buildings[hq_id[f]].tx + 1.0f   : (float)lay.hq_tx[f];
+        float hq_y  = (hq_id[f] >= 0)   ? (float)m->buildings[hq_id[f]].ty + 1.0f   : (float)lay.hq_ty[f];
+        float brk_x = (brk_id[f] >= 0)  ? (float)m->buildings[brk_id[f]].tx + 1.0f  : hq_x;
+        float brk_y = (brk_id[f] >= 0)  ? (float)m->buildings[brk_id[f]].ty + 1.0f  : hq_y;
+        float tf_x  = (tfac_id[f] >= 0) ? (float)m->buildings[tfac_id[f]].tx + 1.0f : hq_x;
+        float tf_y  = (tfac_id[f] >= 0) ? (float)m->buildings[tfac_id[f]].ty + 1.0f : hq_y;
+
+        for (int i = 0; i < ms->player_start_units; i++) {
+            unit_kind_t uk = k_pvp_mix[i % 14];
+            if (uk == UNIT_HEAVY_TANK && mission_idx < 2) uk = UNIT_TANK;
+            float cx = unit_is_vehicle(uk) ? tf_x : brk_x;
+            float cy = unit_is_vehicle(uk) ? tf_y : brk_y;
+            (void)spawn_starter(w, m, uk, (uint8_t)f, cx, cy, i, NULL);
+        }
+    }
+
+    c->active_mission = mission_idx;
+    c->replay_mode = false;
+    c->pvp_mode = true;
+    c->ai_hq_wave_sent = false;
+    c->mission_time = 0.0f;
+    c->enemy_kia = 0u;
+    c->player_kia = 0u;
+    c->deployed_veterans = 0;
+    c->survivors_count = 0;
+    c->promotions_count = 0;
+    memset(c->salvage_cd, 0, sizeof(c->salvage_cd));
+    units_update_fog(w, m);
+}
+
+campaign_outcome_t campaign_check_outcome_for(const campaign_t* c, const map_t* m, uint8_t local_faction) {
     if (!c || !m) return CAMP_OUTCOME_NONE;
-    if (!hq_alive(&c->econ[1], m)) return CAMP_OUTCOME_VICTORY;
-    if (!hq_alive(&c->econ[0], m)) return CAMP_OUTCOME_DEFEAT;
+    uint8_t lf = (local_faction < 2u) ? local_faction : 0u;
+    uint8_t ef = (lf == 0u) ? 1u : 0u;
+    if (!hq_alive(&c->econ[ef], m)) return CAMP_OUTCOME_VICTORY;
+    if (!hq_alive(&c->econ[lf], m)) return CAMP_OUTCOME_DEFEAT;
     return CAMP_OUTCOME_NONE;
+}
+
+campaign_outcome_t campaign_check_outcome(const campaign_t* c, const map_t* m) {
+    return campaign_check_outcome_for(c, m, 0u);
 }
 
 void campaign_on_victory(campaign_t* c, const unit_world_t* w, const char* save_path_or_null) {

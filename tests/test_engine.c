@@ -6014,6 +6014,119 @@ static void test_fix_massive_missions_review_findings(void) {
 
     free(c); free(w); free(q); free(astar); free(m);
 }
+
+static void test_mp_faction_scoped_orders_and_pvp_symmetry(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    campaign_t* c = calloc(1, sizeof(campaign_t));
+
+    for (int mi = 0; mi < CAMPAIGN_MISSION_COUNT; mi++) {
+        const campaign_mission_t* ms = campaign_get_mission(mi);
+        campaign_new(c);
+        campaign_start_pvp_mission(c, mi, 4242u + (uint32_t)mi, true, m, w, astar, q);
+        ASSERT_TRUE(c->pvp_mode);
+        ASSERT_TRUE(w->pvp_mode);
+        ASSERT_TRUE(!w->ai_enabled);
+        ASSERT_EQ_INT(campaign_count_faction_units(w, 0u), ms->player_start_units);
+        ASSERT_EQ_INT(campaign_count_faction_units(w, 1u), ms->player_start_units);
+        ASSERT_NEAR(c->econ[0].req, ms->start_req, 0.01);
+        ASSERT_NEAR(c->econ[1].req, ms->start_req, 0.01);
+        ASSERT_EQ_INT(c->econ[0].pop_cap, ms->player_pop_cap);
+        ASSERT_EQ_INT(c->econ[1].pop_cap, ms->player_pop_cap);
+        ASSERT_NEAR(c->econ[0].income_mult, 1.0f, 0.001);
+        ASSERT_NEAR(c->econ[1].income_mult, 1.0f, 0.001);
+        ASSERT_TRUE(c->econ[0].hq_bldg_id >= 0 && c->econ[1].hq_bldg_id >= 0);
+        ASSERT_NEAR(m->buildings[c->econ[0].hq_bldg_id].hp_max, ms->player_hq_hp, 0.01);
+        ASSERT_NEAR(m->buildings[c->econ[1].hq_bldg_id].hp_max, ms->player_hq_hp, 0.01);
+
+        // No pre-baked midfield bunker/corner-block/factory belongs to either player
+        for (int b = 0; b < m->building_count; b++) {
+            const building_t* bl = &m->buildings[b];
+            if (!bl->active) continue;
+            if (bl->kind == BLDG_BUNKER || bl->kind == BLDG_CORNER_BLOCK || bl->kind == BLDG_FACTORY) {
+                ASSERT_EQ_INT(bl->faction, DEPOT_FACTION_NEUTRAL);
+            }
+        }
+
+        campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+        ASSERT_NEAR(c->econ[0].req_rate, c->econ[1].req_rate, 0.01);
+    }
+
+    // OP.01 faction-scoped orders, cross-faction forgery rejection, symmetric airstrike, and victory/defeat
+    campaign_new(c);
+    campaign_start_pvp_mission(c, 0, 4242u, true, m, w, astar, q);
+    uint16_t s0 = 0xFFFFu, s1 = 0xFFFFu;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        const unit_t* u = &w->units[i];
+        if (!u->active || u->kind != UNIT_SOLDIER) continue;
+        if (u->faction == 0u && s0 == 0xFFFFu) s0 = (uint16_t)i;
+        if (u->faction == 1u && s1 == 0xFFFFu) s1 = (uint16_t)i;
+    }
+    ASSERT_TRUE(s0 < MAX_UNITS && s1 < MAX_UNITS);
+
+    // Cross-faction forgery: faction 1 cannot move faction 0's unit
+    units_order_move_list(w, m, astar, q, 1u, &s0, 1, 60, 60, false);
+    ASSERT_EQ_INT(w->units[s0].wp_count, 0);
+    ASSERT_TRUE(!w->units[s0].path_pending);
+
+    // Legitimate faction 1 move does not overwrite host's move_marker when set_marker=false
+    w->move_marker_timer = 0.0f;
+    units_order_move_list(w, m, astar, q, 1u, &s1, 1, 60, 60, false);
+    ASSERT_TRUE(w->units[s1].path_pending || w->units[s1].wp_count > 0);
+    ASSERT_NEAR(w->move_marker_timer, 0.0f, 0.001);
+
+    // Building interact for faction 1: enter own barracks, attack enemy barracks, then eject
+    int f1_brk = c->econ[1].barracks_bldg_id;
+    int f0_brk = c->econ[0].barracks_bldg_id;
+    units_order_building_interact_list(w, m, astar, q, 1u, &s1, 1, f1_brk);
+    ASSERT_EQ_INT(w->units[s1].enter_bldg, f1_brk);
+    ASSERT_EQ_INT(w->units[s1].target_bldg, -1);
+    units_order_building_interact_list(w, m, astar, q, 1u, &s1, 1, f0_brk);
+    ASSERT_EQ_INT(w->units[s1].target_bldg, f0_brk);
+    ASSERT_EQ_INT(w->units[s1].enter_bldg, -1);
+
+    // Manually garrison s1 inside f1_brk and eject via faction-scoped eject
+    w->units[s1].garrison_bldg = (int8_t)f1_brk;
+    m->buildings[f1_brk].occupant_count = 1u;
+    m->buildings[f1_brk].occupant_faction = 1u;
+    units_eject_garrison_list(w, m, 0u, &s1, 1); /* forged faction 0 eject must fail */
+    ASSERT_EQ_INT(w->units[s1].garrison_bldg, f1_brk);
+    units_eject_garrison_list(w, m, 1u, &s1, 1);
+    ASSERT_EQ_INT(w->units[s1].garrison_bldg, -1);
+
+    // Faction 1 retreat to repair
+    w->units[s1].hp = w->units[s1].hp_max * 0.40f;
+    w->units[s1].x = (float)m->w * 0.55f;
+    w->units[s1].y = (float)m->h * 0.50f;
+    int ret_n = units_order_retreat_to_repair_list(w, m, astar, q, 1u, &s1, 1);
+    ASSERT_EQ_INT(ret_n, 1);
+    ASSERT_TRUE(w->units[s1].retreating && w->units[s1].retreat_manual);
+    ASSERT_TRUE(!w->units[s0].retreating);
+
+    // Symmetric 25s airstrike cooldown for faction 1 in PvP (and FOW rejects unexplored target)
+    ASSERT_TRUE(!units_call_airstrike(w, m, 1u, 16.0f, 64.0f));
+    ASSERT_TRUE(units_call_airstrike(w, m, 1u, (float)m->buildings[c->econ[1].hq_bldg_id].tx,
+                                     (float)m->buildings[c->econ[1].hq_bldg_id].ty));
+    ASSERT_NEAR(w->air_cd[1], 25.0f, 0.01);
+
+    // No AI auto-production in PvP
+    for (int t = 0; t < 60; t++) {
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    }
+    ASSERT_EQ_INT(campaign_total_queued(&c->econ[1]), 0);
+
+    // Victory/Defeat from both POVs
+    ASSERT_EQ_INT(campaign_check_outcome_for(c, m, 0u), CAMP_OUTCOME_NONE);
+    ASSERT_EQ_INT(campaign_check_outcome_for(c, m, 1u), CAMP_OUTCOME_NONE);
+    (void)map_damage_building(m, c->econ[0].hq_bldg_id, 99999.0f);
+    ASSERT_EQ_INT(campaign_check_outcome_for(c, m, 0u), CAMP_OUTCOME_DEFEAT);
+    ASSERT_EQ_INT(campaign_check_outcome_for(c, m, 1u), CAMP_OUTCOME_VICTORY);
+
+    free(c); free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -6173,6 +6286,7 @@ int main(void) {
     RUN_TEST(test_barracks_tank_factory_parallel_production_and_lockout);
     RUN_TEST(test_massive_mission_scenes_atlas_trees_and_urban_detail);
     RUN_TEST(test_fix_massive_missions_review_findings);
+    RUN_TEST(test_mp_faction_scoped_orders_and_pvp_symmetry);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

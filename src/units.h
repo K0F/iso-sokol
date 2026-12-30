@@ -233,6 +233,7 @@ typedef struct {
 
     weather_state_t weather;
     bool ai_enabled;
+    bool pvp_mode;
     float ai_attack_timer;
     bool ai_has_contact;
     float ai_contact_x;
@@ -293,11 +294,21 @@ int units_spawn(unit_world_t* w, const map_t* m, unit_kind_t kind, uint8_t facti
 void units_spawn_demo_army(unit_world_t* w, map_t* m, int count, uint32_t seed);
 
 void units_order_move(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int gx, int gy);
+void units_order_move_list(
+    unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q,
+    uint8_t faction, const uint16_t* ids, int count, int gx, int gy, bool set_marker);
 void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int bldg_id);
+void units_order_building_interact_list(
+    unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q,
+    uint8_t faction, const uint16_t* ids, int count, int bldg_id);
 void units_eject_garrison_selected(unit_world_t* w, map_t* m);
+void units_eject_garrison_list(unit_world_t* w, map_t* m, uint8_t faction, const uint16_t* ids, int count);
 void units_order_all_cross_map(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q);
 bool units_find_nearest_repair(const unit_world_t* w, const map_t* m, const unit_t* u, int* out_tx, int* out_ty);
 int units_order_retreat_to_repair(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q);
+int units_order_retreat_to_repair_list(
+    unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q,
+    uint8_t faction, const uint16_t* ids, int count);
 void units_cycle_weather(unit_world_t* w);
 void units_cycle_temperature(unit_world_t* w, map_t* m);
 

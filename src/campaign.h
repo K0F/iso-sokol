@@ -143,6 +143,7 @@ typedef struct {
     int missions_won;
     bool campaign_completed;
     bool replay_mode;
+    bool pvp_mode;
     bool ai_hq_wave_sent;
 
     float salvage_cd[MAX_UNITS];
@@ -183,7 +184,11 @@ const campaign_mission_t* campaign_get_mission(int idx);
 void campaign_init(campaign_t* c);
 void campaign_new(campaign_t* c);
 void campaign_start_mission(campaign_t* c, int mission_idx, map_t* m, unit_world_t* w, astar_ctx_t* astar, path_queue_t* q);
+void campaign_start_pvp_mission(
+    campaign_t* c, int mission_idx, uint32_t seed, bool fog_enabled,
+    map_t* m, unit_world_t* w, astar_ctx_t* astar, path_queue_t* q);
 campaign_outcome_t campaign_check_outcome(const campaign_t* c, const map_t* m);
+campaign_outcome_t campaign_check_outcome_for(const campaign_t* c, const map_t* m, uint8_t local_faction);
 void campaign_on_victory(campaign_t* c, const unit_world_t* w, const char* save_path_or_null);
 void campaign_on_defeat(campaign_t* c);
 bool campaign_default_save_path(char* out_buf, size_t cap);

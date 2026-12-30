@@ -1086,6 +1086,7 @@ static void draw_overlays(
             uint8_t alpha = (uint8_t)(210.0f * fade);
             if (alpha < 4u) continue;
             if (u->state == UNIT_STATE_ROUTED) sgl_c4b(255, 160, 50, alpha);
+            else if (u->retreating) sgl_c4b(95, 215, 255, alpha);
             else sgl_c4b(115, 255, 145, alpha);
 
             iso_vec2_t prev = world_to_vp_h(m, u->x, u->y, view, vp_w, vp_h);
@@ -1106,7 +1107,8 @@ static void draw_overlays(
                        : ((u->selected || u->faction == 0u) ? (u->path_fade * u->path_fade) : 0.0f);
             uint8_t alpha = (uint8_t)(215.0f * fade);
             if (alpha < 5u) continue;
-            sgl_c4b(230, 255, 150, alpha);
+            if (u->retreating && u->state != UNIT_STATE_ROUTED) sgl_c4b(120, 230, 255, alpha);
+            else sgl_c4b(230, 255, 150, alpha);
             for (uint16_t k = u->wp_idx; k < u->wp_count; k++) {
                 iso_vec2_t p = world_to_vp_h(m, u->wps[k].x, u->wps[k].y, view, vp_w, vp_h);
                 sgl_v2f(p.x - 1.5f, p.y - 1.5f);
@@ -1360,7 +1362,7 @@ static void draw_overlays(
 typedef struct {
     int sel_count, first_sel;
     int sel_by_kind[UNIT_KIND_COUNT];
-    int sel_pinned, sel_routed, sel_wounded, sel_garrison;
+    int sel_pinned, sel_routed, sel_wounded, sel_garrison, sel_retreating;
     float sum_hp_pct, sum_sup, sum_mor, sum_supp;
     uint32_t sum_ammo, sum_ammo_max;
 } hud_sel_t;
@@ -1379,6 +1381,7 @@ static hud_sel_t hud_sel_collect(const unit_world_t* w) {
         if (u->psych_state == PSYCH_ROUTED) s.sel_routed++;
         if (unit_injury_level(u) != INJURY_NONE) s.sel_wounded++;
         if (u->garrison_bldg >= 0) s.sel_garrison++;
+        if (u->retreating) s.sel_retreating++;
         s.sum_hp_pct += (u->hp_max > 0.0f) ? (u->hp / u->hp_max) * 100.0f : 0.0f;
         s.sum_sup += u->supply;
         s.sum_mor += u->morale;
@@ -1461,7 +1464,7 @@ static void draw_campaign_hud(
     push_semplice_text(r, atlas, 8.0f, 18.0f, buf, abgr(166, 204, 188, 255));
 
     push_semplice_text(r, atlas, 8.0f, 31.0f,
-        "TAB/[HQ]:SELECT HQ  RMB:RALLY  F1-F12:PRODUCE  BSP:CANCEL  J:AIRSTRIKE(120REQ)  ESC:PAUSE",
+        "TAB/[HQ]:HQ  R:RETREAT  RMB:RALLY  F1-F12:PRODUCE  BSP:CANCEL  J:AIR(120REQ)  ESC:PAUSE",
         abgr(164, 182, 178, 255));
     push_semplice_text(r, atlas, 8.0f, 44.0f,
         "CAM:WASD/MMB/Wheel  SEL:LMB/Drag  RMB:Move/Attack/Garrison  E:Rng P:Path G:Grid U:OSC SPC",
@@ -1657,11 +1660,13 @@ static void emit_unit_inspector(
         char gbuf[32] = "";
         if (u->garrison_bldg >= 0) snprintf(gbuf, sizeof(gbuf), "  [GARRISON #%d]", (int)u->garrison_bldg);
 
+        const char* st_str = (u->retreating && u->state != UNIT_STATE_ROUTED)
+                           ? "RETREAT" : k_st[u->state < 3 ? u->state : 0];
         snprintf(buf, sizeof(buf),
             "[%s #%d]  RANK:%s (XP:%u)  STATE:%s  PSYCH:%s (SUPP:%.0f%%)  RNG:%.1f  VIS:%.1f  H:%u%s",
             unit_kind_name((unit_kind_t)u->kind), first_sel,
             unit_rank_name(u->rank), (unsigned)u->xp,
-            k_st[u->state < 3 ? u->state : 0],
+            st_str,
             unit_psych_name(u->psych_state), u->suppression, rng,
             unit_vision_range((unit_kind_t)u->kind),
             (unsigned)map_get_height(m, (int)floorf(u->x), (int)floorf(u->y)), gbuf);
@@ -1706,8 +1711,8 @@ static void emit_unit_inspector(
                 pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, " %s:%d", k_abbr[k], s->sel_by_kind[k]);
             }
         }
-        snprintf(buf + pos, sizeof(buf) - (size_t)pos, "  GAR:%d WND:%d PIN:%d RT:%d",
-                 s->sel_garrison, s->sel_wounded, s->sel_pinned, s->sel_routed);
+        snprintf(buf + pos, sizeof(buf) - (size_t)pos, "  GAR:%d WND:%d PIN:%d RT:%d RET:%d",
+                 s->sel_garrison, s->sel_wounded, s->sel_pinned, s->sel_routed, s->sel_retreating);
         push_semplice_text(r, atlas, 8.0f, by + 6.0f, buf, abgr(248, 232, 164, 255));
 
         snprintf(buf, sizeof(buf),
@@ -2257,6 +2262,9 @@ void render_frame(
         // Micro 3x3 tactical/psychology/heal/cold status indicator
         if (u->psych_state == PSYCH_ROUTED) {
             push_sprite(r, atlas, SPR_ICON_ROUTED, p.x, top_y - 2.0f, abgr(255, 255, 255, 255));
+        } else if (u->retreating) {
+            push_sprite(r, atlas, (u->heal_fx_timer > 0.0f) ? SPR_ICON_HEAL : SPR_ICON_INJURED,
+                        p.x, top_y - 2.0f, abgr(255, 255, 255, 255));
         } else if (inj == INJURY_HEAVY) {
             push_sprite(r, atlas, SPR_ICON_INJURED, p.x, top_y - 2.0f, abgr(255, 255, 255, 255));
         } else if (u->heal_fx_timer > 0.0f) {

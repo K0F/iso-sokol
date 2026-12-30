@@ -821,6 +821,10 @@ static void event(const sapp_event* ev) {
             }
 
             // Shared camera/HUD/audio keys (legal in both Sandbox and Campaign)
+            if (g_app->shift_down && ev->key_code == SAPP_KEYCODE_R) {
+                (void)units_order_retreat_to_repair(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue);
+                break;
+            }
             switch (ev->key_code) {
                 case SAPP_KEYCODE_E:
                     g_app->view.show_enemy_ranges = !g_app->view.show_enemy_ranges;
@@ -866,6 +870,9 @@ static void event(const sapp_event* ev) {
                 switch (ev->key_code) {
                     case SAPP_KEYCODE_TAB:
                         set_hq_selected(true);
+                        break;
+                    case SAPP_KEYCODE_R:
+                        (void)units_order_retreat_to_repair(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue);
                         break;
                     case SAPP_KEYCODE_BACKSPACE:
                         (void)campaign_hq_cancel_last(&g_app->campaign, 0u);

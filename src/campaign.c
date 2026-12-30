@@ -47,20 +47,20 @@ static const produce_entry_t k_produce[CAMP_PRODUCE_COUNT] = {
 
 static const campaign_mission_t k_missions[CAMPAIGN_MISSION_COUNT] = {
     { "OP.01 BRIDGEHEAD",
-      "CROSS CENTRAL BRIDGES, SECURE FORWARD WAREHOUSES, DESTROY EAST HQ.",
-      96, 96, 101u, WEATHER_CLEAR, 12.0f, 220.0f, 28, 48, 900.0f, 650.0f, 26, 40, 0.70f },
-    { "OP.02 MUDDY FLANKS",
-      "AUTUMN RAIN SLOWS ARMOR; USE INFANTRY, ARTILLERY & SUPPLY TRUCKS.",
-      112, 112, 207u, WEATHER_RAIN, 7.0f, 260.0f, 34, 60, 950.0f, 850.0f, 38, 55, 0.85f },
+      "URBAN RIVER CROSSING: ASSAULT 3 BRIDGES, SECURE VINOHRADY TOWN, DESTROY EAST HQ.",
+      128, 128, 101u, WEATHER_CLEAR, 12.0f, 420.0f,  56, 120, 1200.0f, 1000.0f,  60, 110, 0.85f },
+    { "OP.02 FOREST SALIENT",
+      "SW TO NE WOODLAND ADVANCE: INFANTRY IN CENTRAL BOG & WOODS, ARMOR ON FLANK HIGHWAYS.",
+      144, 144, 207u, WEATHER_RAIN,   7.0f, 500.0f,  72, 150, 1350.0f, 1250.0f,  84, 145, 0.95f },
     { "OP.03 IRON FROST",
-      "FROZEN RIVER ENABLES FLANKING ACROSS ICE AGAINST HEAVY ARMOR.",
-      112, 112, 313u, WEATHER_STORM, -12.0f, 300.0f, 40, 72, 1000.0f, 1000.0f, 48, 68, 1.00f },
+      "FROZEN LAKE & ISLAND FORTRESS: FLANK ACROSS ICE FROM SOUTH TO CRUSH THE NORTHERN BASE.",
+      144, 144, 313u, WEATHER_STORM,-12.0f, 580.0f,  88, 180, 1500.0f, 1500.0f, 108, 175, 1.08f },
     { "OP.04 RED CITADEL",
-      "LOW VISIBILITY; DEPLOY RECON DRONES TO SPOT FORTIFIED EAST RIDGES.",
-      128, 128, 419u, WEATHER_FOG, 4.0f, 340.0f, 46, 84, 1050.0f, 1150.0f, 58, 80, 1.12f },
+      "FOGGY HIGHLAND ASSAULT: BREACH 3 MOUNTAIN PASSES WITH DRONES & SNIPERS TO TOPPLE CITADEL.",
+      160, 160, 419u, WEATHER_FOG,    4.0f, 660.0f, 108, 210, 1650.0f, 1750.0f, 132, 210, 1.20f },
     { "OP.05 FINAL BASTION",
-      "FULL COMBINED-ARMS SIEGE AGAINST THE EASTERN COMMAND BASTION.",
-      128, 128, 523u, WEATHER_STORM, -6.0f, 400.0f, 52, 96, 1100.0f, 1350.0f, 72, 96, 1.25f }
+      "GRAND METROPOLIS SIEGE: FIGHT THROUGH CATHEDRAL SQUARE & CANAL MOAT TO EAST CITADEL.",
+      160, 160, 523u, WEATHER_STORM, -6.0f, 760.0f, 128, 240, 1800.0f, 2100.0f, 160, 240, 1.32f }
 };
 
 int ui_hit_test(const ui_button_t* btns, int count, float sx, float sy) {
@@ -119,16 +119,87 @@ const char* campaign_kind_label(unit_kind_t k) {
     return "---";
 }
 
-static bool hq_alive(const faction_econ_t* e, const map_t* m) {
-    int id = e->hq_bldg_id;
-    return id >= 0 && id < m->building_count &&
+static bool bldg_alive_of_kind(int id, const map_t* m, building_kind_t kind) {
+    return m && id >= 0 && id < m->building_count &&
            m->buildings[id].active && m->buildings[id].hp > 0.0f &&
-           m->buildings[id].kind == BLDG_HQ;
+           m->buildings[id].kind == (uint8_t)kind;
+}
+
+static bool hq_alive(const faction_econ_t* e, const map_t* m) {
+    return bldg_alive_of_kind(e->hq_bldg_id, m, BLDG_HQ);
 }
 
 static const building_t* hq_building(const faction_econ_t* e, const map_t* m) {
     if (!hq_alive(e, m)) return NULL;
     return &m->buildings[e->hq_bldg_id];
+}
+
+int campaign_unit_branch(unit_kind_t k) {
+    if (k == UNIT_DRONE) return PROD_BRANCH_HQ;
+    if (unit_is_vehicle(k)) return PROD_BRANCH_TANK_FACTORY;
+    return PROD_BRANCH_BARRACKS;
+}
+
+int campaign_total_queued(const faction_econ_t* e) {
+    if (!e) return 0;
+    return e->queue_count + e->barracks_q.count + e->tank_q.count;
+}
+
+static const building_t* branch_building(const faction_econ_t* e, const map_t* m, int branch) {
+    if (!e || !m) return NULL;
+    if (!e->prod_split || branch == PROD_BRANCH_HQ) return hq_building(e, m);
+    if (branch == PROD_BRANCH_BARRACKS) {
+        return bldg_alive_of_kind(e->barracks_bldg_id, m, BLDG_BARRACKS)
+             ? &m->buildings[e->barracks_bldg_id] : NULL;
+    }
+    if (branch == PROD_BRANCH_TANK_FACTORY) {
+        return bldg_alive_of_kind(e->tank_factory_bldg_id, m, BLDG_TANK_FACTORY)
+             ? &m->buildings[e->tank_factory_bldg_id] : NULL;
+    }
+    return NULL;
+}
+
+bool campaign_branch_alive(const campaign_t* c, const map_t* m, uint8_t faction, int branch) {
+    if (!c || !m || faction >= CAMPAIGN_MAX_FACTIONS) return false;
+    const faction_econ_t* e = &c->econ[faction];
+    if (!hq_alive(e, m)) return false;
+    return branch_building(e, m, branch) != NULL;
+}
+
+static void prune_cancel_history(faction_econ_t* e, int branch) {
+    int out = 0;
+    for (int i = 0; i < e->cancel_history_count; i++) {
+        if ((int)e->cancel_history[i] != branch) {
+            e->cancel_history[out++] = e->cancel_history[i];
+        }
+    }
+    e->cancel_history_count = out;
+}
+
+static void pop_cancel_history_first(faction_econ_t* e, int branch) {
+    for (int i = 0; i < e->cancel_history_count; i++) {
+        if ((int)e->cancel_history[i] == branch) {
+            for (int j = i + 1; j < e->cancel_history_count; j++) {
+                e->cancel_history[j - 1] = e->cancel_history[j];
+            }
+            e->cancel_history_count--;
+            return;
+        }
+    }
+}
+
+static void shift_prod_queue(prod_queue_t* pq) {
+    for (int i = 1; i < pq->count; i++) pq->items[i - 1] = pq->items[i];
+    pq->count--;
+    for (int i = pq->count; i < HQ_QUEUE_MAX; i++) pq->items[i] = 0u;
+    if (pq->count > 0) {
+        float t = campaign_unit_build_time((unit_kind_t)pq->items[0]);
+        pq->timer = t;
+        pq->total = t;
+    } else {
+        pq->timer = 0.0f;
+        pq->total = 0.0f;
+    }
 }
 
 int campaign_count_faction_units(const unit_world_t* w, uint8_t faction) {
@@ -167,18 +238,38 @@ bool campaign_hq_enqueue(campaign_t* c, const map_t* m, const unit_world_t* w, u
     if (!c || !m || !w || faction >= CAMPAIGN_MAX_FACTIONS) return false;
     faction_econ_t* e = &c->econ[faction];
     if (!hq_alive(e, m)) return false;
-    if (e->queue_count >= HQ_QUEUE_MAX) return false;
+
+    int br = e->prod_split ? campaign_unit_branch(kind) : PROD_BRANCH_HQ;
+    if (!branch_building(e, m, br)) return false;
+
     uint32_t cost = campaign_unit_cost(kind);
     if (cost == 0u || e->req < (float)cost) return false;
-    if (campaign_count_faction_units(w, faction) + e->queue_count >= e->pop_cap) return false;
-    if (campaign_count_faction_units(w, faction) + e->queue_count >= MAX_UNITS) return false;
+    int total_q = campaign_total_queued(e);
+    int pop = campaign_count_faction_units(w, faction);
+    if (pop + total_q >= e->pop_cap || pop + total_q >= MAX_UNITS) return false;
 
-    e->req -= (float)cost;
-    e->queue[e->queue_count++] = (uint8_t)kind;
-    if (e->queue_count == 1) {
-        float t = campaign_unit_build_time(kind);
-        e->build_timer = t;
-        e->build_total = t;
+    if (br == PROD_BRANCH_HQ) {
+        if (e->queue_count >= HQ_QUEUE_MAX) return false;
+        e->req -= (float)cost;
+        e->queue[e->queue_count++] = (uint8_t)kind;
+        if (e->queue_count == 1) {
+            float t = campaign_unit_build_time(kind);
+            e->build_timer = t;
+            e->build_total = t;
+        }
+    } else {
+        prod_queue_t* pq = (br == PROD_BRANCH_BARRACKS) ? &e->barracks_q : &e->tank_q;
+        if (pq->count >= HQ_QUEUE_MAX) return false;
+        e->req -= (float)cost;
+        pq->items[pq->count++] = (uint8_t)kind;
+        if (pq->count == 1) {
+            float t = campaign_unit_build_time(kind);
+            pq->timer = t;
+            pq->total = t;
+        }
+    }
+    if (e->cancel_history_count < HQ_QUEUE_MAX * 3) {
+        e->cancel_history[e->cancel_history_count++] = (uint8_t)br;
     }
     return true;
 }
@@ -186,18 +277,54 @@ bool campaign_hq_enqueue(campaign_t* c, const map_t* m, const unit_world_t* w, u
 bool campaign_hq_cancel_last(campaign_t* c, uint8_t faction) {
     if (!c || faction >= CAMPAIGN_MAX_FACTIONS) return false;
     faction_econ_t* e = &c->econ[faction];
-    if (e->queue_count <= 0) return false;
-    int last = e->queue_count - 1;
-    e->req += (float)campaign_unit_cost((unit_kind_t)e->queue[last]);
-    e->queue[last] = 0u;
-    e->queue_count--;
-    if (e->queue_count == 0) {
-        e->build_timer = 0.0f;
-        e->build_total = 0.0f;
+    if (campaign_total_queued(e) <= 0) {
+        e->cancel_history_count = 0;
+        return false;
+    }
+
+    int br = -1;
+    while (e->cancel_history_count > 0) {
+        int cand = (int)e->cancel_history[--e->cancel_history_count];
+        if ((cand == PROD_BRANCH_HQ && e->queue_count > 0) ||
+            (cand == PROD_BRANCH_BARRACKS && e->barracks_q.count > 0) ||
+            (cand == PROD_BRANCH_TANK_FACTORY && e->tank_q.count > 0)) {
+            br = cand;
+            break;
+        }
+    }
+    if (br < 0) {
+        if (e->tank_q.count > 0) br = PROD_BRANCH_TANK_FACTORY;
+        else if (e->barracks_q.count > 0) br = PROD_BRANCH_BARRACKS;
+        else br = PROD_BRANCH_HQ;
+    }
+
+    if (br == PROD_BRANCH_HQ) {
+        int last = e->queue_count - 1;
+        e->req += (float)campaign_unit_cost((unit_kind_t)e->queue[last]);
+        e->queue[last] = 0u;
+        e->queue_count--;
+        if (e->queue_count == 0) {
+            e->build_timer = 0.0f;
+            e->build_total = 0.0f;
+        } else if (last == 0) {
+            float t = campaign_unit_build_time((unit_kind_t)e->queue[0]);
+            e->build_timer = t;
+            e->build_total = t;
+        }
+        return true;
+    }
+    prod_queue_t* pq = (br == PROD_BRANCH_BARRACKS) ? &e->barracks_q : &e->tank_q;
+    int last = pq->count - 1;
+    e->req += (float)campaign_unit_cost((unit_kind_t)pq->items[last]);
+    pq->items[last] = 0u;
+    pq->count--;
+    if (pq->count == 0) {
+        pq->timer = 0.0f;
+        pq->total = 0.0f;
     } else if (last == 0) {
-        float t = campaign_unit_build_time((unit_kind_t)e->queue[0]);
-        e->build_timer = t;
-        e->build_total = t;
+        float t = campaign_unit_build_time((unit_kind_t)pq->items[0]);
+        pq->timer = t;
+        pq->total = t;
     }
     return true;
 }
@@ -369,8 +496,9 @@ static void tick_income(campaign_t* c, map_t* m, unit_world_t* w, float dt) {
             if (!bl->active || bl->kind == BLDG_HQ || building_damage_stage(bl) >= 2) continue;
             float bonus = 0.0f;
             if (bl->kind == BLDG_FACTORY) bonus = 5.0f;
+            else if (bl->kind == BLDG_TANK_FACTORY) bonus = 4.0f;
             else if (bl->kind == BLDG_WAREHOUSE) bonus = 3.0f;
-            else if (bl->kind == BLDG_CANTEEN) bonus = 2.0f;
+            else if (bl->kind == BLDG_CANTEEN || bl->kind == BLDG_BARRACKS) bonus = 2.0f;
             if (bonus <= 0.0f) continue;
             if (bl->faction == (uint8_t)f &&
                 (bl->occupant_count == 0u || bl->occupant_faction == (uint8_t)f)) {
@@ -389,37 +517,82 @@ static void tick_income(campaign_t* c, map_t* m, unit_world_t* w, float dt) {
     }
 }
 
+static void tick_branch_spawn(
+    faction_econ_t* e, const map_t* m, unit_world_t* w, path_queue_t* q,
+    int f, int branch, float dt)
+{
+    const building_t* pb = branch_building(e, m, branch);
+    if (!pb) {
+        if (branch == PROD_BRANCH_BARRACKS && e->barracks_q.count > 0) {
+            memset(&e->barracks_q, 0, sizeof(e->barracks_q));
+            prune_cancel_history(e, PROD_BRANCH_BARRACKS);
+        } else if (branch == PROD_BRANCH_TANK_FACTORY && e->tank_q.count > 0) {
+            memset(&e->tank_q, 0, sizeof(e->tank_q));
+            prune_cancel_history(e, PROD_BRANCH_TANK_FACTORY);
+        }
+        return;
+    }
+
+    int* q_cnt = (branch == PROD_BRANCH_HQ) ? &e->queue_count
+               : ((branch == PROD_BRANCH_BARRACKS) ? &e->barracks_q.count : &e->tank_q.count);
+    if (*q_cnt <= 0) return;
+    if (campaign_count_faction_units(w, (uint8_t)f) >= e->pop_cap) return;
+
+    float* q_timer = (branch == PROD_BRANCH_HQ) ? &e->build_timer
+                   : ((branch == PROD_BRANCH_BARRACKS) ? &e->barracks_q.timer : &e->tank_q.timer);
+    uint8_t* q_items = (branch == PROD_BRANCH_HQ) ? e->queue
+                     : ((branch == PROD_BRANCH_BARRACKS) ? e->barracks_q.items : e->tank_q.items);
+
+    float rate = 1.0f;
+    if (e->prod_split) {
+        rate = (building_damage_stage(pb) >= 2) ? 0.60f : 1.25f;
+    }
+    *q_timer -= dt * rate;
+    if (*q_timer > 0.0f) return;
+
+    unit_kind_t kind = (unit_kind_t)q_items[0];
+    bool is_veh = unit_is_vehicle(kind);
+    int sx = 0, sy = 0;
+    if (!find_hq_spawn_tile(m, pb, e->rally_tx, e->rally_ty, is_veh, &sx, &sy)) {
+        *q_timer = 0.25f;
+        return;
+    }
+    int slot = units_spawn(w, m, kind, (uint8_t)f, (float)sx + 0.5f, (float)sy + 0.5f);
+    if (slot < 0) {
+        *q_timer = 0.25f;
+        return;
+    }
+    unit_t* u = &w->units[slot];
+    float dx = (float)e->rally_tx - u->x;
+    float dy = (float)e->rally_ty - u->y;
+    if (dx * dx + dy * dy > 0.01f) {
+        u->theta = atan2f(dy, dx);
+        u->facing = camp_angle_to_facing(u->theta, is_veh ? 16 : 8);
+    }
+    order_spawned_to_rally(m, w, q, slot, e->rally_tx, e->rally_ty);
+    if (branch == PROD_BRANCH_HQ) shift_queue(e);
+    else if (branch == PROD_BRANCH_BARRACKS) shift_prod_queue(&e->barracks_q);
+    else shift_prod_queue(&e->tank_q);
+    pop_cancel_history_first(e, branch);
+}
+
 static void tick_production(campaign_t* c, map_t* m, unit_world_t* w, path_queue_t* q, float dt) {
     for (int f = 0; f < 2; f++) {
         faction_econ_t* e = &c->econ[f];
-        const building_t* hq = hq_building(e, m);
-        if (!hq || e->queue_count <= 0) continue;
-        if (campaign_count_faction_units(w, (uint8_t)f) >= e->pop_cap) continue;
-
-        e->build_timer -= dt;
-        if (e->build_timer > 0.0f) continue;
-
-        unit_kind_t kind = (unit_kind_t)e->queue[0];
-        bool is_veh = unit_is_vehicle(kind);
-        int sx = 0, sy = 0;
-        if (!find_hq_spawn_tile(m, hq, e->rally_tx, e->rally_ty, is_veh, &sx, &sy)) {
-            e->build_timer = 0.25f;
-            continue;
+        if (!hq_alive(e, m)) continue;
+        if (e->prod_split) {
+            if (!bldg_alive_of_kind(e->barracks_bldg_id, m, BLDG_BARRACKS)) {
+                e->barracks_bldg_id = -1;
+            }
+            if (!bldg_alive_of_kind(e->tank_factory_bldg_id, m, BLDG_TANK_FACTORY)) {
+                e->tank_factory_bldg_id = -1;
+            }
+            tick_branch_spawn(e, m, w, q, f, PROD_BRANCH_HQ, dt);
+            tick_branch_spawn(e, m, w, q, f, PROD_BRANCH_BARRACKS, dt);
+            tick_branch_spawn(e, m, w, q, f, PROD_BRANCH_TANK_FACTORY, dt);
+        } else {
+            tick_branch_spawn(e, m, w, q, f, PROD_BRANCH_HQ, dt);
         }
-        int slot = units_spawn(w, m, kind, (uint8_t)f, (float)sx + 0.5f, (float)sy + 0.5f);
-        if (slot < 0) {
-            e->build_timer = 0.25f;
-            continue;
-        }
-        unit_t* u = &w->units[slot];
-        float dx = (float)e->rally_tx - u->x;
-        float dy = (float)e->rally_ty - u->y;
-        if (dx * dx + dy * dy > 0.01f) {
-            u->theta = atan2f(dy, dx);
-            u->facing = camp_angle_to_facing(u->theta, is_veh ? 16 : 8);
-        }
-        order_spawned_to_rally(m, w, q, slot, e->rally_tx, e->rally_ty);
-        shift_queue(e);
     }
 }
 
@@ -437,8 +610,53 @@ static void tick_ai_production(campaign_t* c, map_t* m, unit_world_t* w, float d
     if (!hq_alive(e, m)) return;
     e->ai_buy_timer -= dt;
     if (e->ai_buy_timer > 0.0f) return;
-    e->ai_buy_timer = 3.5f + (float)(camp_xorshift(&c->rng) % 2501u) / 1000.0f; /* 3.5..6.0 s */
-    if (campaign_count_faction_units(w, 1u) + e->queue_count >= e->pop_cap) return;
+    e->ai_buy_timer = e->prod_split
+                    ? (2.0f + (float)(camp_xorshift(&c->rng) % 1501u) / 1000.0f)  /* 2.0..3.5 s */
+                    : (3.5f + (float)(camp_xorshift(&c->rng) % 2501u) / 1000.0f); /* 3.5..6.0 s */
+    if (campaign_count_faction_units(w, 1u) + campaign_total_queued(e) >= e->pop_cap) return;
+
+    int tier = (c->active_mission >= 0 && c->active_mission < CAMPAIGN_MISSION_COUNT) ? c->active_mission : 0;
+    if (e->prod_split) {
+        static const unit_kind_t k_ai_inf[CAMPAIGN_MISSION_COUNT][6] = {
+            { UNIT_SOLDIER, UNIT_MG, UNIT_GRENADIER, UNIT_AT, UNIT_SOLDIER, UNIT_MEDIC },
+            { UNIT_SOLDIER, UNIT_MG, UNIT_AT, UNIT_GRENADIER, UNIT_SNIPER, UNIT_MEDIC },
+            { UNIT_SOLDIER, UNIT_AT, UNIT_MG, UNIT_GRENADIER, UNIT_MEDIC, UNIT_SNIPER },
+            { UNIT_SOLDIER, UNIT_SNIPER, UNIT_AT, UNIT_MG, UNIT_GRENADIER, UNIT_MEDIC },
+            { UNIT_SOLDIER, UNIT_MG, UNIT_AT, UNIT_GRENADIER, UNIT_SNIPER, UNIT_MEDIC }
+        };
+        static const unit_kind_t k_ai_veh[CAMPAIGN_MISSION_COUNT][6] = {
+            { UNIT_LIGHT_TANK, UNIT_SUPPLY, UNIT_LIGHT_TANK, UNIT_TANK, UNIT_ARTILLERY, UNIT_SUPPLY },
+            { UNIT_LIGHT_TANK, UNIT_TANK, UNIT_SUPPLY, UNIT_ARTILLERY, UNIT_LIGHT_TANK, UNIT_TANK },
+            { UNIT_TANK, UNIT_LIGHT_TANK, UNIT_HEAVY_TANK, UNIT_ARTILLERY, UNIT_SUPPLY, UNIT_TANK },
+            { UNIT_TANK, UNIT_HEAVY_TANK, UNIT_ARTILLERY, UNIT_SUPPLY, UNIT_TANK, UNIT_LIGHT_TANK },
+            { UNIT_TANK, UNIT_HEAVY_TANK, UNIT_HEAVY_TANK, UNIT_ARTILLERY, UNIT_SUPPLY, UNIT_TANK }
+        };
+        // Parallel AI procurement: enqueue into Barracks, Tank Factory, and (on OP.03-05) HQ Drone!
+        if (campaign_branch_alive(c, m, 1u, PROD_BRANCH_BARRACKS) && e->barracks_q.count < 3) {
+            uint32_t pi = camp_xorshift(&c->rng) % 6u;
+            for (int k = 0; k < 6; k++) {
+                unit_kind_t kind = k_ai_inf[tier][(pi + (uint32_t)k) % 6u];
+                if (campaign_unit_cost(kind) <= (uint32_t)e->req) {
+                    (void)campaign_hq_enqueue(c, m, w, 1u, kind);
+                    break;
+                }
+            }
+        }
+        if (campaign_branch_alive(c, m, 1u, PROD_BRANCH_TANK_FACTORY) && e->tank_q.count < 3) {
+            uint32_t pv = camp_xorshift(&c->rng) % 6u;
+            for (int k = 0; k < 6; k++) {
+                unit_kind_t kind = k_ai_veh[tier][(pv + (uint32_t)k) % 6u];
+                if (campaign_unit_cost(kind) <= (uint32_t)e->req) {
+                    (void)campaign_hq_enqueue(c, m, w, 1u, kind);
+                    break;
+                }
+            }
+        }
+        if (tier >= 2 && e->queue_count == 0 && e->req >= 180.0f && (camp_xorshift(&c->rng) % 4u) == 0u) {
+            (void)campaign_hq_enqueue(c, m, w, 1u, UNIT_DRONE);
+        }
+        return;
+    }
 
     static const unit_kind_t k_ai_mix[CAMPAIGN_MISSION_COUNT][8] = {
         { UNIT_SOLDIER, UNIT_MG, UNIT_GRENADIER, UNIT_AT, UNIT_SUPPLY, UNIT_LIGHT_TANK, UNIT_SOLDIER, UNIT_ARTILLERY },
@@ -447,7 +665,6 @@ static void tick_ai_production(campaign_t* c, map_t* m, unit_world_t* w, float d
         { UNIT_SOLDIER, UNIT_SNIPER, UNIT_DRONE, UNIT_AT, UNIT_TANK, UNIT_ARTILLERY, UNIT_MEDIC, UNIT_HEAVY_TANK },
         { UNIT_SOLDIER, UNIT_MG, UNIT_AT, UNIT_TANK, UNIT_HEAVY_TANK, UNIT_ARTILLERY, UNIT_SUPPLY, UNIT_DRONE }
     };
-    int tier = (c->active_mission >= 0 && c->active_mission < CAMPAIGN_MISSION_COUNT) ? c->active_mission : 0;
     uint32_t pick = camp_xorshift(&c->rng) % 8u;
     for (int k = 0; k < 8; k++) {
         unit_kind_t kind = k_ai_mix[tier][(pick + (uint32_t)k) % 8u];
@@ -481,7 +698,7 @@ static void tick_ai_hq_spot_and_wave(campaign_t* c, map_t* m, unit_world_t* w, p
 
     int gx = (int)phq->tx, gy = (int)phq->ty;
     int ordered = 0;
-    for (int i = 0; i < MAX_UNITS && ordered < 12; i++) {
+    for (int i = 0; i < MAX_UNITS && ordered < 24; i++) {
         unit_t* u = &w->units[i];
         if (!u->active || u->faction != 1u || u->garrison_bldg >= 0) continue;
         if (u->state == UNIT_STATE_ROUTED || u->psych_state == PSYCH_PINNED || u->retreating) continue;
@@ -528,6 +745,8 @@ void campaign_init(campaign_t* c) {
     memset(c, 0, sizeof(*c));
     for (int f = 0; f < CAMPAIGN_MAX_FACTIONS; f++) {
         c->econ[f].hq_bldg_id = -1;
+        c->econ[f].barracks_bldg_id = -1;
+        c->econ[f].tank_factory_bldg_id = -1;
         c->econ[f].income_mult = 1.0f;
     }
     c->rng = 0x5A17C0DEu;
@@ -537,14 +756,14 @@ void campaign_new(campaign_t* c) {
     campaign_init(c);
 }
 
-static int place_hq_near(map_t* m, int cx, int cy, uint8_t faction, float hp) {
-    for (int r = 0; r <= 14; r++) {
+static int place_facility_near(map_t* m, int cx, int cy, building_kind_t kind, uint8_t faction, float hp) {
+    for (int r = 0; r <= 18; r++) {
         for (int dy = -r; dy <= r; dy++) {
             for (int dx = -r; dx <= r; dx++) {
                 if (abs(dx) != r && abs(dy) != r) continue;
                 int tx = cx + dx, ty = cy + dy;
                 if (tx < 2 || ty < 2 || tx + 1 >= m->w - 2 || ty + 1 >= m->h - 2) continue;
-                int id = map_place_hq(m, tx, ty, faction, hp);
+                int id = map_place_facility(m, tx, ty, kind, faction, hp);
                 if (id >= 0) return id;
             }
         }
@@ -580,16 +799,18 @@ static int place_near(map_t* m, int cx, int cy, building_kind_t kind, uint8_t fa
 static bool spawn_starter(unit_world_t* w, const map_t* m, unit_kind_t kind,
                           uint8_t faction, float cx, float cy, int idx, int* out_slot)
 {
-    for (int r = 0; r <= 10; r++) {
-        for (int k = 0; k < 16; k++) {
-            int ang = (k * 360) / 16;
-            float rad = (float)r * 1.4f;
+    bool is_veh = unit_is_vehicle(kind);
+    for (int r = 1; r <= 22; r++) {
+        int steps = 24;
+        for (int k = 0; k < steps; k++) {
+            int ang = ((k + (idx * 5)) % steps) * (360 / steps);
+            float rad = (float)r * 1.15f;
             float wx = cx + cosf((float)ang * (CAMP_PI_F / 180.0f)) * rad;
             float wy = cy + sinf((float)ang * (CAMP_PI_F / 180.0f)) * rad;
             int tx = (int)floorf(wx), ty = (int)floorf(wy);
             if (!map_in_bounds(m, tx, ty)) continue;
-            if (!map_is_passable(m, tx, ty)) continue;
             if (m->bldg_at[ty * m->w + tx] >= 0) continue;
+            if (is_veh ? (map_tile_move_cost(m, tx, ty, true) == 0u) : !map_is_passable(m, tx, ty)) continue;
             int slot = units_spawn(w, m, kind, faction, (float)tx + 0.5f, (float)ty + 0.5f);
             if (slot >= 0) {
                 if (out_slot) *out_slot = slot;
@@ -597,8 +818,28 @@ static bool spawn_starter(unit_world_t* w, const map_t* m, unit_kind_t kind,
             }
         }
     }
-    (void)idx;
     return false;
+}
+
+static void connect_road_spur(map_t* m, int x0, int y0, int x1, int y1) {
+    int dx = abs(x1 - x0), dy = abs(y1 - y0);
+    int sx = (x0 < x1) ? 1 : -1, sy = (y0 < y1) ? 1 : -1;
+    int err = dx - dy;
+    int x = x0, y = y0;
+    for (int steps = 0; steps < 256; steps++) {
+        if (map_in_bounds(m, x, y)) {
+            int idx = y * m->w + x;
+            if (m->bldg_at[idx] < 0 && m->terrain[idx] != TERRAIN_WATER && m->terrain[idx] != TERRAIN_DEPOT) {
+                m->terrain[idx] = (uint8_t)TERRAIN_ROAD;
+                m->prop_kind[idx] = (uint8_t)PROP_NONE;
+                m->prop_hp[idx] = 0u;
+            }
+        }
+        if (x == x1 && y == y1) break;
+        int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x += sx; }
+        if (e2 < dx)  { err += dx; y += sy; }
+    }
 }
 
 static void sort_veterans(veteran_entry_t* arr, int n) {
@@ -621,7 +862,8 @@ void campaign_start_mission(campaign_t* c, int mission_idx, map_t* m,
     const campaign_mission_t* ms = campaign_get_mission(mission_idx);
     if (!ms) return;
 
-    map_generate_demo(m, ms->map_w, ms->map_h, ms->seed);
+    campaign_map_layout_t lay;
+    map_generate_campaign(m, mission_idx, ms->map_w, ms->map_h, ms->seed, &lay);
     astar_ctx_init(astar);
     path_queue_init(q);
     units_init(w);
@@ -635,48 +877,94 @@ void campaign_start_mission(campaign_t* c, int mission_idx, map_t* m,
     m->freeze_level = (ms->temp_c <= -8.0f) ? 1.0f : ((ms->temp_c <= -4.0f) ? 0.70f : 0.0f);
     m->generation++;
 
-    int west_dx = (ms->map_w >= 32) ? 16 : ms->map_w / 4;
-    int east_dx = (ms->map_w >= 32) ? (ms->map_w - 17) : (3 * ms->map_w) / 4;
-    int mid_y = ms->map_h / 2;
+    int phq   = place_facility_near(m, lay.hq_tx[0],   lay.hq_ty[0],   BLDG_HQ,           0u, ms->player_hq_hp);
+    int pbrk  = place_facility_near(m, lay.brk_tx[0],  lay.brk_ty[0],  BLDG_BARRACKS,     0u, 550.0f);
+    int ptfac = place_facility_near(m, lay.tfac_tx[0], lay.tfac_ty[0], BLDG_TANK_FACTORY, 0u, 750.0f);
 
-    int phq = place_hq_near(m, west_dx - 3, mid_y - 1, 0u, ms->player_hq_hp);
-    int ehq = place_hq_near(m, east_dx + 2, mid_y - 1, 1u, ms->enemy_hq_hp);
+    int ehq   = place_facility_near(m, lay.hq_tx[1],   lay.hq_ty[1],   BLDG_HQ,           1u, ms->enemy_hq_hp);
+    int ebrk  = place_facility_near(m, lay.brk_tx[1],  lay.brk_ty[1],  BLDG_BARRACKS,     1u, 550.0f);
+    int etfac = place_facility_near(m, lay.tfac_tx[1], lay.tfac_ty[1], BLDG_TANK_FACTORY, 1u, 750.0f);
+
+    // Connect Barracks & Tank Factory gates to HQ pad with clean road spurs
+    if (phq >= 0 && pbrk >= 0) {
+        connect_road_spur(m, m->buildings[pbrk].tx + 1, m->buildings[pbrk].ty + 1,
+                          m->buildings[phq].tx + 1, m->buildings[phq].ty + 1);
+    }
+    if (phq >= 0 && ptfac >= 0) {
+        connect_road_spur(m, m->buildings[ptfac].tx + 1, m->buildings[ptfac].ty + 1,
+                          m->buildings[phq].tx + 1, m->buildings[phq].ty + 1);
+    }
+    if (ehq >= 0 && ebrk >= 0) {
+        connect_road_spur(m, m->buildings[ebrk].tx + 1, m->buildings[ebrk].ty + 1,
+                          m->buildings[ehq].tx + 1, m->buildings[ehq].ty + 1);
+    }
+    if (ehq >= 0 && etfac >= 0) {
+        connect_road_spur(m, m->buildings[etfac].tx + 1, m->buildings[etfac].ty + 1,
+                          m->buildings[ehq].tx + 1, m->buildings[ehq].ty + 1);
+    }
 
     for (int f = 0; f < CAMPAIGN_MAX_FACTIONS; f++) {
         faction_econ_t* e = &c->econ[f];
         memset(e, 0, sizeof(*e));
         e->hq_bldg_id = -1;
+        e->barracks_bldg_id = -1;
+        e->tank_factory_bldg_id = -1;
         e->income_mult = 1.0f;
     }
 
     c->econ[0].hq_bldg_id = (int8_t)phq;
+    c->econ[0].barracks_bldg_id = (int8_t)pbrk;
+    c->econ[0].tank_factory_bldg_id = (int8_t)ptfac;
+    c->econ[0].prod_split = true;
     c->econ[0].req = ms->start_req;
     c->econ[0].pop_cap = ms->player_pop_cap;
     c->econ[0].income_mult = 1.0f;
-    campaign_hq_set_rally(c, m, 0u, ms->map_w / 2 - 8, mid_y);
+    campaign_hq_set_rally(c, m, 0u, lay.rally_tx[0], lay.rally_ty[0]);
 
     c->econ[1].hq_bldg_id = (int8_t)ehq;
-    c->econ[1].req = 120.0f;
+    c->econ[1].barracks_bldg_id = (int8_t)ebrk;
+    c->econ[1].tank_factory_bldg_id = (int8_t)etfac;
+    c->econ[1].prod_split = true;
+    c->econ[1].req = 260.0f + (float)mission_idx * 80.0f;
     c->econ[1].pop_cap = ms->ai_pop_cap;
     c->econ[1].income_mult = ms->ai_income_mult;
-    c->econ[1].ai_buy_timer = 3.5f;
-    campaign_hq_set_rally(c, m, 1u, ms->map_w / 2 + 8, mid_y);
+    c->econ[1].ai_buy_timer = 2.5f;
+    campaign_hq_set_rally(c, m, 1u, lay.rally_tx[1], lay.rally_ty[1]);
 
-    // Two contested neutral warehouses near the north/south bridge approaches
-    (void)place_near(m, ms->map_w / 2 - 3, (int)(ms->map_h * 0.22f) + 4,
-                     BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0.0f);
-    (void)place_near(m, ms->map_w / 2 + 1, (int)(ms->map_h * 0.78f) - 4,
-                     BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0.0f);
+    // Contested neutral warehouses on OP.01 bridge approaches (OP.02..05 place their own)
+    if (mission_idx == 0) {
+        (void)place_near(m, ms->map_w / 2 - 3, (int)(ms->map_h * 0.22f) + 4,
+                         BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0.0f);
+        (void)place_near(m, ms->map_w / 2 + 1, (int)(ms->map_h * 0.78f) - 4,
+                         BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0.0f);
+    }
 
-    // Mission-scaled defensive bunkers around the enemy HQ (never on its immediate perimeter)
-    int bunkers = 1 + mission_idx * 2;
+    // Mission-scaled defensive bunkers around enemy base perimeter (radius 9..11 so gates stay clear)
+    int bunkers = (lay.extra_enemy_bunkers > 0) ? lay.extra_enemy_bunkers : (2 + mission_idx * 2);
+    int ehq_cx = (ehq >= 0) ? (int)m->buildings[ehq].tx + 1 : lay.hq_tx[1];
+    int ehq_cy = (ehq >= 0) ? (int)m->buildings[ehq].ty + 1 : lay.hq_ty[1];
     for (int b = 0; b < bunkers; b++) {
-        int ang = (b * 360) / (bunkers > 0 ? bunkers : 1) + 20;
-        float rad = 5.0f + (float)(b % 2) * 1.5f;
-        int bx = east_dx + 1 + (int)lroundf(cosf((float)ang * (CAMP_PI_F / 180.0f)) * rad);
-        int by = mid_y + (int)lroundf(sinf((float)ang * (CAMP_PI_F / 180.0f)) * rad);
+        int ang = (b * 360) / (bunkers > 0 ? bunkers : 1) + 25;
+        float rad = 9.0f + (float)(b % 2) * 2.0f;
+        int bx = ehq_cx + (int)lroundf(cosf((float)ang * (CAMP_PI_F / 180.0f)) * rad);
+        int by = ehq_cy + (int)lroundf(sinf((float)ang * (CAMP_PI_F / 180.0f)) * rad);
         (void)place_near(m, bx, by, BLDG_BUNKER, 1u, 0.0f);
     }
+
+    // Divisional staging anchor coordinates (HQ, Barracks for infantry, Tank Factory for vehicles)
+    float phq_x = (phq >= 0) ? (float)m->buildings[phq].tx + 1.0f : (float)lay.hq_tx[0];
+    float phq_y = (phq >= 0) ? (float)m->buildings[phq].ty + 1.0f : (float)lay.hq_ty[0];
+    float pbrk_x = (pbrk >= 0) ? (float)m->buildings[pbrk].tx + 1.0f : phq_x;
+    float pbrk_y = (pbrk >= 0) ? (float)m->buildings[pbrk].ty + 1.0f : phq_y;
+    float ptf_x  = (ptfac >= 0) ? (float)m->buildings[ptfac].tx + 1.0f : phq_x;
+    float ptf_y  = (ptfac >= 0) ? (float)m->buildings[ptfac].ty + 1.0f : phq_y;
+
+    float ehq_x = (ehq >= 0) ? (float)m->buildings[ehq].tx + 1.0f : (float)lay.hq_tx[1];
+    float ehq_y = (ehq >= 0) ? (float)m->buildings[ehq].ty + 1.0f : (float)lay.hq_ty[1];
+    float ebrk_x = (ebrk >= 0) ? (float)m->buildings[ebrk].tx + 1.0f : ehq_x;
+    float ebrk_y = (ebrk >= 0) ? (float)m->buildings[ebrk].ty + 1.0f : ehq_y;
+    float etf_x  = (etfac >= 0) ? (float)m->buildings[etfac].tx + 1.0f : ehq_x;
+    float etf_y  = (etfac >= 0) ? (float)m->buildings[etfac].ty + 1.0f : ehq_y;
 
     // Deploy up to pop_cap - 8 top veterans; stash overflow intact in reserve
     c->reserve_count = 0;
@@ -692,10 +980,11 @@ void campaign_start_mission(campaign_t* c, int mission_idx, map_t* m,
     for (int i = 0; i < c->roster_count; i++) {
         if (i < deploy_n) {
             const veteran_entry_t* v = &sorted[i];
-            float cx = (float)(west_dx - 6 - (i % 3));
-            float cy = (float)(mid_y - 10 + ((i / 3) % 20));
+            unit_kind_t vk = (unit_kind_t)v->kind;
+            float cx = unit_is_air(vk) ? phq_x : (unit_is_vehicle(vk) ? ptf_x : pbrk_x);
+            float cy = unit_is_air(vk) ? phq_y : (unit_is_vehicle(vk) ? ptf_y : pbrk_y);
             int slot = -1;
-            if (spawn_starter(w, m, (unit_kind_t)v->kind, 0u, cx, cy, i, &slot)) {
+            if (spawn_starter(w, m, vk, 0u, cx, cy, i, &slot)) {
                 unit_t* su = &w->units[slot];
                 su->xp = v->xp;
                 su->frags = v->frags;
@@ -708,25 +997,38 @@ void campaign_start_mission(campaign_t* c, int mission_idx, map_t* m,
     }
     free(sorted);
 
-    static const unit_kind_t k_recruit_mix[12] = {
+    static const unit_kind_t k_recruit_mix[14] = {
         UNIT_SOLDIER, UNIT_TANK, UNIT_MG, UNIT_SOLDIER, UNIT_AT, UNIT_SUPPLY,
-        UNIT_GRENADIER, UNIT_LIGHT_TANK, UNIT_ARTILLERY, UNIT_SNIPER, UNIT_MEDIC, UNIT_SCOUT
+        UNIT_GRENADIER, UNIT_LIGHT_TANK, UNIT_ARTILLERY, UNIT_SNIPER, UNIT_MEDIC,
+        UNIT_SCOUT, UNIT_SOLDIER, UNIT_HEAVY_TANK
     };
     int want_blue = ms->player_start_units - c->deployed_veterans;
     for (int i = 0; i < want_blue; i++) {
-        float cx = (float)(west_dx - 5 - (i % 4));
-        float cy = (float)(mid_y - 10 + ((i / 4) % 20));
-        (void)spawn_starter(w, m, k_recruit_mix[i % 12], 0u, cx, cy, i, NULL);
+        unit_kind_t bk = k_recruit_mix[i % 14];
+        if (bk == UNIT_HEAVY_TANK && mission_idx < 2) bk = UNIT_TANK;
+        float cx = unit_is_vehicle(bk) ? ptf_x : pbrk_x;
+        float cy = unit_is_vehicle(bk) ? ptf_y : pbrk_y;
+        (void)spawn_starter(w, m, bk, 0u, cx, cy, i, NULL);
     }
 
-    static const unit_kind_t k_red_mix[10] = {
-        UNIT_SOLDIER, UNIT_MG, UNIT_TANK, UNIT_SOLDIER, UNIT_AT,
-        UNIT_GRENADIER, UNIT_LIGHT_TANK, UNIT_ARTILLERY, UNIT_SUPPLY, UNIT_SNIPER
+    static const unit_kind_t k_red_mix[12] = {
+        UNIT_SOLDIER, UNIT_MG, UNIT_TANK, UNIT_SOLDIER, UNIT_AT, UNIT_GRENADIER,
+        UNIT_LIGHT_TANK, UNIT_ARTILLERY, UNIT_SUPPLY, UNIT_SNIPER, UNIT_MEDIC, UNIT_HEAVY_TANK
     };
+    int fwd_n = lay.forward_enemy_units;
+    if (fwd_n > ms->enemy_start_units / 2) fwd_n = ms->enemy_start_units / 2;
     for (int i = 0; i < ms->enemy_start_units; i++) {
-        float cx = (float)(east_dx + 1 + (i % 4));
-        float cy = (float)(mid_y - 10 + ((i / 4) % 20));
-        (void)spawn_starter(w, m, k_red_mix[i % 10], 1u, cx, cy, i, NULL);
+        unit_kind_t rk = k_red_mix[i % 12];
+        if (rk == UNIT_HEAVY_TANK && mission_idx < 2) rk = UNIT_TANK;
+        bool is_fwd = (i < fwd_n && lay.forward_tx > 0 && lay.forward_ty > 0);
+        float cx = is_fwd ? (float)lay.forward_tx : (unit_is_vehicle(rk) ? etf_x : ebrk_x);
+        float cy = is_fwd ? (float)lay.forward_ty : (unit_is_vehicle(rk) ? etf_y : ebrk_y);
+        int slot = -1;
+        if (spawn_starter(w, m, rk, 1u, cx, cy, i, &slot) && is_fwd && slot >= 0) {
+            w->units[slot].has_post = true;
+            w->units[slot].post_x = w->units[slot].x;
+            w->units[slot].post_y = w->units[slot].y;
+        }
     }
 
     c->active_mission = mission_idx;

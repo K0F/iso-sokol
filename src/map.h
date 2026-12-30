@@ -149,8 +149,19 @@ float map_tile_supply_mult(const map_t* m, int tx, int ty, bool is_vehicle);
 float map_tile_cover_dmg(const map_t* m, int tx, int ty, bool is_vehicle, bool is_indirect);
 float map_tile_cover_supp(const map_t* m, int tx, int ty, bool is_vehicle);
 
+typedef struct {
+    int16_t hq_tx[2], hq_ty[2];
+    int16_t brk_tx[2], brk_ty[2];
+    int16_t tfac_tx[2], tfac_ty[2];
+    int16_t rally_tx[2], rally_ty[2];
+    int16_t forward_tx, forward_ty;
+    int     forward_enemy_units;
+    int     extra_enemy_bunkers;
+} campaign_map_layout_t;
+
 void map_init(map_t* m, int w, int h, terrain_t fill);
 void map_generate_demo(map_t* m, int w, int h, uint32_t seed);
+void map_generate_campaign(map_t* m, int mission_idx, int w, int h, uint32_t seed, campaign_map_layout_t* out_layout);
 
 bool map_in_bounds(const map_t* m, int tx, int ty);
 terrain_t map_get_terrain(const map_t* m, int tx, int ty);

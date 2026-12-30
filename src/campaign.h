@@ -12,10 +12,23 @@
 #define ISO_SOKOL_VERSION "v0.5.0"
 
 #define CAMPAIGN_MAX_FACTIONS 4
-#define HQ_QUEUE_MAX 5
+#define HQ_QUEUE_MAX 6
 #define CAMPAIGN_MISSION_COUNT 5
-#define CAMPAIGN_MAX_ROSTER 128
+#define CAMPAIGN_MAX_ROSTER 256
 #define CAMP_PRODUCE_COUNT 12
+
+enum {
+    PROD_BRANCH_HQ = 0,
+    PROD_BRANCH_BARRACKS = 1,
+    PROD_BRANCH_TANK_FACTORY = 2
+};
+
+typedef struct {
+    uint8_t items[HQ_QUEUE_MAX];
+    int count;
+    float timer;
+    float total;
+} prod_queue_t;
 
 typedef enum {
     SCREEN_MAIN_MENU = 0,
@@ -75,11 +88,18 @@ typedef struct {
     float req;
     float req_rate;
     int8_t hq_bldg_id;
+    int8_t barracks_bldg_id;
+    int8_t tank_factory_bldg_id;
+    bool prod_split;
     int16_t rally_tx, rally_ty;
     uint8_t queue[HQ_QUEUE_MAX];
     int queue_count;
     float build_timer;
     float build_total;
+    prod_queue_t barracks_q;
+    prod_queue_t tank_q;
+    uint8_t cancel_history[HQ_QUEUE_MAX * 3];
+    int cancel_history_count;
     int pop_cap;
     float income_mult;
     float ai_buy_timer;
@@ -144,6 +164,9 @@ unit_kind_t campaign_produce_kind(int slot);
 const char* campaign_produce_label(int slot);
 const char* campaign_kind_label(unit_kind_t k);
 
+int campaign_unit_branch(unit_kind_t k);
+int campaign_total_queued(const faction_econ_t* e);
+bool campaign_branch_alive(const campaign_t* c, const map_t* m, uint8_t faction, int branch);
 bool campaign_hq_enqueue(campaign_t* c, const map_t* m, const unit_world_t* w, uint8_t faction, unit_kind_t kind);
 bool campaign_hq_cancel_last(campaign_t* c, uint8_t faction);
 void campaign_hq_set_rally(campaign_t* c, const map_t* m, uint8_t faction, int tx, int ty);

@@ -4564,34 +4564,74 @@ static void test_campaign_5_missions_victory_defeat_and_veteran_carryover(void) 
     campaign_t* c = calloc(1, sizeof(campaign_t));
 
     static const int k_dims[CAMPAIGN_MISSION_COUNT][2] = {
-        { 96, 96 }, { 112, 112 }, { 112, 112 }, { 128, 128 }, { 128, 128 }
+        { 128, 128 }, { 144, 144 }, { 144, 144 }, { 160, 160 }, { 160, 160 }
     };
     static const float k_ehp[CAMPAIGN_MISSION_COUNT] = {
-        650.0f, 850.0f, 1000.0f, 1150.0f, 1350.0f
+        1000.0f, 1250.0f, 1500.0f, 1750.0f, 2100.0f
     };
     for (int i = 0; i < CAMPAIGN_MISSION_COUNT; i++) {
+        const campaign_mission_t* ms = campaign_get_mission(i);
         campaign_new(c);
         campaign_start_mission(c, i, m, w, astar, q);
         ASSERT_EQ_INT(m->w, k_dims[i][0]);
         ASSERT_EQ_INT(m->h, k_dims[i][1]);
-        ASSERT_TRUE(c->econ[0].hq_bldg_id >= 0);
-        ASSERT_TRUE(c->econ[1].hq_bldg_id >= 0);
+        ASSERT_TRUE(m->building_count <= MAP_MAX_BUILDINGS);
+        ASSERT_TRUE(c->econ[0].hq_bldg_id >= 0 && c->econ[1].hq_bldg_id >= 0);
+        ASSERT_TRUE(c->econ[0].barracks_bldg_id >= 0 && c->econ[1].barracks_bldg_id >= 0);
+        ASSERT_TRUE(c->econ[0].tank_factory_bldg_id >= 0 && c->econ[1].tank_factory_bldg_id >= 0);
         ASSERT_EQ_INT(m->buildings[c->econ[0].hq_bldg_id].kind, BLDG_HQ);
         ASSERT_EQ_INT(m->buildings[c->econ[1].hq_bldg_id].kind, BLDG_HQ);
+        ASSERT_EQ_INT(m->buildings[c->econ[0].barracks_bldg_id].kind, BLDG_BARRACKS);
+        ASSERT_EQ_INT(m->buildings[c->econ[1].barracks_bldg_id].kind, BLDG_BARRACKS);
+        ASSERT_EQ_INT(m->buildings[c->econ[0].tank_factory_bldg_id].kind, BLDG_TANK_FACTORY);
+        ASSERT_EQ_INT(m->buildings[c->econ[1].tank_factory_bldg_id].kind, BLDG_TANK_FACTORY);
         ASSERT_NEAR(m->buildings[c->econ[1].hq_bldg_id].hp_max, k_ehp[i], 0.01);
-        int neu_wh = 0;
-        for (int b = 0; b < m->building_count; b++) {
-            if (m->buildings[b].active && m->buildings[b].kind == BLDG_WAREHOUSE &&
-                m->buildings[b].faction == DEPOT_FACTION_NEUTRAL) neu_wh++;
+        ASSERT_EQ_INT(campaign_count_faction_units(w, 0u), ms->player_start_units);
+        ASSERT_EQ_INT(campaign_count_faction_units(w, 1u), ms->enemy_start_units);
+
+        int water_tiles = 0, mud_tiles = 0, forest_tiles = 0, urban_bldgs = 0;
+        int urban_props = 0, island_bldgs = 0;
+        uint8_t max_h = 0u;
+        for (int k = 0; k < m->w * m->h; k++) {
+            if (m->terrain[k] == TERRAIN_WATER) water_tiles++;
+            if (m->terrain[k] == TERRAIN_MUD) mud_tiles++;
+            if (m->terrain[k] == TERRAIN_FOREST) forest_tiles++;
+            if (m->height[k] > max_h) max_h = m->height[k];
+            if (m->prop_kind[k] >= PROP_STREETLAMP && m->prop_kind[k] <= PROP_FOUNTAIN) urban_props++;
         }
-        ASSERT_TRUE(neu_wh >= 2);
-        if (i == 2) {
+        for (int b = 0; b < m->building_count; b++) {
+            const building_t* bl = &m->buildings[b];
+            if (!bl->active) continue;
+            if (bl->kind == BLDG_HOUSE || bl->kind == BLDG_CORNER_BLOCK || bl->kind == BLDG_CHURCH) urban_bldgs++;
+            if (abs((int)bl->tx - m->w / 2) <= 18 && abs((int)bl->ty - m->h / 2) <= 14) island_bldgs++;
+        }
+        const building_t* phq = &m->buildings[c->econ[0].hq_bldg_id];
+        const building_t* ehq = &m->buildings[c->econ[1].hq_bldg_id];
+        if (i == 0) {
+            ASSERT_TRUE(water_tiles > 200);
+            ASSERT_TRUE(urban_bldgs >= 20);
+        } else if (i == 1) {
+            ASSERT_EQ_INT(water_tiles, 0);
+            ASSERT_TRUE(mud_tiles > 300 && forest_tiles > 600);
+            ASSERT_TRUE(phq->tx < m->w / 3 && phq->ty > (2 * m->h) / 3);
+            ASSERT_TRUE(ehq->tx > (2 * m->w) / 3 && ehq->ty < m->h / 3);
+        } else if (i == 2) {
             ASSERT_NEAR(m->freeze_level, 1.0f, 0.01);
             ASSERT_NEAR(m->temperature_c, -12.0f, 0.01);
-        }
-        if (i == 4) {
+            ASSERT_TRUE(water_tiles > 1200 && island_bldgs >= 3);
+            ASSERT_TRUE(phq->ty > (2 * m->h) / 3 && ehq->ty < m->h / 3);
+        } else if (i == 3) {
+            ASSERT_EQ_INT(water_tiles, 0);
+            ASSERT_TRUE(max_h >= 6u);
+            ASSERT_TRUE(map_get_height(m, ehq->tx, ehq->ty) >= 4u);
+        } else if (i == 4) {
             ASSERT_NEAR(m->freeze_level, 0.70f, 0.01);
             ASSERT_NEAR(m->temperature_c, -6.0f, 0.01);
+            ASSERT_TRUE(urban_bldgs >= 28 && urban_props >= 16);
+            for (int t = 0; t < 60; t++) {
+                units_tick(w, m, astar, q, UNIT_FIXED_DT);
+                campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+            }
         }
     }
 
@@ -4660,21 +4700,21 @@ static void test_campaign_save_load_reserve_and_replay_protection(void) {
     campaign_t* loaded = calloc(1, sizeof(campaign_t));
 
     campaign_new(c);
-    c->roster_count = 60;
-    for (int i = 0; i < 60; i++) {
+    c->roster_count = 132;
+    for (int i = 0; i < 132; i++) {
         c->roster[i].kind = (uint8_t)(i % UNIT_KIND_COUNT);
         c->roster[i].xp = (uint16_t)(100 + i * 10);
         c->roster[i].frags = (uint16_t)(i / 5);
         c->roster[i].rank = unit_rank_from_xp(c->roster[i].xp);
     }
     campaign_start_mission(c, 0, m, w, astar, q);
-    ASSERT_EQ_INT(c->deployed_veterans, 40);
+    ASSERT_EQ_INT(c->deployed_veterans, 112);
     ASSERT_EQ_INT(c->reserve_count, 20);
     map_damage_building(m, c->econ[1].hq_bldg_id, 9999.0f);
     campaign_on_victory(c, w, NULL);
-    ASSERT_EQ_INT(c->roster_count, 60);
-    ASSERT_EQ_INT(c->roster[0].xp, 690);
-    ASSERT_EQ_INT(c->roster[59].xp, 100); /* all 20 reserve veterans survived */
+    ASSERT_EQ_INT(c->roster_count, 132);
+    ASSERT_EQ_INT(c->roster[0].xp, 1410);
+    ASSERT_EQ_INT(c->roster[131].xp, 100); /* all 20 reserve veterans survived */
 
     // Replaying an earlier mission must not regress frontier progress or roster
     c->unlocked_mission = 3;
@@ -5634,6 +5674,128 @@ static void test_barracks_tank_factory_buildings_props_and_repair(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_barracks_tank_factory_parallel_production_and_lockout(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    campaign_t* c = calloc(1, sizeof(campaign_t));
+
+    // 1. Parallel 3-queue build (1.25x speed), distinct spawn gates & cross-queue LIFO cancel
+    ASSERT_EQ_INT(HQ_QUEUE_MAX, 6);
+    ASSERT_EQ_INT(CAMPAIGN_MAX_ROSTER, 256);
+    ASSERT_EQ_INT(campaign_unit_branch(UNIT_SOLDIER), PROD_BRANCH_BARRACKS);
+    ASSERT_EQ_INT(campaign_unit_branch(UNIT_MEDIC), PROD_BRANCH_BARRACKS);
+    ASSERT_EQ_INT(campaign_unit_branch(UNIT_TANK), PROD_BRANCH_TANK_FACTORY);
+    ASSERT_EQ_INT(campaign_unit_branch(UNIT_SUPPLY), PROD_BRANCH_TANK_FACTORY);
+    ASSERT_EQ_INT(campaign_unit_branch(UNIT_DRONE), PROD_BRANCH_HQ);
+
+    map_init(m, 40, 40, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    campaign_init(c);
+    int hq   = map_place_hq(m, 6, 16, 0u, 900.0f);
+    int brk  = map_place_facility(m, 6, 6, BLDG_BARRACKS, 0u, 550.0f);
+    int tfac = map_place_facility(m, 6, 26, BLDG_TANK_FACTORY, 0u, 750.0f);
+    int ehq  = map_place_hq(m, 32, 16, 1u, 900.0f);
+    ASSERT_TRUE(hq >= 0 && brk >= 0 && tfac >= 0 && ehq >= 0);
+
+    c->econ[0].hq_bldg_id = (int8_t)hq;
+    c->econ[0].barracks_bldg_id = (int8_t)brk;
+    c->econ[0].tank_factory_bldg_id = (int8_t)tfac;
+    c->econ[0].prod_split = true;
+    c->econ[0].req = 1000.0f;
+    c->econ[0].pop_cap = 40;
+    c->econ[0].income_mult = 0.0f;
+    c->econ[1].hq_bldg_id = (int8_t)ehq;
+    campaign_hq_set_rally(c, m, 0u, 22, 16);
+
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_SOLDIER));
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_TANK));
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_DRONE));
+    ASSERT_EQ_INT(campaign_total_queued(&c->econ[0]), 3);
+    ASSERT_EQ_INT(c->econ[0].barracks_q.count, 1);
+    ASSERT_EQ_INT(c->econ[0].tank_q.count, 1);
+    ASSERT_EQ_INT(c->econ[0].queue_count, 1);
+
+    // LIFO cancel pops MG from barracks_q without disturbing tank_q or HQ queue
+    float req_before_mg = c->econ[0].req;
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_MG));
+    ASSERT_EQ_INT(c->econ[0].barracks_q.count, 2);
+    ASSERT_TRUE(campaign_hq_cancel_last(c, 0u));
+    ASSERT_NEAR(c->econ[0].req, req_before_mg, 0.01);
+    ASSERT_EQ_INT(c->econ[0].barracks_q.count, 1);
+    ASSERT_EQ_INT(c->econ[0].tank_q.count, 1);
+    ASSERT_EQ_INT(c->econ[0].queue_count, 1);
+
+    // Tick 8.0 s (only tick campaign_tick without moving units so spawn coords stay near gates!)
+    for (int t = 0; t < 480; t++) campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(campaign_total_queued(&c->econ[0]), 0);
+    ASSERT_EQ_INT(campaign_count_faction_units(w, 0u), 3);
+    int s_id = -1, t_id = -1, d_id = -1;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (!w->units[i].active || w->units[i].faction != 0u) continue;
+        if (w->units[i].kind == UNIT_SOLDIER) s_id = i;
+        if (w->units[i].kind == UNIT_TANK)    t_id = i;
+        if (w->units[i].kind == UNIT_DRONE)   d_id = i;
+    }
+    ASSERT_TRUE(s_id >= 0 && t_id >= 0 && d_id >= 0);
+    ASSERT_TRUE(fabsf(w->units[s_id].y - 7.0f) <= 2.5f);  /* exited Barracks at y=6..7 */
+    ASSERT_TRUE(fabsf(w->units[d_id].y - 17.0f) <= 2.5f); /* exited HQ at y=16..17 */
+    ASSERT_TRUE(fabsf(w->units[t_id].y - 27.0f) <= 2.5f); /* exited Tank Factory at y=26..27 */
+
+    // 2. Passive income: HQ (+8) + Barracks (+2) + Tank Factory (+4) = 14 REQ/s
+    c->econ[0].income_mult = 1.0f;
+    campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    ASSERT_NEAR(c->econ[0].req_rate, 14.0f, 0.05);
+    c->econ[0].income_mult = 0.0f;
+
+    // 3. SHELL stage 2 slows Barracks to 0.60x (3.0 / 0.60 = 5.0 s)
+    m->buildings[brk].hp = 100.0f;
+    ASSERT_EQ_INT(building_damage_stage(&m->buildings[brk]), 2);
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_SOLDIER));
+    for (int t = 0; t < 192; t++) campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT); /* 3.2 s */
+    ASSERT_EQ_INT(c->econ[0].barracks_q.count, 1); /* still building at 0.60x */
+    for (int t = 0; t < 150; t++) campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT); /* +2.5 s -> 5.7 s */
+    ASSERT_EQ_INT(c->econ[0].barracks_q.count, 0);
+
+    // 4. Collapsing Barracks clears its queue, prunes cancel_history, locks infantry, leaves Tank Factory intact
+    c->econ[0].req = 1000.0f;
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_TANK));    /* history: [TFAC] */
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_SOLDIER)); /* history: [TFAC, BRK] */
+    map_damage_building(m, brk, 9999.0f);
+    campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(c->econ[0].barracks_q.count, 0);
+    ASSERT_TRUE(!campaign_branch_alive(c, m, 0u, PROD_BRANCH_BARRACKS));
+    ASSERT_TRUE(campaign_branch_alive(c, m, 0u, PROD_BRANCH_TANK_FACTORY));
+    ASSERT_TRUE(!campaign_hq_enqueue(c, m, w, 0u, UNIT_SOLDIER)); /* locked! */
+    ASSERT_EQ_INT(campaign_check_outcome(c, m), CAMP_OUTCOME_NONE); /* HQ still alive */
+    float req_before_cancel = c->econ[0].req;
+    ASSERT_TRUE(campaign_hq_cancel_last(c, 0u)); /* cancels surviving TANK cleanly, no ghost BRK refund */
+    ASSERT_EQ_INT(c->econ[0].tank_q.count, 0);
+    ASSERT_NEAR(c->econ[0].req, req_before_cancel + 220.0f, 0.01);
+    ASSERT_TRUE(!campaign_hq_cancel_last(c, 0u)); /* nothing left */
+
+    // 5. Legacy memset(c, 0) standalone HQ-only caller (prod_split == false) still builds all classes via HQ
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    memset(c, 0, sizeof(*c));
+    int leg_hq = map_place_hq(m, 6, 10, 0u, 900.0f);
+    ASSERT_EQ_INT(leg_hq, 0); /* buildings[0] is HQ, matching zeroed barracks_bldg_id == 0 */
+    c->econ[0].hq_bldg_id = 0;
+    c->econ[1].hq_bldg_id = -1;
+    c->econ[0].req = 500.0f;
+    c->econ[0].pop_cap = 20;
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_SOLDIER));
+    ASSERT_TRUE(campaign_hq_enqueue(c, m, w, 0u, UNIT_TANK));
+    ASSERT_EQ_INT(c->econ[0].queue_count, 2);
+
+    free(c); free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -5790,6 +5952,7 @@ int main(void) {
     RUN_TEST(test_retreat_unreachable_fallback_and_frontline_safety);
     RUN_TEST(test_fix_retreat_review_findings);
     RUN_TEST(test_barracks_tank_factory_buildings_props_and_repair);
+    RUN_TEST(test_barracks_tank_factory_parallel_production_and_lockout);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

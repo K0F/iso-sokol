@@ -4606,8 +4606,11 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     const unit_t* ru = &w->units[id];
                     if (!ru->active || ru->state != UNIT_STATE_IDLE || ru->path_pending || ru->retreating) continue;
                     if (ru->kind != UNIT_DRONE && ru->kind != UNIT_SCOUT) continue;
-                    int gx = m->w / 2 + 2;
-                    int gy = 12 + (int)(lcg_next(&w->fx_rng) % (uint32_t)(m->h > 24 ? m->h - 24 : 1));
+                    int qx = m->w / 4, qy = m->h / 4;
+                    int sx_span = (m->w > 2 * qx) ? (m->w - 2 * qx) : 1;
+                    int sy_span = (m->h > 2 * qy) ? (m->h - 2 * qy) : 1;
+                    int gx = qx + (int)(lcg_next(&w->fx_rng) % (uint32_t)sx_span);
+                    int gy = qy + (int)(lcg_next(&w->fx_rng) % (uint32_t)sy_span);
                     int px = gx, py = gy;
                     if (astar_find_nearest_passable(m, gx, gy, 10, &px, &py)) {
                         uint16_t sid = (uint16_t)id;
@@ -4642,8 +4645,9 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     float tx_f = (best_vis_blue >= 0) ? w->units[best_vis_blue].x : w->ai_contact_x;
                     float ty_f = (best_vis_blue >= 0) ? w->units[best_vis_blue].y : w->ai_contact_y;
                     int want = (idle_n <= 2) ? idle_n : (idle_n * 65) / 100;
-                    if (want > 16) want = 16;
-                    uint16_t wave_ids[16];
+                    int wave_cap = (idle_n > 24) ? 28 : 16;
+                    if (want > wave_cap) want = wave_cap;
+                    uint16_t wave_ids[28];
                     int wave_n = 0;
                     bool used[MAX_UNITS];
                     memset(used, 0, sizeof(used));

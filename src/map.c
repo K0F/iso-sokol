@@ -1534,6 +1534,57 @@ static void try_place_prop(map_t* m, int tx, int ty, map_prop_t p, uint8_t hp) {
     }
 }
 
+static void try_place_urban_prop(map_t* m, int tx, int ty, map_prop_t p, uint8_t hp) {
+    if (!map_in_bounds(m, tx, ty)) return;
+    int idx = ty * m->w + tx;
+    if (m->bldg_at[idx] >= 0 || m->prop_kind[idx] != PROP_NONE) return;
+    terrain_t t = (terrain_t)m->terrain[idx];
+    if (t == TERRAIN_GRASS || t == TERRAIN_MUD || t == TERRAIN_SAND || t == TERRAIN_RUBBLE || t == TERRAIN_ROAD) {
+        m->prop_kind[idx] = (uint8_t)p;
+        m->prop_hp[idx] = hp;
+    }
+}
+
+static void finalize_map_heights_and_lighting(map_t* m) {
+    int w = m->w, h = m->h;
+    int vstride = w + 1;
+    for (int b = 0; b < m->building_count; b++) {
+        const building_t* bl = &m->buildings[b];
+        if (!bl->active) continue;
+        float bh = (float)map_get_height(m, bl->tx, bl->ty);
+        for (int vy = bl->ty; vy <= bl->ty + (int)bl->h; vy++) {
+            for (int vx = bl->tx; vx <= bl->tx + (int)bl->w; vx++) {
+                if (vx >= 0 && vx <= w && vy >= 0 && vy <= h) {
+                    m->vheight[vy * vstride + vx] = bh;
+                }
+            }
+        }
+    }
+    for (int pass = 0; pass < 8; pass++) {
+        for (int y = 1; y < h - 1; y++) {
+            for (int x = 1; x < w - 1; x++) {
+                int idx = y * w + x;
+                terrain_t t = (terrain_t)m->terrain[idx];
+                if (t != TERRAIN_ROAD && t != TERRAIN_DEPOT) continue;
+                uint8_t min_nb = m->height[idx];
+                const int nbs[4] = { idx - 1, idx + 1, idx - w, idx + w };
+                for (int k = 0; k < 4; k++) {
+                    terrain_t nt = (terrain_t)m->terrain[nbs[k]];
+                    if ((nt == TERRAIN_ROAD || nt == TERRAIN_DEPOT) && m->height[nbs[k]] < min_nb) {
+                        min_nb = m->height[nbs[k]];
+                    }
+                }
+                if (m->height[idx] > (uint8_t)(min_nb + 1u)) {
+                    m->height[idx] = (uint8_t)(min_nb + 1u);
+                    map_sync_vertices_around_tile(m, x, y);
+                }
+            }
+        }
+    }
+    m->generation = 1u;
+    map_recompute_shadows(m);
+}
+
 void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
     map_init(m, w, h, TERRAIN_GRASS);
     uint32_t rng = seed ? seed : 42u;
@@ -2078,43 +2129,706 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
             }
         }
 
+        // Expanded multi-block Vinohrady city quarters, plazas & street furniture on maps >= 96x96
+        if (w >= 96 && h >= 96) {
+            static const int k_vino_ext[14][4] = {
+                { -13, -7, BLDG_CORNER_BLOCK, 1 }, { -11, -7, BLDG_HOUSE, 3 }, { -7, -7, BLDG_HOUSE, 0 },
+                { -13,  7, BLDG_HOUSE, 3 },        { -11,  7, BLDG_HOUSE, 1 }, { -7,  7, BLDG_CORNER_BLOCK, 0 },
+                {   7, -7, BLDG_CORNER_BLOCK, 0 }, {  11, -7, BLDG_HOUSE, 3 }, { 13, -7, BLDG_HOUSE, 2 },
+                {   7,  7, BLDG_HOUSE, 3 },        {  11,  7, BLDG_HOUSE, 0 }, { 13,  7, BLDG_CORNER_BLOCK, 1 },
+                { -13, -4, BLDG_HOUSE, 3 },        {  13,  4, BLDG_HOUSE, 3 }
+            };
+            for (int i = 0; i < 14; i++) {
+                int bx = mid_rx + k_vino_ext[i][0];
+                int by = mid_y + k_vino_ext[i][1];
+                if (!map_in_bounds(m, bx, by)) continue;
+                int bidx = by * m->w + bx;
+                if (m->terrain[bidx] == TERRAIN_ROCK || m->terrain[bidx] == TERRAIN_FOREST) {
+                    m->terrain[bidx] = (uint8_t)TERRAIN_GRASS;
+                    m->prop_kind[bidx] = (uint8_t)PROP_NONE;
+                }
+                int bid = map_add_building(m, bx, by, (building_kind_t)k_vino_ext[i][2],
+                                           (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)k_vino_ext[i][3]);
+                if (bid >= 0 && (i == 2 || i == 6)) {
+                    m->buildings[bid].hp = m->buildings[bid].hp_max * 0.28f; /* riverfront Stalingrad shell */
+                }
+            }
+            // Cobble urban side-streets & plazas with fountains, kiosks, streetlamps & barricades
+            paint_road_line(m, mid_rx - 14, mid_y - 5, mid_rx - 6, mid_y - 5, 0);
+            paint_road_line(m, mid_rx - 14, mid_y + 5, mid_rx - 6, mid_y + 5, 0);
+            paint_road_line(m, mid_rx + 6,  mid_y - 5, mid_rx + 14, mid_y - 5, 0);
+            paint_road_line(m, mid_rx + 6,  mid_y + 5, mid_rx + 14, mid_y + 5, 0);
+            try_place_urban_prop(m, mid_rx - 10, mid_y - 6, PROP_FOUNTAIN, 90u);
+            try_place_urban_prop(m, mid_rx + 10, mid_y + 6, PROP_FOUNTAIN, 90u);
+            try_place_urban_prop(m, mid_rx - 12, mid_y - 2, PROP_KIOSK, 55u);
+            try_place_urban_prop(m, mid_rx + 12, mid_y + 2, PROP_KIOSK, 55u);
+            try_place_urban_prop(m, mid_rx - 5,  mid_y - 1, PROP_BARRICADE, 65u);
+            try_place_urban_prop(m, mid_rx + 5,  mid_y + 1, PROP_BARRICADE, 65u);
+            try_place_urban_prop(m, mid_rx - 5,  bridges[0], PROP_BARRICADE, 65u);
+            try_place_urban_prop(m, mid_rx + 5,  bridges[2], PROP_BARRICADE, 65u);
+            for (int sx = mid_rx - 14; sx <= mid_rx + 14; sx += 4) {
+                if (abs(sx - mid_rx) <= 4) continue;
+                try_place_urban_prop(m, sx, mid_y - 2, PROP_STREETLAMP, 20u);
+                try_place_urban_prop(m, sx, mid_y + 2, PROP_STREETLAMP, 20u);
+            }
+        }
+
         // Re-ensure all building vertex rings stay perfectly level and rural tracks step cleanly (|dh| <= 1)
-        int vstride = m->w + 1;
-        for (int b = 0; b < m->building_count; b++) {
-            const building_t* bl = &m->buildings[b];
-            if (!bl->active) continue;
-            float bh = (float)map_get_height(m, bl->tx, bl->ty);
-            for (int vy = bl->ty; vy <= bl->ty + (int)bl->h; vy++) {
-                for (int vx = bl->tx; vx <= bl->tx + (int)bl->w; vx++) {
-                    if (vx >= 0 && vx <= m->w && vy >= 0 && vy <= m->h) {
-                        m->vheight[vy * vstride + vx] = bh;
-                    }
-                }
-            }
-        }
-        for (int pass = 0; pass < 4; pass++) {
-            for (int y = 1; y < h - 1; y++) {
-                for (int x = 1; x < w - 1; x++) {
-                    int idx = y * m->w + x;
-                    terrain_t t = (terrain_t)m->terrain[idx];
-                    if (t != TERRAIN_ROAD && t != TERRAIN_DEPOT) continue;
-                    uint8_t min_nb = m->height[idx];
-                    const int nbs[4] = { idx - 1, idx + 1, idx - m->w, idx + m->w };
-                    for (int k = 0; k < 4; k++) {
-                        terrain_t nt = (terrain_t)m->terrain[nbs[k]];
-                        if ((nt == TERRAIN_ROAD || nt == TERRAIN_DEPOT) && m->height[nbs[k]] < min_nb) {
-                            min_nb = m->height[nbs[k]];
-                        }
-                    }
-                    if (m->height[idx] > (uint8_t)(min_nb + 1u)) {
-                        m->height[idx] = (uint8_t)(min_nb + 1u);
-                        map_sync_vertices_around_tile(m, x, y);
-                    }
-                }
-            }
-        }
+        finalize_map_heights_and_lighting(m);
+        return;
     }
 
     m->generation = 1u;
     map_recompute_shadows(m);
+}
+
+static void scatter_organic_landscape_props(map_t* m, uint32_t* rng) {
+    int w = m->w, h = m->h;
+    int n_bushes = (w * h) / 150;
+    for (int i = 0; i < n_bushes; i++) {
+        int bx = 4 + (int)(xorshift32(rng) % (uint32_t)(w - 8));
+        int by = 4 + (int)(xorshift32(rng) % (uint32_t)(h - 8));
+        try_place_prop(m, bx, by, PROP_BUSH, 20u);
+    }
+    for (int y = 4; y < h - 4; y++) {
+        for (int x = 4; x < w - 4; x++) {
+            int idx = y * w + x;
+            if (m->bldg_at[idx] >= 0 || m->prop_kind[idx] != PROP_NONE) continue;
+            terrain_t t = (terrain_t)m->terrain[idx];
+            if (t != TERRAIN_GRASS && t != TERRAIN_SAND && t != TERRAIN_MUD) continue;
+            uint32_t rv = xorshift32(rng);
+            bool near_forest = (m->terrain[idx - 1] == TERRAIN_FOREST || m->terrain[idx + 1] == TERRAIN_FOREST ||
+                                m->terrain[idx - w] == TERRAIN_FOREST || m->terrain[idx + w] == TERRAIN_FOREST);
+            bool near_rock   = (m->terrain[idx - 1] == TERRAIN_ROCK || m->terrain[idx + 1] == TERRAIN_ROCK ||
+                                m->terrain[idx - w] == TERRAIN_ROCK || m->terrain[idx + w] == TERRAIN_ROCK);
+            if (near_forest && (rv % 19u) == 0u) {
+                try_place_prop(m, x, y, PROP_LOG, 35u);
+            } else if ((near_rock || m->height[idx] >= 4u) && (rv % 35u) == 0u) {
+                try_place_prop(m, x, y, PROP_BOULDER, 0u);
+            } else if (t == TERRAIN_GRASS && (rv % 29u) == 0u) {
+                try_place_prop(m, x, y, PROP_TALL_GRASS, 10u);
+            }
+        }
+    }
+}
+
+static void clear_staging_pad(map_t* m, int cx, int cy, int rad) {
+    for (int dy = -rad; dy <= rad; dy++) {
+        for (int dx = -rad; dx <= rad; dx++) {
+            int nx = cx + dx, ny = cy + dy;
+            if (!map_in_bounds(m, nx, ny)) continue;
+            int idx = ny * m->w + nx;
+            if (m->bldg_at[idx] >= 0) continue;
+            if (m->terrain[idx] != TERRAIN_DEPOT) {
+                m->terrain[idx] = (uint8_t)TERRAIN_ROAD;
+                m->prop_kind[idx] = (uint8_t)PROP_NONE;
+                m->prop_hp[idx] = 0u;
+            }
+        }
+    }
+}
+
+static void smooth_and_quantize_vheight(map_t* m, int passes, const int pins[][3], int pin_cnt) {
+    static float tmp_vh[MAP_MAX_VERTS];
+    int w = m->w, h = m->h;
+    int vw = w + 1, vh = h + 1;
+    for (int pass = 0; pass < passes; pass++) {
+        for (int vy = 0; vy < vh; vy++) {
+            for (int vx = 0; vx < vw; vx++) {
+                int vidx = vy * vw + vx;
+                bool pinned = false;
+                int cx4[4] = { vx - 1, vx, vx, vx - 1 };
+                int cy4[4] = { vy - 1, vy - 1, vy, vy };
+                for (int k = 0; k < 4; k++) {
+                    if (!map_in_bounds(m, cx4[k], cy4[k])) continue;
+                    int tidx = cy4[k] * w + cx4[k];
+                    if (m->terrain[tidx] == TERRAIN_WATER || tile_is_bridge_deck(m, cx4[k], cy4[k])) {
+                        pinned = true;
+                        break;
+                    }
+                }
+                for (int p = 0; p < pin_cnt && !pinned; p++) {
+                    if (abs(vx - pins[p][0]) <= pins[p][2] && abs(vy - pins[p][1]) <= pins[p][2]) {
+                        pinned = true;
+                    }
+                }
+                if (pinned) {
+                    tmp_vh[vidx] = m->vheight[vidx];
+                    continue;
+                }
+                float sum = m->vheight[vidx] * 2.0f;
+                float wsum = 2.0f;
+                if (vx > 0)      { sum += m->vheight[vidx - 1];  wsum += 1.0f; }
+                if (vx + 1 < vw) { sum += m->vheight[vidx + 1];  wsum += 1.0f; }
+                if (vy > 0)      { sum += m->vheight[vidx - vw]; wsum += 1.0f; }
+                if (vy + 1 < vh) { sum += m->vheight[vidx + vw]; wsum += 1.0f; }
+                tmp_vh[vidx] = sum / wsum;
+            }
+        }
+        memcpy(m->vheight, tmp_vh, (size_t)(vw * vh) * sizeof(float));
+    }
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int idx = y * w + x;
+            if (m->terrain[idx] == TERRAIN_WATER) {
+                m->height[idx] = 0u;
+                continue;
+            }
+            float avg = 0.25f * (
+                m->vheight[y * vw + x] + m->vheight[y * vw + (x + 1)] +
+                m->vheight[(y + 1) * vw + (x + 1)] + m->vheight[(y + 1) * vw + x]
+            );
+            int qi = (int)lroundf(avg);
+            if (qi < 1) qi = 1;
+            if (qi > (int)MAP_MAX_HEIGHT) qi = (int)MAP_MAX_HEIGHT;
+            m->height[idx] = (uint8_t)qi;
+        }
+    }
+}
+
+void map_generate_campaign(map_t* m, int mission_idx, int w, int h, uint32_t seed, campaign_map_layout_t* out_layout) {
+    campaign_map_layout_t lay;
+    memset(&lay, 0, sizeof(lay));
+
+    if (mission_idx <= 0) {
+        // OP.01 BRIDGEHEAD (W -> E): enriched Vinohrady urban river crossing
+        map_generate_demo(m, w, h, seed);
+        int west_dx = (w >= 32) ? 16 : w / 4;
+        int east_dx = (w >= 32) ? (w - 17) : (3 * w) / 4;
+        int mid_y = h / 2;
+        lay.hq_tx[0] = (int16_t)(west_dx - 3);   lay.hq_ty[0] = (int16_t)(mid_y - 1);
+        lay.brk_tx[0] = (int16_t)(west_dx - 3);  lay.brk_ty[0] = (int16_t)(mid_y - 8);
+        lay.tfac_tx[0] = (int16_t)(west_dx - 3); lay.tfac_ty[0] = (int16_t)(mid_y + 6);
+        lay.rally_tx[0] = (int16_t)(w / 2 - 14); lay.rally_ty[0] = (int16_t)mid_y;
+
+        lay.hq_tx[1] = (int16_t)(east_dx + 2);   lay.hq_ty[1] = (int16_t)(mid_y - 1);
+        lay.brk_tx[1] = (int16_t)(east_dx + 2);  lay.brk_ty[1] = (int16_t)(mid_y - 8);
+        lay.tfac_tx[1] = (int16_t)(east_dx + 2); lay.tfac_ty[1] = (int16_t)(mid_y + 6);
+        lay.rally_tx[1] = (int16_t)(w / 2 + 14); lay.rally_ty[1] = (int16_t)mid_y;
+
+        lay.forward_tx = (int16_t)(w / 2 + 8);   lay.forward_ty = (int16_t)mid_y;
+        lay.forward_enemy_units = 14;
+        lay.extra_enemy_bunkers = 3;
+        if (out_layout) *out_layout = lay;
+        return;
+    }
+
+    map_init(m, w, h, TERRAIN_GRASS);
+    uint32_t rng = seed ? seed : (uint32_t)(100u + mission_idx * 97u);
+    for (int i = 0; i < w * h; i++) m->variant[i] = (uint8_t)(xorshift32(&rng) & 15u);
+    int vw = w + 1, vh = h + 1;
+    int mid_x = w / 2, mid_y = h / 2;
+
+    if (mission_idx == 1) {
+        // OP.02 FOREST SALIENT (SW -> NE, NO river): deep woodland & central mud marsh + twin flank highways
+        for (int i = 0; i < 24; i++) {
+            int cx = 10 + (int)(xorshift32(&rng) % (uint32_t)(w - 20));
+            int cy = 10 + (int)(xorshift32(&rng) % (uint32_t)(h - 20));
+            paint_blob(m, cx, cy, 5 + (int)(xorshift32(&rng) % 6u), 5 + (int)(xorshift32(&rng) % 6u), TERRAIN_FOREST, &rng);
+        }
+        // Heavy central woodland & boggy mud salient
+        for (int k = -2; k <= 2; k++) {
+            paint_blob(m, mid_x + k * 9, mid_y - k * 8, 9, 8, TERRAIN_MUD, &rng);
+            paint_blob(m, mid_x + k * 10 + 4, mid_y + k * 7, 8, 7, TERRAIN_FOREST, &rng);
+        }
+        for (int i = 0; i < 10; i++) {
+            int cx = 12 + (int)(xorshift32(&rng) % (uint32_t)(w - 24));
+            int cy = 12 + (int)(xorshift32(&rng) % (uint32_t)(h - 24));
+            paint_blob(m, cx, cy, 4, 4, TERRAIN_SAND, &rng);
+        }
+
+        int sw_x = 20, sw_y = h - 22;
+        int ne_x = w - 22, ne_y = 20;
+        int nw_x = w / 4 + 4, nw_y = h / 4 + 4;
+        int se_x = (3 * w) / 4 - 4, se_y = (3 * h) / 4 - 4;
+
+        // Twin paved flank highways (SW->NW->NE and SW->SE->NE) + center logging track
+        paint_road_line(m, sw_x, sw_y, nw_x, nw_y, 1);
+        paint_road_line(m, nw_x, nw_y, ne_x, ne_y, 1);
+        paint_road_line(m, sw_x, sw_y, se_x, se_y, 1);
+        paint_road_line(m, se_x, se_y, ne_x, ne_y, 1);
+        paint_road_line(m, nw_x, nw_y, mid_x, mid_y, 0);
+        paint_road_line(m, mid_x, mid_y, se_x, se_y, 0);
+        paint_road_line(m, sw_x + 12, sw_y - 12, mid_x, mid_y, 0);
+        paint_road_line(m, mid_x, mid_y, ne_x - 12, ne_y + 12, 0);
+
+        clear_staging_pad(m, sw_x, sw_y, 4);
+        clear_staging_pad(m, ne_x, ne_y, 4);
+        clear_staging_pad(m, mid_x, mid_y, 3);
+        map_add_depot(m, sw_x + 5, sw_y - 4, 0u);
+        map_add_depot(m, ne_x - 5, ne_y + 4, 1u);
+        map_add_depot(m, mid_x, mid_y, (uint8_t)DEPOT_FACTION_NEUTRAL);
+
+        // Rolling forested valley elevation (flank ridges h=4..6, central bog h=1..2)
+        for (int vy = 0; vy < vh; vy++) {
+            for (int vx = 0; vx < vw; vx++) {
+                float fbm = 0.55f * smooth_noise2d((float)vx / 18.0f, (float)vy / 18.0f, rng + 11u)
+                          + 0.45f * smooth_noise2d((float)vx / 9.0f,  (float)vy / 9.0f,  rng + 29u);
+                float d_diag = fabsf((float)(vx + vy) - (float)(w + h) * 0.5f) / (float)w;
+                float elev = 1.2f + d_diag * 4.2f + (fbm - 0.45f) * 2.6f;
+                if (hypotf((float)(vx - sw_x), (float)(vy - sw_y)) < 14.0f ||
+                    hypotf((float)(vx - ne_x), (float)(vy - ne_y)) < 14.0f ||
+                    hypotf((float)(vx - mid_x), (float)(vy - mid_y)) < 10.0f) {
+                    elev = 1.5f;
+                }
+                if (elev < 1.0f) elev = 1.0f;
+                if (elev > 6.0f) elev = 6.0f;
+                m->vheight[vy * vw + vx] = elev;
+            }
+        }
+        const int pins[3][3] = { { sw_x, sw_y, 8 }, { ne_x, ne_y, 8 }, { mid_x, mid_y, 6 } };
+        smooth_and_quantize_vheight(m, 4, pins, 3);
+
+        // Central stone logging village + trenches + bunkers (salient)
+        static const int k_cen[10][3] = {
+            { -5, -4, BLDG_HOUSE }, { -2, -5, BLDG_CHURCH }, { 4, -4, BLDG_COTTAGE },
+            { -5,  4, BLDG_BARN },  {  4,  4, BLDG_HOUSE },  { 6,  0, BLDG_COTTAGE },
+            { -6,  0, BLDG_BUNKER },{  0, -6, BLDG_BUNKER }, { 6,  5, BLDG_BUNKER },
+            {  0,  6, BLDG_BUNKER }
+        };
+        for (int i = 0; i < 10; i++) {
+            uint8_t fac = (k_cen[i][2] == BLDG_BUNKER) ? 1u : (uint8_t)DEPOT_FACTION_NEUTRAL;
+            (void)map_add_building(m, mid_x + k_cen[i][0], mid_y + k_cen[i][1],
+                                   (building_kind_t)k_cen[i][2], fac, (uint8_t)(i & 3));
+        }
+        for (int d = -10; d <= 10; d++) {
+            try_place_trench(m, mid_x + d, mid_y + 9 - (abs(d) / 3));
+            try_place_trench(m, mid_x - 9 + (abs(d) / 3), mid_y + d);
+        }
+        try_place_urban_prop(m, mid_x - 3, mid_y + 3, PROP_BARRICADE, 65u);
+        try_place_urban_prop(m, mid_x + 3, mid_y - 3, PROP_BARRICADE, 65u);
+        try_place_urban_prop(m, mid_x + 2, mid_y + 2, PROP_KIOSK, 55u);
+        try_place_urban_prop(m, mid_x - 2, mid_y - 2, PROP_STREETLAMP, 20u);
+
+        // NW & SE flank hamlets (cottages, barns, factories, neutral warehouses)
+        int hams[2][2] = { { nw_x, nw_y }, { se_x, se_y } };
+        for (int hi = 0; hi < 2; hi++) {
+            int hx = hams[hi][0], hy = hams[hi][1];
+            (void)map_add_building(m, hx - 5, hy - 4, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+            (void)map_add_building(m, hx + 4, hy + 3, BLDG_FACTORY,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+            (void)map_add_building(m, hx - 4, hy + 4, BLDG_COTTAGE,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+            (void)map_add_building(m, hx + 4, hy - 4, BLDG_BARN,      (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+            (void)map_add_building(m, hx - 7, hy + 1, BLDG_HOUSE,     (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)(hi * 2));
+            (void)map_add_building(m, hx + 7, hy - 1, BLDG_HOUSE,     (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)(hi * 2 + 1));
+            try_place_urban_prop(m, hx, hy + 2, PROP_BARRICADE, 65u);
+            try_place_urban_prop(m, hx - 2, hy - 2, PROP_STREETLAMP, 20u);
+            try_place_prop(m, hx + 6, hy - 3, PROP_HAYSTACK, 30u);
+            try_place_prop(m, hx - 6, hy + 4, PROP_FENCE, 35u);
+        }
+        (void)map_add_building(m, sw_x + 12, sw_y - 2, BLDG_CANTEEN, 0u, 0u);
+        (void)map_add_building(m, ne_x - 12, ne_y + 2, BLDG_CANTEEN, 1u, 0u);
+        (void)map_add_building(m, sw_x + 9,  sw_y - 10, BLDG_WAREHOUSE, 0u, 0u);
+        (void)map_add_building(m, ne_x - 11, ne_y + 9,  BLDG_WAREHOUSE, 1u, 0u);
+
+        scatter_organic_landscape_props(m, &rng);
+        finalize_map_heights_and_lighting(m);
+
+        lay.hq_tx[0] = (int16_t)(sw_x - 2);   lay.hq_ty[0] = (int16_t)(sw_y - 1);
+        lay.brk_tx[0] = (int16_t)(sw_x - 8);  lay.brk_ty[0] = (int16_t)(sw_y - 7);
+        lay.tfac_tx[0] = (int16_t)(sw_x + 5); lay.tfac_ty[0] = (int16_t)(sw_y + 4);
+        lay.rally_tx[0] = (int16_t)(w / 3);   lay.rally_ty[0] = (int16_t)((2 * h) / 3);
+
+        lay.hq_tx[1] = (int16_t)(ne_x);       lay.hq_ty[1] = (int16_t)(ne_y - 1);
+        lay.brk_tx[1] = (int16_t)(ne_x - 7);  lay.brk_ty[1] = (int16_t)(ne_y - 6);
+        lay.tfac_tx[1] = (int16_t)(ne_x + 5); lay.tfac_ty[1] = (int16_t)(ne_y + 6);
+        lay.rally_tx[1] = (int16_t)((2 * w) / 3); lay.rally_ty[1] = (int16_t)(h / 3);
+
+        lay.forward_tx = (int16_t)mid_x;      lay.forward_ty = (int16_t)mid_y;
+        lay.forward_enemy_units = 24;
+        lay.extra_enemy_bunkers = 4;
+    } else if (mission_idx == 2) {
+        // OP.03 IRON FROST (S -> N): wide frozen central lake + fortified central industrial island
+        for (int i = 0; i < 16; i++) {
+            int cx = 10 + (int)(xorshift32(&rng) % (uint32_t)(w - 20));
+            int cy = 10 + (int)(xorshift32(&rng) % (uint32_t)(h - 20));
+            paint_blob(m, cx, cy, 5, 4, TERRAIN_FOREST, &rng);
+        }
+        // Carve broad E-W frozen lake (~28 tiles N-S)
+        for (int x = 0; x < w; x++) {
+            float wave = sinf((float)x * 0.08f) * 3.5f;
+            int y0 = mid_y - 15 + (int)lroundf(wave);
+            int y1 = mid_y + 15 + (int)lroundf(wave * 0.7f);
+            for (int y = y0; y <= y1; y++) {
+                if (!map_in_bounds(m, x, y)) continue;
+                int idx = y * w + x;
+                m->terrain[idx] = (uint8_t)TERRAIN_WATER;
+                m->prop_kind[idx] = (uint8_t)PROP_NONE;
+                m->prop_hp[idx] = 0u;
+            }
+            if (map_in_bounds(m, x, y0 - 1)) m->terrain[(y0 - 1) * w + x] = (uint8_t)TERRAIN_SAND;
+            if (map_in_bounds(m, x, y1 + 1)) m->terrain[(y1 + 1) * w + x] = (uint8_t)TERRAIN_SAND;
+        }
+        // Raise central fortified industrial island (26x18 oval)
+        for (int y = mid_y - 9; y <= mid_y + 9; y++) {
+            for (int x = mid_x - 13; x <= mid_x + 13; x++) {
+                float nx = (float)(x - mid_x) / 13.0f;
+                float ny = (float)(y - mid_y) / 9.0f;
+                if (nx * nx + ny * ny <= 1.0f && map_in_bounds(m, x, y)) {
+                    int idx = y * w + x;
+                    m->terrain[idx] = (nx * nx + ny * ny > 0.75f) ? (uint8_t)TERRAIN_SAND : (uint8_t)TERRAIN_GRASS;
+                    m->prop_kind[idx] = (uint8_t)PROP_NONE;
+                }
+            }
+        }
+
+        int s_y = h - 18, n_y = 18;
+        // Twin narrow causeway bridges connecting South -> Island -> North + bank highways
+        paint_road_line(m, mid_x - 6, s_y, mid_x - 6, n_y, 1);
+        paint_road_line(m, mid_x + 6, s_y, mid_x + 6, n_y, 1);
+        paint_road_line(m, mid_x - 10, mid_y, mid_x + 10, mid_y, 1);
+        paint_road_line(m, 16, s_y - 12, w - 16, s_y - 12, 1);
+        paint_road_line(m, 16, n_y + 12, w - 16, n_y + 12, 1);
+        clear_staging_pad(m, mid_x, s_y, 4);
+        clear_staging_pad(m, mid_x, n_y, 4);
+        map_add_depot(m, mid_x, s_y - 5, 0u);
+        map_add_depot(m, mid_x, n_y + 5, 1u);
+        map_add_depot(m, mid_x, mid_y, (uint8_t)DEPOT_FACTION_NEUTRAL);
+
+        // Elevation: water=0, banks/island=1..2, outer N/S flanks h=3..5
+        for (int vy = 0; vy < vh; vy++) {
+            for (int vx = 0; vx < vw; vx++) {
+                bool water = false;
+                int cx4[4] = { vx - 1, vx, vx, vx - 1 };
+                int cy4[4] = { vy - 1, vy - 1, vy, vy };
+                for (int k = 0; k < 4; k++) {
+                    if (map_in_bounds(m, cx4[k], cy4[k]) && m->terrain[cy4[k] * w + cx4[k]] == TERRAIN_WATER) {
+                        water = true;
+                        break;
+                    }
+                }
+                if (water) { m->vheight[vy * vw + vx] = 0.0f; continue; }
+                float dist_c = fabsf((float)vy - (float)mid_y);
+                float fbm = smooth_noise2d((float)vx / 14.0f, (float)vy / 14.0f, rng + 43u);
+                float elev = (dist_c < 20.0f) ? 1.15f : (1.2f + ((dist_c - 20.0f) / 38.0f) * 3.0f + (fbm - 0.5f) * 1.6f);
+                if (hypotf((float)(vx - mid_x), (float)(vy - s_y)) < 14.0f ||
+                    hypotf((float)(vx - mid_x), (float)(vy - n_y)) < 14.0f) elev = 1.0f;
+                if (elev < 0.9f) elev = 0.9f;
+                if (elev > 5.0f) elev = 5.0f;
+                m->vheight[vy * vw + vx] = elev;
+            }
+        }
+        const int pins[2][3] = { { mid_x, s_y, 8 }, { mid_x, n_y, 8 } };
+        smooth_and_quantize_vheight(m, 3, pins, 2);
+
+        // Fortified central island complex
+        (void)map_add_building(m, mid_x - 4, mid_y - 5, BLDG_FACTORY,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, mid_x + 2, mid_y + 3, BLDG_FACTORY,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, mid_x + 2, mid_y - 5, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, mid_x - 4, mid_y + 3, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, mid_x - 9, mid_y - 2, BLDG_CORNER_BLOCK, 1u, 0u);
+        (void)map_add_building(m, mid_x + 9, mid_y + 1, BLDG_CORNER_BLOCK, 1u, 1u);
+        (void)map_add_building(m, mid_x - 8, mid_y + 4, BLDG_BUNKER, 1u, 0u);
+        (void)map_add_building(m, mid_x + 8, mid_y + 4, BLDG_BUNKER, 1u, 0u);
+        (void)map_add_building(m, mid_x - 8, mid_y - 4, BLDG_BUNKER, 1u, 0u);
+        (void)map_add_building(m, mid_x + 8, mid_y - 4, BLDG_BUNKER, 1u, 0u);
+        for (int dx = -10; dx <= 10; dx++) {
+            try_place_trench(m, mid_x + dx, mid_y + 7);
+            try_place_trench(m, mid_x + dx, mid_y - 7);
+        }
+        try_place_urban_prop(m, mid_x - 6, mid_y + 6, PROP_BARRICADE, 65u);
+        try_place_urban_prop(m, mid_x + 6, mid_y + 6, PROP_BARRICADE, 65u);
+        try_place_urban_prop(m, mid_x - 2, mid_y,     PROP_STREETLAMP, 20u);
+        try_place_urban_prop(m, mid_x + 2, mid_y,     PROP_STREETLAMP, 20u);
+
+        // Coastal villages & rear logistics on South & North banks
+        int banks[2] = { s_y - 16, n_y + 16 };
+        for (int bi = 0; bi < 2; bi++) {
+            int by = banks[bi];
+            uint8_t fac = (bi == 0) ? 0u : 1u;
+            (void)map_add_building(m, mid_x - 16, by, BLDG_HOUSE, fac, 0u);
+            (void)map_add_building(m, mid_x - 14, by, BLDG_HOUSE, fac, 3u);
+            (void)map_add_building(m, mid_x + 14, by, BLDG_HOUSE, fac, 1u);
+            (void)map_add_building(m, mid_x + 16, by, BLDG_COTTAGE, fac, 0u);
+            (void)map_add_building(m, mid_x - 24, by, BLDG_WAREHOUSE, fac, 0u);
+            (void)map_add_building(m, mid_x + 22, by, BLDG_CANTEEN, fac, 0u);
+            try_place_urban_prop(m, mid_x - 15, by + (bi == 0 ? -2 : 2), PROP_STREETLAMP, 20u);
+            try_place_urban_prop(m, mid_x + 15, by + (bi == 0 ? -2 : 2), PROP_STREETLAMP, 20u);
+        }
+
+        scatter_organic_landscape_props(m, &rng);
+        finalize_map_heights_and_lighting(m);
+
+        lay.hq_tx[0] = (int16_t)(mid_x - 1);   lay.hq_ty[0] = (int16_t)(s_y - 1);
+        lay.brk_tx[0] = (int16_t)(mid_x - 10); lay.brk_ty[0] = (int16_t)(s_y - 1);
+        lay.tfac_tx[0] = (int16_t)(mid_x + 8); lay.tfac_ty[0] = (int16_t)(s_y - 1);
+        lay.rally_tx[0] = (int16_t)mid_x;      lay.rally_ty[0] = (int16_t)(mid_y + 20);
+
+        lay.hq_tx[1] = (int16_t)(mid_x - 1);   lay.hq_ty[1] = (int16_t)(n_y - 1);
+        lay.brk_tx[1] = (int16_t)(mid_x - 10); lay.brk_ty[1] = (int16_t)(n_y - 1);
+        lay.tfac_tx[1] = (int16_t)(mid_x + 8); lay.tfac_ty[1] = (int16_t)(n_y - 1);
+        lay.rally_tx[1] = (int16_t)mid_x;      lay.rally_ty[1] = (int16_t)(mid_y - 20);
+
+        lay.forward_tx = (int16_t)mid_x;       lay.forward_ty = (int16_t)mid_y;
+        lay.forward_enemy_units = 32;
+        lay.extra_enemy_bunkers = 5;
+    } else if (mission_idx == 3) {
+        // OP.04 RED CITADEL (W -> E uphill, NO river): central rock escarpment (h=6..8) + 3 passes + highland Citadel (h=5)
+        for (int i = 0; i < 18; i++) {
+            int cx = 8 + (int)(xorshift32(&rng) % (uint32_t)(w - 16));
+            int cy = 8 + (int)(xorshift32(&rng) % (uint32_t)(h - 16));
+            paint_blob(m, cx, cy, 5, 4, TERRAIN_FOREST, &rng);
+        }
+        int passes[3] = { h / 5, mid_y, (4 * h) / 5 };
+        // Sculpt dramatic West lowland (1.2) -> Central Escarpment (6..8) -> East Highland Plateau (5.0)
+        for (int vy = 0; vy < vh; vy++) {
+            for (int vx = 0; vx < vw; vx++) {
+                float fbm = smooth_noise2d((float)vx / 14.0f, (float)vy / 14.0f, rng + 71u);
+                int pass_dist = 999;
+                for (int p = 0; p < 3; p++) {
+                    int dy = abs(vy - passes[p]);
+                    if (dy < pass_dist) pass_dist = dy;
+                }
+                float elev;
+                if (vx < mid_x - 18) {
+                    elev = 1.1f + fbm * 0.9f;
+                } else if (vx <= mid_x + 14) {
+                    float t = (float)(vx - (mid_x - 18)) / 32.0f; /* 0..1 across escarpment */
+                    float ramp = 1.2f + t * 3.8f;                 /* smooth 1.2 -> 5.0 pass floor */
+                    float ridge_bump = sinf(t * 3.14159265f) * 3.4f;
+                    float pass_cut = (pass_dist <= 4) ? 0.0f : ((pass_dist >= 9) ? 1.0f : ((float)(pass_dist - 4) / 5.0f));
+                    elev = ramp + ridge_bump * pass_cut + (fbm - 0.5f) * 0.8f;
+                } else {
+                    elev = 5.0f + (fbm - 0.45f) * 1.4f;
+                }
+                if (hypotf((float)(vx - 18), (float)(vy - mid_y)) < 14.0f) elev = 1.0f;
+                if (hypotf((float)(vx - (w - 20)), (float)(vy - mid_y)) < 16.0f) elev = 5.0f;
+                if (elev < 1.0f) elev = 1.0f;
+                if (elev > 8.0f) elev = 8.0f;
+                m->vheight[vy * vw + vx] = elev;
+            }
+        }
+        const int pins[2][3] = { { 18, mid_y, 10 }, { w - 20, mid_y, 10 } };
+        smooth_and_quantize_vheight(m, 3, pins, 2);
+
+        // Paint rocky escarpment cliffs between passes (impassable rock crests where h >= 7)
+        for (int y = 4; y < h - 4; y++) {
+            int pass_dist = 999;
+            for (int p = 0; p < 3; p++) {
+                int dy = abs(y - passes[p]);
+                if (dy < pass_dist) pass_dist = dy;
+            }
+            if (pass_dist <= 5) continue;
+            for (int x = mid_x - 8; x <= mid_x + 6; x++) {
+                int idx = y * w + x;
+                if (m->height[idx] >= 7u) {
+                    m->terrain[idx] = (uint8_t)TERRAIN_ROCK;
+                    m->prop_kind[idx] = (uint8_t)PROP_NONE;
+                }
+            }
+        }
+
+        // Graded paved pass highways linking West valley -> 3 passes -> East highland plateau
+        for (int p = 0; p < 3; p++) {
+            paint_road_line(m, 22, mid_y, mid_x - 22, passes[p], 1);
+            paint_road_line(m, mid_x - 22, passes[p], mid_x + 18, passes[p], 1);
+            paint_road_line(m, mid_x + 18, passes[p], w - 24, mid_y, 1);
+        }
+        paint_road_line(m, mid_x - 22, passes[0], mid_x - 22, passes[2], 0);
+        paint_road_line(m, mid_x + 18, passes[0], mid_x + 18, passes[2], 0);
+        clear_staging_pad(m, 20, mid_y, 4);
+        clear_staging_pad(m, w - 22, mid_y, 4);
+        map_add_depot(m, 24, mid_y, 0u);
+        map_add_depot(m, w - 26, mid_y, 1u);
+
+        // Central pass ruined hillside town + church; South quarry industrial pass; North pass bunkers
+        static const int k_hilltown[9][4] = {
+            { -6, -4, BLDG_HOUSE, 0 }, { -3, -4, BLDG_CORNER_BLOCK, 0 }, { 1, -4, BLDG_CHURCH, 0 },
+            {  5, -4, BLDG_HOUSE, 3 }, { -6,  4, BLDG_HOUSE, 2 },        { -2,  4, BLDG_HOUSE, 1 },
+            {  2,  4, BLDG_CORNER_BLOCK, 1 }, { 6, 4, BLDG_HOUSE, 3 },   { 10, -4, BLDG_BUNKER, 0 }
+        };
+        for (int i = 0; i < 9; i++) {
+            uint8_t fac = (k_hilltown[i][2] == BLDG_BUNKER) ? 1u : (uint8_t)DEPOT_FACTION_NEUTRAL;
+            int bid = map_add_building(m, mid_x + k_hilltown[i][0], mid_y + k_hilltown[i][1],
+                                       (building_kind_t)k_hilltown[i][2], fac, (uint8_t)k_hilltown[i][3]);
+            if (bid >= 0 && (i == 0 || i == 4)) m->buildings[bid].hp = m->buildings[bid].hp_max * 0.28f;
+        }
+        try_place_urban_prop(m, mid_x - 1, mid_y - 2, PROP_STREETLAMP, 20u);
+        try_place_urban_prop(m, mid_x + 4, mid_y + 2, PROP_STREETLAMP, 20u);
+        try_place_urban_prop(m, mid_x + 8, mid_y,     PROP_BARRICADE, 65u);
+        try_place_urban_prop(m, mid_x - 4, mid_y + 2, PROP_KIOSK, 55u);
+
+        // South quarry factories & warehouses + North canyon bunkers
+        (void)map_add_building(m, mid_x - 4, passes[2] - 5, BLDG_FACTORY,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, mid_x + 4, passes[2] + 3, BLDG_FACTORY,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, mid_x - 8, passes[2] + 3, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, mid_x - 4, passes[0] - 5, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, mid_x + 8, passes[0] - 3, BLDG_BUNKER, 1u, 0u);
+        (void)map_add_building(m, mid_x + 8, passes[0] + 3, BLDG_BUNKER, 1u, 0u);
+        (void)map_add_building(m, mid_x + 8, passes[2] - 3, BLDG_BUNKER, 1u, 0u);
+        (void)map_add_building(m, mid_x + 8, passes[2] + 3, BLDG_BUNKER, 1u, 0u);
+        (void)map_add_building(m, 34, mid_y - 6, BLDG_CANTEEN, 0u, 0u);
+        (void)map_add_building(m, w - 36, mid_y + 6, BLDG_CANTEEN, 1u, 0u);
+        (void)map_add_building(m, 34, mid_y + 6, BLDG_WAREHOUSE, 0u, 0u);
+        (void)map_add_building(m, w - 36, mid_y - 6, BLDG_WAREHOUSE, 1u, 0u);
+
+        for (int y = 14; y < h - 14; y++) {
+            try_place_trench(m, mid_x + 14 + ((y / 4) & 1), y);
+        }
+
+        scatter_organic_landscape_props(m, &rng);
+        finalize_map_heights_and_lighting(m);
+
+        lay.hq_tx[0] = 16;                     lay.hq_ty[0] = (int16_t)(mid_y - 1);
+        lay.brk_tx[0] = 16;                    lay.brk_ty[0] = (int16_t)(mid_y - 9);
+        lay.tfac_tx[0] = 16;                   lay.tfac_ty[0] = (int16_t)(mid_y + 7);
+        lay.rally_tx[0] = (int16_t)(mid_x - 24); lay.rally_ty[0] = (int16_t)mid_y;
+
+        lay.hq_tx[1] = (int16_t)(w - 20);      lay.hq_ty[1] = (int16_t)(mid_y - 1);
+        lay.brk_tx[1] = (int16_t)(w - 20);     lay.brk_ty[1] = (int16_t)(mid_y - 9);
+        lay.tfac_tx[1] = (int16_t)(w - 20);    lay.tfac_ty[1] = (int16_t)(mid_y + 7);
+        lay.rally_tx[1] = (int16_t)(mid_x + 22); lay.rally_ty[1] = (int16_t)mid_y;
+
+        lay.forward_tx = (int16_t)(mid_x + 10); lay.forward_ty = (int16_t)mid_y;
+        lay.forward_enemy_units = 36;
+        lay.extra_enemy_bunkers = 6;
+    } else {
+        // OP.05 FINAL BASTION (W -> E): Stalingrad Grand Metropolis Siege + Eastern Canal Moat
+        for (int i = 0; i < 12; i++) {
+            int cx = 8 + (int)(xorshift32(&rng) % (uint32_t)(w - 16));
+            int cy = 8 + (int)(xorshift32(&rng) % (uint32_t)(h - 16));
+            paint_blob(m, cx, cy, 4, 4, (i & 1) ? TERRAIN_RUBBLE : TERRAIN_MUD, &rng);
+        }
+        // Suburban woods on far north & south flanks
+        for (int x = 18; x < w - 18; x += 18) {
+            paint_blob(m, x, 12, 6, 4, TERRAIN_FOREST, &rng);
+            paint_blob(m, x, h - 12, 6, 4, TERRAIN_FOREST, &rng);
+        }
+
+        // Narrow frozen Eastern Canal Moat at x = (2*w)/3 (width 5)
+        int canal_x = (2 * w) / 3;
+        for (int y = 0; y < h; y++) {
+            for (int x = canal_x - 2; x <= canal_x + 2; x++) {
+                if (map_in_bounds(m, x, y)) {
+                    m->terrain[y * w + x] = (uint8_t)TERRAIN_WATER;
+                    m->prop_kind[y * w + x] = (uint8_t)PROP_NONE;
+                }
+            }
+        }
+
+        // Grand E-W boulevard + 3 parallel boulevards + 4 canal bridges + N-S city grid avenues
+        int cbridges[4] = { (int)(h * 0.22f), (int)(h * 0.42f), (int)(h * 0.58f), (int)(h * 0.78f) };
+        paint_road_line(m, 16, mid_y, w - 16, mid_y, 2); /* 5-tile grand boulevard */
+        for (int b = 0; b < 4; b++) {
+            paint_road_line(m, 22, cbridges[b], w - 22, cbridges[b], 1);
+        }
+        paint_road_line(m, w / 3, 18, w / 3, h - 18, 1);
+        paint_road_line(m, mid_x, 18, mid_x, h - 18, 1);
+        paint_road_line(m, canal_x - 9, 18, canal_x - 9, h - 18, 1);
+        paint_road_line(m, canal_x + 9, 18, canal_x + 9, h - 18, 1);
+
+        clear_staging_pad(m, 20, mid_y, 4);
+        clear_staging_pad(m, w - 20, mid_y, 4);
+        map_add_depot(m, 25, mid_y, 0u);
+        map_add_depot(m, w - 25, mid_y, 1u);
+
+        // Gentle urban basin elevation (canal=0, city center=1..2, outer ridges=2..3)
+        for (int vy = 0; vy < vh; vy++) {
+            for (int vx = 0; vx < vw; vx++) {
+                bool water = false;
+                int cx4[4] = { vx - 1, vx, vx, vx - 1 };
+                int cy4[4] = { vy - 1, vy - 1, vy, vy };
+                for (int k = 0; k < 4; k++) {
+                    if (map_in_bounds(m, cx4[k], cy4[k]) && m->terrain[cy4[k] * w + cx4[k]] == TERRAIN_WATER) {
+                        water = true;
+                        break;
+                    }
+                }
+                if (water) { m->vheight[vy * vw + vx] = 0.0f; continue; }
+                float dy = fabsf((float)vy - (float)mid_y) / (float)(h / 2);
+                float elev = 1.1f + dy * 1.8f;
+                if (abs(vx - canal_x) <= 5 || abs(vx - 20) <= 12 || abs(vx - (w - 20)) <= 12) elev = 1.0f;
+                m->vheight[vy * vw + vx] = elev;
+            }
+        }
+        const int pins[2][3] = { { 20, mid_y, 10 }, { w - 20, mid_y, 10 } };
+        smooth_and_quantize_vheight(m, 3, pins, 2);
+
+        // Dense Central Cathedral Square & Vinohrady Metropolis Grid (32 urban buildings!)
+        static const int k_city[32][4] = {
+            /* North-West quarter */
+            { -18, -14, BLDG_CORNER_BLOCK, 0 }, { -15, -14, BLDG_HOUSE, 0 }, { -12, -14, BLDG_HOUSE, 3 }, { -9, -14, BLDG_CORNER_BLOCK, 1 },
+            { -18,  -8, BLDG_HOUSE, 1 },        { -15,  -8, BLDG_HOUSE, 2 }, { -12,  -8, BLDG_HOUSE, 3 }, { -9,  -8, BLDG_HOUSE, 0 },
+            /* South-West quarter */
+            { -18,   8, BLDG_HOUSE, 2 },        { -15,   8, BLDG_HOUSE, 3 }, { -12,   8, BLDG_HOUSE, 1 }, { -9,   8, BLDG_CORNER_BLOCK, 0 },
+            { -18,  14, BLDG_CORNER_BLOCK, 1 }, { -15,  14, BLDG_HOUSE, 0 }, { -12,  14, BLDG_HOUSE, 3 }, { -9,  14, BLDG_HOUSE, 2 },
+            /* North-East quarter & Cathedral Square */
+            {   6, -14, BLDG_CORNER_BLOCK, 0 }, {   9, -14, BLDG_HOUSE, 3 }, {  12, -14, BLDG_HOUSE, 1 }, { 15, -14, BLDG_CORNER_BLOCK, 1 },
+            {   6,  -8, BLDG_CHURCH, 0 },       {   9,  -8, BLDG_HOUSE, 2 }, {  12,  -8, BLDG_HOUSE, 0 }, { 15,  -8, BLDG_HOUSE, 3 },
+            /* South-East quarter & Cathedral Square */
+            {   6,   8, BLDG_CHURCH, 0 },       {   9,   8, BLDG_HOUSE, 3 }, {  12,   8, BLDG_HOUSE, 1 }, { 15,   8, BLDG_HOUSE, 2 },
+            {   6,  14, BLDG_HOUSE, 0 },        {   9,  14, BLDG_CORNER_BLOCK, 1 }, { 12, 14, BLDG_HOUSE, 3 }, { 15, 14, BLDG_HOUSE, 1 }
+        };
+        for (int i = 0; i < 32; i++) {
+            int bx = mid_x + k_city[i][0];
+            int by = mid_y + k_city[i][1];
+            int bid = map_add_building(m, bx, by, (building_kind_t)k_city[i][2],
+                                       (uint8_t)DEPOT_FACTION_NEUTRAL, (uint8_t)k_city[i][3]);
+            if (bid >= 0 && (i == 3 || i == 7 || i == 11 || i == 16 || i == 23 || i == 27)) {
+                m->buildings[bid].hp = m->buildings[bid].hp_max * 0.28f; /* Stalingrad pre-scarred shells */
+            }
+            if ((i & 1) == 0) {
+                try_place_prop(m, bx, by + (k_city[i][1] < 0 ? -2 : 2), (i % 4 == 0) ? PROP_WALL : PROP_SANDBAGS, 55u);
+            }
+        }
+
+        // West Factory Quarter + Neutral Industrial Hubs
+        (void)map_add_building(m, w / 3 - 7, mid_y - 12, BLDG_FACTORY,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, w / 3 - 7, mid_y + 10, BLDG_FACTORY,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, w / 3 + 4, mid_y - 22, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, w / 3 + 4, mid_y + 20, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, canal_x - 14, mid_y - 22, BLDG_FACTORY, 1u, 0u);
+        (void)map_add_building(m, canal_x - 14, mid_y + 20, BLDG_FACTORY, 1u, 0u);
+        (void)map_add_building(m, 34, mid_y - 8, BLDG_CANTEEN, 0u, 0u);
+        (void)map_add_building(m, w - 36, mid_y + 8, BLDG_CANTEEN, 1u, 0u);
+        (void)map_add_building(m, 34, mid_y + 8, BLDG_WAREHOUSE, 0u, 0u);
+        (void)map_add_building(m, w - 36, mid_y - 8, BLDG_WAREHOUSE, 1u, 0u);
+
+        // Canal defense bunkers & trenches
+        for (int b = 0; b < 4; b++) {
+            (void)map_add_building(m, canal_x + 5, cbridges[b] - 3, BLDG_BUNKER, 1u, 0u);
+            try_place_urban_prop(m, canal_x - 4, cbridges[b], PROP_BARRICADE, 65u);
+            try_place_urban_prop(m, canal_x + 4, cbridges[b], PROP_BARRICADE, 65u);
+        }
+        for (int y = 16; y < h - 16; y++) {
+            try_place_trench(m, canal_x + 6 + ((y / 4) & 1), y);
+        }
+
+        // Cathedral Square fountains, kiosks, grand boulevard streetlamps & street barricades
+        try_place_urban_prop(m, mid_x - 4, mid_y - 5, PROP_FOUNTAIN, 90u);
+        try_place_urban_prop(m, mid_x + 4, mid_y + 5, PROP_FOUNTAIN, 90u);
+        try_place_urban_prop(m, mid_x - 5, mid_y + 5, PROP_KIOSK, 55u);
+        try_place_urban_prop(m, mid_x + 5, mid_y - 5, PROP_KIOSK, 55u);
+        try_place_urban_prop(m, mid_x - 16, mid_y - 4, PROP_KIOSK, 55u);
+        try_place_urban_prop(m, mid_x + 14, mid_y + 4, PROP_KIOSK, 55u);
+        for (int sx = w / 3 - 4; sx <= canal_x - 6; sx += 5) {
+            try_place_urban_prop(m, sx, mid_y - 3, PROP_STREETLAMP, 20u);
+            try_place_urban_prop(m, sx, mid_y + 3, PROP_STREETLAMP, 20u);
+        }
+        for (int sy = mid_y - 16; sy <= mid_y + 16; sy += 8) {
+            if (abs(sy - mid_y) <= 2) continue;
+            try_place_urban_prop(m, mid_x - 2, sy, PROP_BARRICADE, 65u);
+            try_place_urban_prop(m, mid_x + 2, sy, PROP_BARRICADE, 65u);
+            map_create_crater(m, mid_x - 7, sy + 2);
+            map_create_crater(m, mid_x + 8, sy - 2);
+        }
+
+        scatter_organic_landscape_props(m, &rng);
+        finalize_map_heights_and_lighting(m);
+
+        lay.hq_tx[0] = 16;                     lay.hq_ty[0] = (int16_t)(mid_y - 1);
+        lay.brk_tx[0] = 16;                    lay.brk_ty[0] = (int16_t)(mid_y - 9);
+        lay.tfac_tx[0] = 16;                   lay.tfac_ty[0] = (int16_t)(mid_y + 7);
+        lay.rally_tx[0] = (int16_t)(w / 3 + 8); lay.rally_ty[0] = (int16_t)mid_y;
+
+        lay.hq_tx[1] = (int16_t)(w - 20);      lay.hq_ty[1] = (int16_t)(mid_y - 1);
+        lay.brk_tx[1] = (int16_t)(w - 20);     lay.brk_ty[1] = (int16_t)(mid_y - 9);
+        lay.tfac_tx[1] = (int16_t)(w - 20);    lay.tfac_ty[1] = (int16_t)(mid_y + 7);
+        lay.rally_tx[1] = (int16_t)(canal_x + 8); lay.rally_ty[1] = (int16_t)mid_y;
+
+        lay.forward_tx = (int16_t)(mid_x + 2); lay.forward_ty = (int16_t)mid_y;
+        lay.forward_enemy_units = 44;
+        lay.extra_enemy_bunkers = 8;
+    }
+
+    if (out_layout) *out_layout = lay;
 }

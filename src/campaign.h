@@ -37,12 +37,16 @@ typedef enum {
     SCREEN_PLAYING,
     SCREEN_PAUSED,
     SCREEN_VICTORY,
-    SCREEN_DEFEAT
+    SCREEN_DEFEAT,
+    SCREEN_MP_MENU,
+    SCREEN_MP_LOBBY,
+    SCREEN_MP_RESULT
 } app_screen_t;
 
 typedef enum {
     GAME_MODE_SANDBOX = 0,
-    GAME_MODE_CAMPAIGN
+    GAME_MODE_CAMPAIGN,
+    GAME_MODE_MULTIPLAYER
 } game_mode_t;
 
 typedef enum {
@@ -74,6 +78,22 @@ typedef enum {
     UI_ACT_PRODUCE_0,
     UI_ACT_PRODUCE_11 = UI_ACT_PRODUCE_0 + CAMP_PRODUCE_COUNT - 1,
     UI_ACT_CANCEL_QUEUE,
+    UI_ACT_MULTIPLAYER,
+    UI_ACT_MP_HOST,
+    UI_ACT_MP_JOIN,
+    UI_ACT_MP_LAN_0,
+    UI_ACT_MP_LAN_1,
+    UI_ACT_MP_LAN_2,
+    UI_ACT_MP_LAN_3,
+    UI_ACT_MP_FIELD_NAME,
+    UI_ACT_MP_FIELD_ADDR,
+    UI_ACT_MP_MAP_CYCLE,
+    UI_ACT_MP_SWAP_SIDES,
+    UI_ACT_MP_TOGGLE_FOW,
+    UI_ACT_MP_READY,
+    UI_ACT_MP_START,
+    UI_ACT_MP_LEAVE,
+    UI_ACT_MP_RETURN_LOBBY,
     UI_ACT_COUNT
 } ui_action_t;
 
@@ -169,10 +189,16 @@ int campaign_unit_branch(unit_kind_t k);
 int campaign_total_queued(const faction_econ_t* e);
 bool campaign_branch_alive(const campaign_t* c, const map_t* m, uint8_t faction, int branch);
 
-static inline bool campaign_bldg_hp_visible(uint8_t bldg_kind, uint8_t bldg_faction, uint8_t fog) {
+static inline bool campaign_bldg_hp_visible_for(
+    uint8_t bldg_kind, uint8_t bldg_faction, uint8_t local_faction, uint8_t fog)
+{
     if (fog == FOG_UNEXPLORED) return false;
-    if (bldg_faction == 0u || bldg_kind == BLDG_HQ) return true;
+    if (bldg_faction == local_faction || bldg_kind == BLDG_HQ) return true;
     return fog == FOG_VISIBLE;
+}
+
+static inline bool campaign_bldg_hp_visible(uint8_t bldg_kind, uint8_t bldg_faction, uint8_t fog) {
+    return campaign_bldg_hp_visible_for(bldg_kind, bldg_faction, 0u, fog);
 }
 bool campaign_hq_enqueue(campaign_t* c, const map_t* m, const unit_world_t* w, uint8_t faction, unit_kind_t kind);
 bool campaign_hq_cancel_last(campaign_t* c, uint8_t faction);

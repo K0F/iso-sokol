@@ -17,6 +17,7 @@
 #include "campaign.h"
 #include "iso.h"
 #include "map.h"
+#include "net.h"
 #include "osc_audio.h"
 #include "render.h"
 #include "units.h"
@@ -41,12 +42,23 @@ typedef struct {
     render_view_t view;
     osc_audio_t audio;
     campaign_t campaign;
+    net_session_t* net;
     char save_path[512];
 
     app_screen_t screen;
     game_mode_t game_mode;
     int pending_mission;
     iso_vec2_t menu_cam_base;
+
+    uint8_t local_faction;
+    uint32_t mp_sim_tick;
+    int mp_input_focus; /* 0=none, 1=callsign, 2=join_addr */
+    char mp_callsign[NET_CALLSIGN_MAX];
+    char mp_join_addr[48];
+    bool mp_chat_open;
+    char mp_chat_draft[NET_CHAT_MAX_LEN];
+    bool mp_smoke_active;
+    bool mp_smoke_ready_sent;
 
     uint64_t start_tick;
     uint64_t last_tick;
@@ -89,6 +101,11 @@ static bool g_cli_smoke_nofow = false;
 static bool g_cli_smoke_airstrike = false;
 static bool g_cli_smoke_campaign = false;
 static bool g_cli_no_audio = false;
+static bool g_cli_mp_host = false;
+static uint16_t g_cli_mp_port = NET_DEFAULT_PORT;
+static char g_cli_mp_join_ip[48] = "";
+static uint16_t g_cli_mp_join_port = NET_DEFAULT_PORT;
+static int g_cli_mp_map = 0;
 static bool g_atexit_registered = false;
 static volatile sig_atomic_t g_sig_quit = 0;
 
@@ -139,6 +156,83 @@ static void reset_army(int count) {
     g_app->last_click_tick = 0u;
 }
 
+static void mp_sanitize_callsign(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    size_t n = 0;
+    if (src) {
+        for (size_t i = 0; src[i] && n + 1 < cap; i++) {
+            unsigned char ch = (unsigned char)src[i];
+            if (ch >= 33u && ch <= 126u) dst[n++] = (char)ch;
+        }
+    }
+    if (n == 0) {
+        snprintf(dst, cap, "CMDR");
+    } else {
+        dst[n] = '\0';
+    }
+}
+
+static bool mp_parse_ip_port(const char* s, char* out_ip, size_t cap, uint16_t* out_port) {
+    if (!s || !out_ip || cap == 0 || !out_port) return false;
+    while (*s == ' ') s++;
+    if (!*s) return false;
+    const char* colon = strchr(s, ':');
+    uint16_t port = NET_DEFAULT_PORT;
+    size_t ip_len = colon ? (size_t)(colon - s) : strlen(s);
+    while (ip_len > 0 && s[ip_len - 1] == ' ') ip_len--;
+    if (ip_len == 0 || ip_len >= cap) return false;
+    memcpy(out_ip, s, ip_len);
+    out_ip[ip_len] = '\0';
+    if (colon) {
+        int p = atoi(colon + 1);
+        if (p > 0 && p <= 65535) port = (uint16_t)p;
+    }
+    *out_port = port;
+    return true;
+}
+
+static void mp_sync_view(void) {
+    if (!g_app) return;
+    g_app->view.net = g_app->net;
+    g_app->view.local_faction = g_app->local_faction & 1u;
+    g_app->view.mp_is_host = (g_app->net && g_app->net->role == NET_ROLE_HOST);
+    g_app->view.mp_rtt_ms = g_app->net ? g_app->net->lobby.rtt_ms : 0;
+    g_app->view.mp_enemy_hq_known = g_app->net ? g_app->net->enemy_hq_known : true;
+    g_app->view.mp_input_focus = g_app->mp_input_focus;
+    g_app->view.mp_callsign = g_app->mp_callsign;
+    g_app->view.mp_join_addr = g_app->mp_join_addr;
+    g_app->view.mp_status = g_app->net ? g_app->net->status_msg : "";
+    g_app->view.mp_chat_open = g_app->mp_chat_open;
+    g_app->view.mp_chat_draft = g_app->mp_chat_draft;
+}
+
+static int mp_collect_selected_ids(uint16_t* out_ids, int max_n) {
+    uint8_t lf = g_app->local_faction & 1u;
+    int n = 0;
+    for (int i = 0; i < MAX_UNITS && n < max_n; i++) {
+        const unit_t* u = &g_app->world.units[i];
+        if (u->active && u->faction == lf && u->selected) {
+            out_ids[n++] = (uint16_t)i;
+        }
+    }
+    return n;
+}
+
+static void mp_dispatch_cmd(const net_cmd_t* cmd) {
+    if (!g_app || !g_app->net || !cmd) return;
+    if (g_app->net->role == NET_ROLE_HOST) {
+        (void)net_apply_command(cmd, &g_app->map, &g_app->world, &g_app->campaign,
+                                &g_app->astar, &g_app->queue, true);
+    } else if (g_app->net->role == NET_ROLE_CLIENT) {
+        (void)net_send_command(g_app->net, cmd);
+        if (cmd->kind == (uint8_t)NET_CMD_MOVE && cmd->unit_count > 0u) {
+            g_app->world.move_marker_x = (float)cmd->arg0 + 0.5f;
+            g_app->world.move_marker_y = (float)cmd->arg1 + 0.5f;
+            g_app->world.move_marker_timer = 0.85f;
+        }
+    }
+}
+
 static void set_screen(app_screen_t scr) {
     g_app->screen = scr;
     g_app->view.screen = (int)scr;
@@ -147,9 +241,15 @@ static void set_screen(app_screen_t scr) {
     g_app->view.campaign = &g_app->campaign;
     g_app->view.menu_cursor = 0;
     g_app->view.drag_active = false;
-    g_app->view.paused = (scr == SCREEN_PAUSED);
+    g_app->view.paused = (scr == SCREEN_PAUSED && g_app->game_mode != GAME_MODE_MULTIPLAYER);
     g_app->lmb_down = false;
     g_app->rmb_down = false;
+    if (scr != SCREEN_MP_MENU) g_app->mp_input_focus = 0;
+    if (scr != SCREEN_MP_LOBBY && scr != SCREEN_PLAYING) {
+        g_app->mp_chat_open = false;
+        g_app->mp_chat_draft[0] = '\0';
+    }
+    mp_sync_view();
 }
 
 static void clear_selection(void);
@@ -202,6 +302,7 @@ static void setup_scenic_world(void) {
     g_app->view.campaign = &g_app->campaign;
     g_app->view.hq_selected = false;
     g_app->view.brush_mode = 0;
+    g_app->local_faction = 0u;
     g_app->game_mode = GAME_MODE_SANDBOX;
     g_app->menu_cam_base = focus;
     g_app->sim_accum = 0.0;
@@ -244,14 +345,11 @@ static void start_sandbox(void) {
     set_screen(SCREEN_PLAYING);
 }
 
-static void launch_campaign_mission(int idx) {
-    if (idx < 0) idx = 0;
-    if (idx >= CAMPAIGN_MISSION_COUNT) idx = CAMPAIGN_MISSION_COUNT - 1;
-    campaign_start_mission(&g_app->campaign, idx, &g_app->map, &g_app->world,
-                           &g_app->astar, &g_app->queue);
+static void frame_camera_on_faction_base(uint8_t lf) {
+    lf &= 1u;
     float fx = (float)g_app->map.w * 0.5f;
     float fy = (float)g_app->map.h * 0.5f;
-    const faction_econ_t* pe = &g_app->campaign.econ[0];
+    const faction_econ_t* pe = &g_app->campaign.econ[lf];
     if (pe->hq_bldg_id >= 0 && pe->hq_bldg_id < g_app->map.building_count &&
         g_app->map.buildings[pe->hq_bldg_id].active) {
         const building_t* hq = &g_app->map.buildings[pe->hq_bldg_id];
@@ -274,6 +372,15 @@ static void launch_campaign_mission(int idx) {
     g_app->view.cam_x = focus.x;
     g_app->view.cam_y = focus.y;
     g_app->view.zoom = 1.65f;
+}
+
+static void launch_campaign_mission(int idx) {
+    if (idx < 0) idx = 0;
+    if (idx >= CAMPAIGN_MISSION_COUNT) idx = CAMPAIGN_MISSION_COUNT - 1;
+    campaign_start_mission(&g_app->campaign, idx, &g_app->map, &g_app->world,
+                           &g_app->astar, &g_app->queue);
+    g_app->local_faction = 0u;
+    frame_camera_on_faction_base(0u);
     g_app->view.campaign = &g_app->campaign;
     g_app->view.hq_selected = false;
     g_app->view.brush_mode = 0;
@@ -285,6 +392,47 @@ static void launch_campaign_mission(int idx) {
         g_app->world.fog_enabled = false;
         units_update_fog(&g_app->world, &g_app->map);
     }
+    set_screen(SCREEN_PLAYING);
+}
+
+static void mp_start_host_match(void) {
+    if (!g_app || !g_app->net || g_app->net->role != NET_ROLE_HOST) return;
+    int midx = g_app->net->lobby.mission_idx;
+    if (midx < 0 || midx >= CAMPAIGN_MISSION_COUNT) midx = 0;
+    const campaign_mission_t* ms = campaign_get_mission(midx);
+    uint32_t seed = ms ? ms->seed : 1337u;
+    campaign_start_pvp_mission(&g_app->campaign, midx, seed, g_app->net->lobby.fow_enabled,
+                               &g_app->map, &g_app->world, &g_app->astar, &g_app->queue);
+    if (!net_host_start_match(g_app->net, &g_app->map, &g_app->campaign, &g_app->world)) return;
+    g_app->local_faction = g_app->net->local_faction & 1u;
+    g_app->game_mode = GAME_MODE_MULTIPLAYER;
+    g_app->mp_sim_tick = 0u;
+    g_app->sim_accum = 0.0;
+    g_app->view.sim_speed = 0.66f;
+    g_app->view.hq_selected = false;
+    g_app->view.brush_mode = 0;
+    g_app->mp_chat_open = false;
+    g_app->mp_chat_draft[0] = '\0';
+    g_app->last_click_unit_id = -1;
+    g_app->last_click_tick = 0u;
+    frame_camera_on_faction_base(g_app->local_faction);
+    set_screen(SCREEN_PLAYING);
+}
+
+static void mp_enter_client_match(void) {
+    if (!g_app || !g_app->net) return;
+    g_app->local_faction = g_app->net->local_faction & 1u;
+    g_app->game_mode = GAME_MODE_MULTIPLAYER;
+    g_app->mp_sim_tick = 0u;
+    g_app->sim_accum = 0.0;
+    g_app->view.sim_speed = 0.66f;
+    g_app->view.hq_selected = false;
+    g_app->view.brush_mode = 0;
+    g_app->mp_chat_open = false;
+    g_app->mp_chat_draft[0] = '\0';
+    g_app->last_click_unit_id = -1;
+    g_app->last_click_tick = 0u;
+    frame_camera_on_faction_base(g_app->local_faction);
     set_screen(SCREEN_PLAYING);
 }
 
@@ -315,6 +463,9 @@ static void handle_ui_action(int action) {
             sapp_request_quit();
             break;
         case UI_ACT_BACK:
+            if (g_app->screen == SCREEN_MP_MENU && g_app->net) {
+                net_discovery_stop(g_app->net);
+            }
             set_screen(SCREEN_MAIN_MENU);
             break;
         case UI_ACT_DEPLOY:
@@ -339,6 +490,10 @@ static void handle_ui_action(int action) {
             launch_campaign_mission(c->active_mission);
             break;
         case UI_ACT_MAIN_MENU:
+            if (g_app->net) {
+                net_disconnect(g_app->net, "");
+                net_discovery_stop(g_app->net);
+            }
             setup_scenic_world();
             set_screen(SCREEN_MAIN_MENU);
             break;
@@ -360,12 +515,160 @@ static void handle_ui_action(int action) {
             set_hq_selected(true);
             break;
         case UI_ACT_CANCEL_QUEUE:
-            (void)campaign_hq_cancel_last(c, 0u);
+            if (g_app->game_mode == GAME_MODE_MULTIPLAYER) {
+                net_cmd_t cmd;
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.kind = (uint8_t)NET_CMD_CANCEL;
+                cmd.faction = g_app->local_faction & 1u;
+                mp_dispatch_cmd(&cmd);
+            } else {
+                (void)campaign_hq_cancel_last(c, 0u);
+            }
+            break;
+        case UI_ACT_MULTIPLAYER:
+            if (g_app->net) {
+                net_disconnect(g_app->net, "SELECT HOST OR JOIN");
+                (void)net_discovery_start(g_app->net);
+            }
+            g_app->mp_input_focus = 0;
+            set_screen(SCREEN_MP_MENU);
+            break;
+        case UI_ACT_MP_FIELD_NAME:
+            g_app->mp_input_focus = 1;
+            mp_sync_view();
+            break;
+        case UI_ACT_MP_FIELD_ADDR:
+            g_app->mp_input_focus = 2;
+            mp_sync_view();
+            break;
+        case UI_ACT_MP_HOST:
+            if (g_app->net) {
+                net_discovery_stop(g_app->net);
+                if (net_host_start(g_app->net, NET_DEFAULT_PORT, g_app->mp_callsign, 0, true)) {
+                    g_app->local_faction = g_app->net->local_faction & 1u;
+                    g_app->game_mode = GAME_MODE_MULTIPLAYER;
+                    set_screen(SCREEN_MP_LOBBY);
+                } else {
+                    (void)net_discovery_start(g_app->net);
+                    mp_sync_view();
+                }
+            }
+            break;
+        case UI_ACT_MP_JOIN:
+            if (g_app->net) {
+                char ip[48];
+                uint16_t port = NET_DEFAULT_PORT;
+                if (mp_parse_ip_port(g_app->mp_join_addr, ip, sizeof(ip), &port)) {
+                    net_discovery_stop(g_app->net);
+                    if (net_client_connect(g_app->net, ip, port, g_app->mp_callsign)) {
+                        g_app->game_mode = GAME_MODE_MULTIPLAYER;
+                        set_screen(SCREEN_MP_LOBBY);
+                    } else {
+                        (void)net_discovery_start(g_app->net);
+                        mp_sync_view();
+                    }
+                } else {
+                    snprintf(g_app->net->status_msg, sizeof(g_app->net->status_msg),
+                             "INVALID ADDRESS (USE IP:PORT)");
+                    mp_sync_view();
+                }
+            }
+            break;
+        case UI_ACT_MP_LAN_0:
+        case UI_ACT_MP_LAN_1:
+        case UI_ACT_MP_LAN_2:
+        case UI_ACT_MP_LAN_3: {
+            int li = action - (int)UI_ACT_MP_LAN_0;
+            if (g_app->net && li >= 0 && li < NET_MAX_LAN_HOSTS && g_app->net->lan_hosts[li].active) {
+                const net_lan_host_t* h = &g_app->net->lan_hosts[li];
+                char ip_copy[48];
+                uint16_t port_copy = h->port;
+                snprintf(ip_copy, sizeof(ip_copy), "%s", h->ip);
+                snprintf(g_app->mp_join_addr, sizeof(g_app->mp_join_addr), "%.40s:%u", ip_copy, (unsigned)port_copy);
+                net_discovery_stop(g_app->net);
+                if (net_client_connect(g_app->net, ip_copy, port_copy, g_app->mp_callsign)) {
+                    g_app->game_mode = GAME_MODE_MULTIPLAYER;
+                    set_screen(SCREEN_MP_LOBBY);
+                } else {
+                    (void)net_discovery_start(g_app->net);
+                    mp_sync_view();
+                }
+            }
+            break;
+        }
+        case UI_ACT_MP_MAP_CYCLE:
+            if (g_app->net && g_app->net->role == NET_ROLE_HOST) {
+                g_app->net->lobby.mission_idx = (g_app->net->lobby.mission_idx + 1) % CAMPAIGN_MISSION_COUNT;
+                g_app->net->lobby.client_ready = false;
+                (void)net_host_send_lobby_state(g_app->net);
+                mp_sync_view();
+            }
+            break;
+        case UI_ACT_MP_SWAP_SIDES:
+            if (g_app->net && g_app->net->role == NET_ROLE_HOST) {
+                g_app->net->lobby.host_faction ^= 1u;
+                g_app->net->local_faction = g_app->net->lobby.host_faction;
+                g_app->local_faction = g_app->net->local_faction & 1u;
+                g_app->net->lobby.client_ready = false;
+                (void)net_host_send_lobby_state(g_app->net);
+                mp_sync_view();
+            }
+            break;
+        case UI_ACT_MP_TOGGLE_FOW:
+            if (g_app->net && g_app->net->role == NET_ROLE_HOST) {
+                g_app->net->lobby.fow_enabled = !g_app->net->lobby.fow_enabled;
+                g_app->net->lobby.client_ready = false;
+                (void)net_host_send_lobby_state(g_app->net);
+                mp_sync_view();
+            }
+            break;
+        case UI_ACT_MP_READY:
+            if (g_app->net && g_app->net->role == NET_ROLE_CLIENT && g_app->net->state == NET_STATE_LOBBY) {
+                (void)net_client_set_ready(g_app->net, !g_app->net->lobby.client_ready);
+                mp_sync_view();
+            }
+            break;
+        case UI_ACT_MP_START:
+            if (g_app->net && g_app->net->role == NET_ROLE_HOST &&
+                g_app->net->lobby.client_connected && g_app->net->lobby.client_ready) {
+                mp_start_host_match();
+            }
+            break;
+        case UI_ACT_MP_RETURN_LOBBY:
+            if (g_app->net && g_app->net->role == NET_ROLE_HOST &&
+                net_host_return_to_lobby(g_app->net)) {
+                g_app->local_faction = g_app->net->local_faction & 1u;
+                set_screen(SCREEN_MP_LOBBY);
+            }
+            break;
+        case UI_ACT_MP_LEAVE:
+            if (g_app->net) {
+                if (g_app->game_mode == GAME_MODE_MULTIPLAYER &&
+                    (g_app->screen == SCREEN_PLAYING || g_app->screen == SCREEN_PAUSED) &&
+                    g_app->net->role == NET_ROLE_HOST && g_app->net->peer_sock >= 0) {
+                    (void)net_host_send_match_end(g_app->net, g_app->local_faction ^ 1u,
+                                                  NET_END_HOST_QUIT, &g_app->campaign);
+                }
+                net_disconnect(g_app->net, "LEFT SESSION");
+                (void)net_discovery_start(g_app->net);
+            }
+            g_app->local_faction = 0u;
+            g_app->game_mode = GAME_MODE_SANDBOX;
+            set_screen(SCREEN_MP_MENU);
             break;
         default:
             if (action >= (int)UI_ACT_PRODUCE_0 && action <= (int)UI_ACT_PRODUCE_11) {
                 unit_kind_t kind = campaign_produce_kind(action - (int)UI_ACT_PRODUCE_0);
-                (void)campaign_hq_enqueue(c, &g_app->map, &g_app->world, 0u, kind);
+                if (g_app->game_mode == GAME_MODE_MULTIPLAYER) {
+                    net_cmd_t cmd;
+                    memset(&cmd, 0, sizeof(cmd));
+                    cmd.kind = (uint8_t)NET_CMD_PRODUCE;
+                    cmd.faction = g_app->local_faction & 1u;
+                    cmd.arg0 = (int16_t)kind;
+                    mp_dispatch_cmd(&cmd);
+                } else {
+                    (void)campaign_hq_enqueue(c, &g_app->map, &g_app->world, 0u, kind);
+                }
             }
             break;
     }
@@ -410,6 +713,7 @@ static sprite_id_t main_building_sprite_id(const building_t* b) {
 
 static int pick_building_at_screen(float sx, float sy) {
     iso_vec2_t iso = screen_to_iso(sx, sy);
+    const uint8_t lf = g_app->local_faction & 1u;
 
     // 1. Exact sprite bounding-box hit test (front-most depth wins; respects actual bunker vs house height!)
     int best_bid = -1;
@@ -418,7 +722,7 @@ static int pick_building_at_screen(float sx, float sy) {
         const building_t* bl = &g_app->map.buildings[b];
         if (!bl->active) continue;
         if (g_app->world.fog_enabled &&
-            units_bldg_fog(&g_app->world, 0u, bl) == FOG_UNEXPLORED) continue;
+            units_bldg_fog(&g_app->world, lf, bl) == FOG_UNEXPLORED) continue;
         float cx = (float)bl->tx + (float)bl->w * 0.5f;
         float cy = (float)bl->ty + (float)bl->h * 0.5f;
         iso_vec2_t p = iso_world_to_screen_h(cx, cy, (float)map_get_height(&g_app->map, bl->tx, bl->ty));
@@ -446,7 +750,7 @@ static int pick_building_at_screen(float sx, float sy) {
         int bid = (int)g_app->map.bldg_at[ty * g_app->map.w + tx];
         if (bid >= 0 && bid < g_app->map.building_count && g_app->map.buildings[bid].active &&
             (!g_app->world.fog_enabled ||
-             units_bldg_fog(&g_app->world, 0u, &g_app->map.buildings[bid]) != FOG_UNEXPLORED)) {
+             units_bldg_fog(&g_app->world, lf, &g_app->map.buildings[bid]) != FOG_UNEXPLORED)) {
             return bid;
         }
     }
@@ -454,12 +758,13 @@ static int pick_building_at_screen(float sx, float sy) {
 }
 
 static int pick_friendly_unit(float sx, float sy) {
+    const uint8_t lf = g_app->local_faction & 1u;
     int best_id = -1;
     float best_depth = -1e30f;
 
     for (int i = 0; i < MAX_UNITS; i++) {
         const unit_t* u = &g_app->world.units[i];
-        if (!u->active || u->faction != 0u || u->garrison_bldg >= 0) continue;
+        if (!u->active || u->faction != lf || u->garrison_bldg >= 0) continue;
         iso_vec2_t sp = world_to_screen_px(u->x, u->y);
         bool is_air = unit_is_air((unit_kind_t)u->kind);
         float base_r = (u->kind == UNIT_HEAVY_TANK || u->kind == UNIT_HEAVY_ARTY) ? 18.0f
@@ -481,12 +786,13 @@ static int pick_friendly_unit(float sx, float sy) {
 }
 
 static void select_same_visible_kind(uint8_t kind, bool additive) {
+    const uint8_t lf = g_app->local_faction & 1u;
     if (!additive) clear_selection();
     float vp_w = (float)sapp_width();
     float vp_h = (float)sapp_height();
     for (int i = 0; i < MAX_UNITS; i++) {
         unit_t* u = &g_app->world.units[i];
-        if (!u->active || u->faction != 0u || u->garrison_bldg >= 0 || u->kind != kind) continue;
+        if (!u->active || u->faction != lf || u->garrison_bldg >= 0 || u->kind != kind) continue;
         iso_vec2_t sp = world_to_screen_px(u->x, u->y);
         if (sp.x >= 0.0f && sp.x <= vp_w && sp.y >= 0.0f && sp.y <= vp_h) {
             u->selected = true;
@@ -496,6 +802,7 @@ static void select_same_visible_kind(uint8_t kind, bool additive) {
 }
 
 static void handle_lmb_click(float sx, float sy, bool additive) {
+    const uint8_t lf = g_app->local_faction & 1u;
     uint64_t now = stm_now();
     int hit_id = pick_friendly_unit(sx, sy);
 
@@ -503,11 +810,13 @@ static void handle_lmb_click(float sx, float sy, bool additive) {
         int bid = pick_building_at_screen(sx, sy);
         if (bid >= 0) {
             const building_t* b = &g_app->map.buildings[bid];
-            const faction_econ_t* pe = &g_app->campaign.econ[0];
-            bool is_player_base = (g_app->game_mode == GAME_MODE_CAMPAIGN && b->active &&
+            const faction_econ_t* pe = &g_app->campaign.econ[lf];
+            bool is_tactical = (g_app->game_mode == GAME_MODE_CAMPAIGN ||
+                                g_app->game_mode == GAME_MODE_MULTIPLAYER);
+            bool is_player_base = (is_tactical && b->active &&
                 (bid == pe->hq_bldg_id || bid == pe->barracks_bldg_id ||
                  bid == pe->tank_factory_bldg_id));
-            bool can_select_garrison = (b->active && b->occupant_count > 0u && b->occupant_faction == 0u);
+            bool can_select_garrison = (b->active && b->occupant_count > 0u && b->occupant_faction == lf);
             if (is_player_base && !(can_select_garrison && (g_app->view.hq_selected || additive))) {
                 set_hq_selected(true);
                 g_app->last_click_unit_id = -1;
@@ -519,7 +828,7 @@ static void handle_lmb_click(float sx, float sy, bool additive) {
                 g_app->view.hq_selected = false;
                 for (int i = 0; i < MAX_UNITS; i++) {
                     unit_t* u = &g_app->world.units[i];
-                    if (u->active && u->faction == 0u && u->garrison_bldg == (int8_t)bid) {
+                    if (u->active && u->faction == lf && u->garrison_bldg == (int8_t)bid) {
                         u->selected = true;
                     }
                 }
@@ -557,13 +866,14 @@ static void handle_lmb_click(float sx, float sy, bool additive) {
 }
 
 static void select_box(float x0, float y0, float x1, float y1, bool additive) {
+    const uint8_t lf = g_app->local_faction & 1u;
     if (!additive) clear_selection();
     if (x0 > x1) { float t = x0; x0 = x1; x1 = t; }
     if (y0 > y1) { float t = y0; y0 = y1; y1 = t; }
 
     for (int i = 0; i < MAX_UNITS; i++) {
         unit_t* u = &g_app->world.units[i];
-        if (!u->active || u->faction != 0u || u->garrison_bldg >= 0) continue;
+        if (!u->active || u->faction != lf || u->garrison_bldg >= 0) continue;
         iso_vec2_t sp = world_to_screen_px(u->x, u->y);
         bool hit = (sp.x >= x0 && sp.x <= x1 && sp.y >= y0 && sp.y <= y1);
         if (!hit && unit_is_air((unit_kind_t)u->kind)) {
@@ -618,6 +928,18 @@ static void init(void) {
     g_app->cli_smoke_campaign = g_cli_smoke_campaign;
     g_app->cli_no_audio = g_cli_no_audio;
     g_app->last_click_unit_id = -1;
+    g_app->net = (net_session_t*)calloc(1, sizeof(net_session_t));
+    if (!g_app->net) {
+        fprintf(stderr, "iso-sokol: out of memory allocating net_session_t\n");
+        sapp_request_quit();
+        return;
+    }
+    net_init(g_app->net);
+    const char* env_user = getenv("USER");
+    if (!env_user || !env_user[0]) env_user = getenv("USERNAME");
+    mp_sanitize_callsign(g_app->mp_callsign, sizeof(g_app->mp_callsign), env_user ? env_user : "CMDR");
+    snprintf(g_app->mp_join_addr, sizeof(g_app->mp_join_addr), "127.0.0.1:%u", (unsigned)NET_DEFAULT_PORT);
+
     campaign_init(&g_app->campaign);
     if (campaign_default_save_path(g_app->save_path, sizeof(g_app->save_path))) {
         (void)campaign_load_from_path(&g_app->campaign, g_app->save_path);
@@ -673,7 +995,30 @@ static void init(void) {
         .sim_speed = 0.66f
     };
 
-    if (g_app->smoke_frames > 0 && g_app->cli_smoke_campaign) {
+    if (g_cli_mp_host) {
+        setup_scenic_world();
+        g_app->mp_smoke_active = true;
+        if (net_host_start(g_app->net, g_cli_mp_port, g_app->mp_callsign, g_cli_mp_map, !g_app->smoke_nofow)) {
+            g_app->local_faction = g_app->net->local_faction & 1u;
+            g_app->game_mode = GAME_MODE_MULTIPLAYER;
+            set_screen(SCREEN_MP_LOBBY);
+        } else {
+            g_app->slog_errors++;
+            set_screen(SCREEN_MP_MENU);
+        }
+    } else if (g_cli_mp_join_ip[0]) {
+        setup_scenic_world();
+        g_app->mp_smoke_active = true;
+        snprintf(g_app->mp_join_addr, sizeof(g_app->mp_join_addr), "%.40s:%u",
+                 g_cli_mp_join_ip, (unsigned)g_cli_mp_join_port);
+        if (net_client_connect(g_app->net, g_cli_mp_join_ip, g_cli_mp_join_port, g_app->mp_callsign)) {
+            g_app->game_mode = GAME_MODE_MULTIPLAYER;
+            set_screen(SCREEN_MP_LOBBY);
+        } else {
+            g_app->slog_errors++;
+            set_screen(SCREEN_MP_MENU);
+        }
+    } else if (g_app->smoke_frames > 0 && g_app->cli_smoke_campaign) {
         launch_campaign_mission(0);
     } else if (g_app->smoke_frames > 0) {
         start_sandbox();
@@ -709,18 +1054,109 @@ static void frame(void) {
     double now_sec = stm_sec(stm_since(g_app->start_tick));
     float pan_speed = (420.0f / g_app->view.zoom) * (float)frame_sec;
 
-    if (g_app->screen == SCREEN_PLAYING) {
+    if (g_app->screen == SCREEN_PLAYING && !g_app->mp_chat_open) {
         if (g_app->keys[SAPP_KEYCODE_W] || g_app->keys[SAPP_KEYCODE_UP])    g_app->view.cam_y -= pan_speed;
         if (g_app->keys[SAPP_KEYCODE_S] || g_app->keys[SAPP_KEYCODE_DOWN])  g_app->view.cam_y += pan_speed;
         if (g_app->keys[SAPP_KEYCODE_A] || g_app->keys[SAPP_KEYCODE_LEFT])  g_app->view.cam_x -= pan_speed;
         if (g_app->keys[SAPP_KEYCODE_D] || g_app->keys[SAPP_KEYCODE_RIGHT]) g_app->view.cam_x += pan_speed;
-    } else if (g_app->screen == SCREEN_MAIN_MENU) {
+    } else if (g_app->screen == SCREEN_MAIN_MENU || g_app->screen == SCREEN_MP_MENU ||
+               g_app->screen == SCREEN_MP_LOBBY) {
         g_app->view.cam_x = g_app->menu_cam_base.x + sinf((float)now_sec * 0.11f) * 90.0f;
         g_app->view.cam_y = g_app->menu_cam_base.y + cosf((float)now_sec * 0.09f) * 60.0f;
         g_app->view.anim_time += (float)frame_sec;
     }
 
-    if (g_app->screen == SCREEN_PLAYING && !g_app->view.paused) {
+    if (g_app->net) {
+        if (g_app->screen == SCREEN_MP_MENU) {
+            net_discovery_poll(g_app->net, (float)frame_sec);
+        } else if (g_app->screen == SCREEN_MP_LOBBY) {
+            if (g_app->net->role == NET_ROLE_HOST) {
+                net_lobby_poll(g_app->net, (float)frame_sec);
+                g_app->local_faction = g_app->net->local_faction & 1u;
+                if (g_app->mp_smoke_active && g_app->smoke_frames > 0 &&
+                    g_app->net->lobby.client_connected && g_app->net->lobby.client_ready) {
+                    mp_start_host_match();
+                }
+            } else if (g_app->net->role == NET_ROLE_CLIENT) {
+                net_client_step(g_app->net, &g_app->map, &g_app->world, &g_app->campaign, (float)frame_sec);
+                g_app->local_faction = g_app->net->local_faction & 1u;
+                if (g_app->net->state == NET_STATE_LOBBY && g_app->mp_smoke_active &&
+                    g_app->smoke_frames > 0 && !g_app->mp_smoke_ready_sent) {
+                    if (net_client_set_ready(g_app->net, true)) {
+                        g_app->mp_smoke_ready_sent = true;
+                    }
+                }
+                if (g_app->net->state == NET_STATE_IN_MATCH) {
+                    mp_enter_client_match();
+                } else if (g_app->net->state == NET_STATE_DISCONNECTED) {
+                    if (g_app->mp_smoke_active && g_app->smoke_frames > 0) {
+                        fprintf(stderr, "MP SMOKE FAIL: client disconnected (%s)\n", g_app->net->status_msg);
+                        g_app->slog_errors++;
+                        sapp_request_quit();
+                        return;
+                    }
+                    (void)net_discovery_start(g_app->net);
+                    set_screen(SCREEN_MP_MENU);
+                }
+            }
+        } else if (g_app->screen == SCREEN_MP_RESULT) {
+            if (g_app->net->role == NET_ROLE_HOST) {
+                net_lobby_poll(g_app->net, (float)frame_sec);
+            } else if (g_app->net->role == NET_ROLE_CLIENT) {
+                net_client_step(g_app->net, &g_app->map, &g_app->world, &g_app->campaign, (float)frame_sec);
+                if (g_app->net->state == NET_STATE_LOBBY) {
+                    g_app->local_faction = g_app->net->local_faction & 1u;
+                    set_screen(SCREEN_MP_LOBBY);
+                }
+            }
+        }
+    }
+
+    if (g_app->game_mode == GAME_MODE_MULTIPLAYER &&
+        (g_app->screen == SCREEN_PLAYING || g_app->screen == SCREEN_PAUSED) &&
+        g_app->net) {
+        g_app->view.sim_speed = 0.66f;
+        g_app->view.paused = false;
+        if (g_app->net->role == NET_ROLE_HOST) {
+            double scaled_dt = frame_sec * 0.66;
+            g_app->sim_accum += scaled_dt;
+            if (g_app->sim_accum > 0.1) g_app->sim_accum = 0.1;
+            int substeps = 0;
+            while (g_app->sim_accum >= (double)UNIT_FIXED_DT && substeps < 4) {
+                units_tick(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, UNIT_FIXED_DT);
+                campaign_tick(&g_app->campaign, &g_app->map, &g_app->world,
+                              &g_app->astar, &g_app->queue, UNIT_FIXED_DT);
+                g_app->mp_sim_tick++;
+                g_app->sim_accum -= (double)UNIT_FIXED_DT;
+                substeps++;
+            }
+            g_app->view.anim_time += (float)scaled_dt;
+            net_host_step(g_app->net, &g_app->map, &g_app->world, &g_app->campaign,
+                          &g_app->astar, &g_app->queue, (float)frame_sec, g_app->mp_sim_tick);
+            if (g_app->net->state == NET_STATE_IN_MATCH) {
+                campaign_outcome_t outcome = campaign_check_outcome_for(
+                    &g_app->campaign, &g_app->map, g_app->local_faction);
+                if (outcome != CAMP_OUTCOME_NONE) {
+                    uint8_t winner = (outcome == CAMP_OUTCOME_VICTORY)
+                                   ? (g_app->local_faction & 1u)
+                                   : ((g_app->local_faction ^ 1u) & 1u);
+                    (void)net_host_send_match_end(g_app->net, winner, NET_END_HQ_DESTROYED, &g_app->campaign);
+                    set_screen(SCREEN_MP_RESULT);
+                }
+            } else if (g_app->net->state == NET_STATE_DISCONNECTED) {
+                set_screen(SCREEN_MP_RESULT);
+            }
+        } else if (g_app->net->role == NET_ROLE_CLIENT) {
+            net_client_step(g_app->net, &g_app->map, &g_app->world, &g_app->campaign, (float)frame_sec);
+            net_client_tick_visuals(g_app->net, &g_app->map, &g_app->world, (float)frame_sec);
+            g_app->view.anim_time += (float)(frame_sec * 0.66);
+            if (g_app->net->state == NET_STATE_RESULT || g_app->net->state == NET_STATE_DISCONNECTED) {
+                set_screen(SCREEN_MP_RESULT);
+            } else if (g_app->net->state == NET_STATE_LOBBY) {
+                set_screen(SCREEN_MP_LOBBY);
+            }
+        }
+    } else if (g_app->screen == SCREEN_PLAYING && !g_app->view.paused) {
         double scaled_dt = frame_sec * (double)g_app->view.sim_speed;
         g_app->sim_accum += scaled_dt;
         if (g_app->sim_accum > 0.1) g_app->sim_accum = 0.1;
@@ -768,9 +1204,18 @@ static void frame(void) {
     if (g_app->map.light_generation != g_app->map.generation) {
         map_recompute_shadows(&g_app->map);
     }
+    mp_sync_view();
     render_frame(&g_app->render, &g_app->map, &g_app->world, &g_app->queue, &g_app->atlas, &g_app->view);
 
-    g_app->rendered_frames++;
+    if (!g_app->mp_smoke_active || g_app->screen == SCREEN_PLAYING) {
+        g_app->rendered_frames++;
+    } else if (g_app->smoke_frames > 0 && now_sec >= 25.0) {
+        fprintf(stderr, "MP SMOKE TIMEOUT waiting in screen=%d status=%s\n",
+                (int)g_app->screen, g_app->net ? g_app->net->status_msg : "");
+        g_app->slog_errors++;
+        sapp_request_quit();
+        return;
+    }
     if (g_app->smoke_frames > 0 && g_app->rendered_frames >= g_app->smoke_frames) {
         printf("SMOKE OK frames=%d units=%d shots=%llu kia=%llu decals=%d fx=%d vis_tiles=%d avg_astar_us=%.1f wth=%s temp=%.0fC freeze=%.2f slog_errors=%d\n",
             g_app->rendered_frames, g_app->world.active_count,
@@ -800,12 +1245,96 @@ static void event(const sapp_event* ev) {
             g_app->view.drag_active = false;
             break;
 
+        case SAPP_EVENTTYPE_CHAR: {
+            uint32_t ch = ev->char_code;
+            if (ch < 32u || ch > 126u) break;
+            if (g_app->mp_chat_open &&
+                (g_app->screen == SCREEN_MP_LOBBY ||
+                 (g_app->screen == SCREEN_PLAYING && g_app->game_mode == GAME_MODE_MULTIPLAYER))) {
+                size_t len = strlen(g_app->mp_chat_draft);
+                if (len + 1 < sizeof(g_app->mp_chat_draft)) {
+                    g_app->mp_chat_draft[len] = (char)ch;
+                    g_app->mp_chat_draft[len + 1] = '\0';
+                    mp_sync_view();
+                }
+                break;
+            }
+            if (g_app->screen == SCREEN_MP_MENU && g_app->mp_input_focus == 1) {
+                if (ch == 32u) break;
+                size_t len = strlen(g_app->mp_callsign);
+                if (len + 1 < sizeof(g_app->mp_callsign)) {
+                    g_app->mp_callsign[len] = (char)ch;
+                    g_app->mp_callsign[len + 1] = '\0';
+                    mp_sync_view();
+                }
+            } else if (g_app->screen == SCREEN_MP_MENU && g_app->mp_input_focus == 2) {
+                if (ch == 32u) break;
+                size_t len = strlen(g_app->mp_join_addr);
+                if (len + 1 < sizeof(g_app->mp_join_addr)) {
+                    g_app->mp_join_addr[len] = (char)ch;
+                    g_app->mp_join_addr[len + 1] = '\0';
+                    mp_sync_view();
+                }
+            }
+            break;
+        }
+
         case SAPP_EVENTTYPE_KEY_DOWN: {
+            /* Active opponent chat typing intercepts ALL keys (Enter sends, Esc cancels, Backspace deletes) */
+            if (g_app->mp_chat_open &&
+                (g_app->screen == SCREEN_MP_LOBBY ||
+                 (g_app->screen == SCREEN_PLAYING && g_app->game_mode == GAME_MODE_MULTIPLAYER))) {
+                if (ev->key_code == SAPP_KEYCODE_BACKSPACE) {
+                    size_t len = strlen(g_app->mp_chat_draft);
+                    if (len > 0) g_app->mp_chat_draft[len - 1] = '\0';
+                    mp_sync_view();
+                } else if (!ev->key_repeat &&
+                           (ev->key_code == SAPP_KEYCODE_ENTER || ev->key_code == SAPP_KEYCODE_KP_ENTER)) {
+                    if (g_app->mp_chat_draft[0] != '\0' && g_app->net) {
+                        (void)net_send_chat(g_app->net, g_app->local_faction & 1u, g_app->mp_chat_draft);
+                    }
+                    g_app->mp_chat_draft[0] = '\0';
+                    g_app->mp_chat_open = false;
+                    mp_sync_view();
+                } else if (!ev->key_repeat && ev->key_code == SAPP_KEYCODE_ESCAPE) {
+                    g_app->mp_chat_draft[0] = '\0';
+                    g_app->mp_chat_open = false;
+                    mp_sync_view();
+                }
+                break;
+            }
+
+            /* Active text field editing on SCREEN_MP_MENU intercepts keys */
+            if (g_app->screen == SCREEN_MP_MENU && g_app->mp_input_focus != 0) {
+                char* field = (g_app->mp_input_focus == 1) ? g_app->mp_callsign : g_app->mp_join_addr;
+                if (ev->key_code == SAPP_KEYCODE_BACKSPACE) {
+                    size_t len = strlen(field);
+                    if (len > 0) field[len - 1] = '\0';
+                    mp_sync_view();
+                } else if (!ev->key_repeat && ev->key_code == SAPP_KEYCODE_TAB) {
+                    g_app->mp_input_focus = (g_app->mp_input_focus == 1) ? 2 : 1;
+                    mp_sync_view();
+                } else if (!ev->key_repeat &&
+                           (ev->key_code == SAPP_KEYCODE_ENTER || ev->key_code == SAPP_KEYCODE_KP_ENTER)) {
+                    int prev = g_app->mp_input_focus;
+                    g_app->mp_input_focus = 0;
+                    if (!g_app->mp_callsign[0]) snprintf(g_app->mp_callsign, sizeof(g_app->mp_callsign), "CMDR");
+                    mp_sync_view();
+                    if (prev == 2) handle_ui_action(UI_ACT_MP_JOIN);
+                } else if (!ev->key_repeat && ev->key_code == SAPP_KEYCODE_ESCAPE) {
+                    g_app->mp_input_focus = 0;
+                    if (!g_app->mp_callsign[0]) snprintf(g_app->mp_callsign, sizeof(g_app->mp_callsign), "CMDR");
+                    mp_sync_view();
+                }
+                break;
+            }
+
             if (g_app->ctrl_down && ev->key_code == SAPP_KEYCODE_A &&
                 g_app->screen == SCREEN_PLAYING) {
+                const uint8_t lf = g_app->local_faction & 1u;
                 for (int i = 0; i < MAX_UNITS; i++) {
                     unit_t* u = &g_app->world.units[i];
-                    if (u->active && u->faction == 0u) {
+                    if (u->active && u->faction == lf) {
                         g_app->view.hq_selected = false;
                         u->selected = true;
                         pulse_selected_path_fade(u);
@@ -819,6 +1348,14 @@ static void event(const sapp_event* ev) {
             if (ev->key_repeat) break;
 
             if (g_app->screen != SCREEN_PLAYING) {
+                if (g_app->screen == SCREEN_MP_LOBBY &&
+                    (ev->key_code == SAPP_KEYCODE_ENTER || ev->key_code == SAPP_KEYCODE_KP_ENTER)) {
+                    g_app->mp_chat_open = true;
+                    g_app->mp_chat_draft[0] = '\0';
+                    memset(g_app->keys, 0, sizeof(g_app->keys));
+                    mp_sync_view();
+                    break;
+                }
                 switch (ev->key_code) {
                     case SAPP_KEYCODE_UP:
                     case SAPP_KEYCODE_W:
@@ -829,14 +1366,20 @@ static void event(const sapp_event* ev) {
                         g_app->view.menu_cursor = ui_move_cursor(+1);
                         break;
                     case SAPP_KEYCODE_ENTER:
+                    case SAPP_KEYCODE_KP_ENTER:
                     case SAPP_KEYCODE_SPACE: {
                         int idx = ui_active_cursor_index();
                         if (idx >= 0) handle_ui_action(g_app->view.ui_buttons[idx].action);
                         break;
                     }
                     case SAPP_KEYCODE_ESCAPE:
-                        if (g_app->screen == SCREEN_MISSION_SELECT || g_app->screen == SCREEN_BRIEFING) {
+                        if (g_app->screen == SCREEN_MISSION_SELECT || g_app->screen == SCREEN_BRIEFING ||
+                            g_app->screen == SCREEN_MP_MENU) {
                             handle_ui_action(UI_ACT_BACK);
+                        } else if (g_app->screen == SCREEN_MP_LOBBY) {
+                            handle_ui_action(UI_ACT_MP_LEAVE);
+                        } else if (g_app->screen == SCREEN_MP_RESULT) {
+                            handle_ui_action(UI_ACT_MP_LEAVE);
                         } else if (g_app->screen == SCREEN_PAUSED) {
                             handle_ui_action(UI_ACT_RESUME);
                         } else if (g_app->screen == SCREEN_VICTORY || g_app->screen == SCREEN_DEFEAT) {
@@ -848,9 +1391,28 @@ static void event(const sapp_event* ev) {
                 break;
             }
 
-            // Shared camera/HUD/audio keys (legal in both Sandbox and Campaign)
+            /* Enter opens opponent chat during live Multiplayer match */
+            if (g_app->game_mode == GAME_MODE_MULTIPLAYER &&
+                (ev->key_code == SAPP_KEYCODE_ENTER || ev->key_code == SAPP_KEYCODE_KP_ENTER)) {
+                g_app->mp_chat_open = true;
+                g_app->mp_chat_draft[0] = '\0';
+                memset(g_app->keys, 0, sizeof(g_app->keys));
+                mp_sync_view();
+                break;
+            }
+
+            // Shared camera/HUD/audio keys (legal in Sandbox, Campaign, and Multiplayer)
             if (g_app->shift_down && ev->key_code == SAPP_KEYCODE_R) {
-                (void)units_order_retreat_to_repair(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue);
+                if (g_app->game_mode == GAME_MODE_MULTIPLAYER) {
+                    net_cmd_t cmd;
+                    memset(&cmd, 0, sizeof(cmd));
+                    cmd.kind = (uint8_t)NET_CMD_RETREAT;
+                    cmd.faction = g_app->local_faction & 1u;
+                    cmd.unit_count = (uint16_t)mp_collect_selected_ids(cmd.unit_ids, NET_MAX_CMD_UNITS);
+                    if (cmd.unit_count > 0u) mp_dispatch_cmd(&cmd);
+                } else {
+                    (void)units_order_retreat_to_repair(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue);
+                }
                 break;
             }
             switch (ev->key_code) {
@@ -877,18 +1439,33 @@ static void event(const sapp_event* ev) {
                     g_app->view.show_hud = !g_app->view.show_hud;
                     break;
                 case SAPP_KEYCODE_K:
-                    units_eject_garrison_selected(&g_app->world, &g_app->map);
+                    if (g_app->game_mode == GAME_MODE_MULTIPLAYER) {
+                        net_cmd_t cmd;
+                        memset(&cmd, 0, sizeof(cmd));
+                        cmd.kind = (uint8_t)NET_CMD_EJECT;
+                        cmd.faction = g_app->local_faction & 1u;
+                        cmd.unit_count = (uint16_t)mp_collect_selected_ids(cmd.unit_ids, NET_MAX_CMD_UNITS);
+                        if (cmd.unit_count > 0u) mp_dispatch_cmd(&cmd);
+                    } else {
+                        units_eject_garrison_selected(&g_app->world, &g_app->map);
+                    }
                     break;
                 case SAPP_KEYCODE_LEFT_BRACKET:
-                    g_app->view.sim_speed -= 0.10f;
-                    if (g_app->view.sim_speed < 0.25f) g_app->view.sim_speed = 0.25f;
+                    if (g_app->game_mode != GAME_MODE_MULTIPLAYER) {
+                        g_app->view.sim_speed -= 0.10f;
+                        if (g_app->view.sim_speed < 0.25f) g_app->view.sim_speed = 0.25f;
+                    }
                     break;
                 case SAPP_KEYCODE_RIGHT_BRACKET:
-                    g_app->view.sim_speed += 0.10f;
-                    if (g_app->view.sim_speed > 2.00f) g_app->view.sim_speed = 2.00f;
+                    if (g_app->game_mode != GAME_MODE_MULTIPLAYER) {
+                        g_app->view.sim_speed += 0.10f;
+                        if (g_app->view.sim_speed > 2.00f) g_app->view.sim_speed = 2.00f;
+                    }
                     break;
                 case SAPP_KEYCODE_0:
-                    g_app->view.sim_speed = 0.66f;
+                    if (g_app->game_mode != GAME_MODE_MULTIPLAYER) {
+                        g_app->view.sim_speed = 0.66f;
+                    }
                     break;
                 case SAPP_KEYCODE_ESCAPE:
                     if (g_app->view.brush_mode != 0) g_app->view.brush_mode = 0;
@@ -897,24 +1474,51 @@ static void event(const sapp_event* ev) {
                 default: break;
             }
 
-            if (g_app->game_mode == GAME_MODE_CAMPAIGN) {
+            if (g_app->game_mode == GAME_MODE_CAMPAIGN || g_app->game_mode == GAME_MODE_MULTIPLAYER) {
+                const uint8_t lf = g_app->local_faction & 1u;
+                const bool is_mp = (g_app->game_mode == GAME_MODE_MULTIPLAYER);
                 switch (ev->key_code) {
                     case SAPP_KEYCODE_TAB:
                         set_hq_selected(true);
                         break;
                     case SAPP_KEYCODE_R:
-                        (void)units_order_retreat_to_repair(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue);
+                        if (is_mp) {
+                            net_cmd_t cmd;
+                            memset(&cmd, 0, sizeof(cmd));
+                            cmd.kind = (uint8_t)NET_CMD_RETREAT;
+                            cmd.faction = lf;
+                            cmd.unit_count = (uint16_t)mp_collect_selected_ids(cmd.unit_ids, NET_MAX_CMD_UNITS);
+                            if (cmd.unit_count > 0u) mp_dispatch_cmd(&cmd);
+                        } else {
+                            (void)units_order_retreat_to_repair(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue);
+                        }
                         break;
                     case SAPP_KEYCODE_BACKSPACE:
-                        (void)campaign_hq_cancel_last(&g_app->campaign, 0u);
+                        if (is_mp) {
+                            net_cmd_t cmd;
+                            memset(&cmd, 0, sizeof(cmd));
+                            cmd.kind = (uint8_t)NET_CMD_CANCEL;
+                            cmd.faction = lf;
+                            mp_dispatch_cmd(&cmd);
+                        } else {
+                            (void)campaign_hq_cancel_last(&g_app->campaign, 0u);
+                        }
                         break;
                     case SAPP_KEYCODE_J: {
-                        if (g_app->campaign.econ[0].req >= 120.0f &&
-                            g_app->world.air_cd[0] <= 0.0f) {
+                        if (g_app->campaign.econ[lf].req >= 120.0f &&
+                            g_app->world.air_cd[lf] <= 0.0f) {
                             iso_vec2_t iso = screen_to_iso(g_app->mouse_x, g_app->mouse_y);
                             iso_vec2_t wp = { 0 };
                             if (map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wp)) {
-                                if (units_call_airstrike(&g_app->world, &g_app->map, 0u, wp.x, wp.y)) {
+                                if (is_mp) {
+                                    net_cmd_t cmd;
+                                    memset(&cmd, 0, sizeof(cmd));
+                                    cmd.kind = (uint8_t)NET_CMD_AIRSTRIKE;
+                                    cmd.faction = lf;
+                                    cmd.fx = wp.x;
+                                    cmd.fy = wp.y;
+                                    mp_dispatch_cmd(&cmd);
+                                } else if (units_call_airstrike(&g_app->world, &g_app->map, 0u, wp.x, wp.y)) {
                                     g_app->campaign.econ[0].req -= 120.0f;
                                 }
                             }
@@ -922,13 +1526,25 @@ static void event(const sapp_event* ev) {
                         break;
                     }
                     case SAPP_KEYCODE_SPACE:
-                        g_app->view.paused = !g_app->view.paused;
+                        if (!is_mp) {
+                            g_app->view.paused = !g_app->view.paused;
+                        }
                         break;
                     default:
                         if (kc >= (int)SAPP_KEYCODE_F1 && kc <= (int)SAPP_KEYCODE_F12) {
                             int slot = kc - (int)SAPP_KEYCODE_F1;
-                            (void)campaign_hq_enqueue(&g_app->campaign, &g_app->map,
-                                                      &g_app->world, 0u, campaign_produce_kind(slot));
+                            unit_kind_t kind = campaign_produce_kind(slot);
+                            if (is_mp) {
+                                net_cmd_t cmd;
+                                memset(&cmd, 0, sizeof(cmd));
+                                cmd.kind = (uint8_t)NET_CMD_PRODUCE;
+                                cmd.faction = lf;
+                                cmd.arg0 = (int16_t)kind;
+                                mp_dispatch_cmd(&cmd);
+                            } else {
+                                (void)campaign_hq_enqueue(&g_app->campaign, &g_app->map,
+                                                          &g_app->world, 0u, kind);
+                            }
                         }
                         break;
                 }
@@ -1015,11 +1631,16 @@ static void event(const sapp_event* ev) {
             g_app->view.mouse_x = ev->mouse_x;
             g_app->view.mouse_y = ev->mouse_y;
             bool in_campaign_ui = (g_app->screen == SCREEN_PLAYING &&
-                                   g_app->game_mode == GAME_MODE_CAMPAIGN);
+                                   (g_app->game_mode == GAME_MODE_CAMPAIGN ||
+                                    g_app->game_mode == GAME_MODE_MULTIPLAYER));
             if (g_app->screen != SCREEN_PLAYING || in_campaign_ui) {
                 int act = ui_hit_test(g_app->view.ui_buttons, g_app->view.ui_button_count,
                                       ev->mouse_x, ev->mouse_y);
                 if (act >= 0) {
+                    if (g_app->screen == SCREEN_MP_MENU &&
+                        act != (int)UI_ACT_MP_FIELD_NAME && act != (int)UI_ACT_MP_FIELD_ADDR) {
+                        g_app->mp_input_focus = 0;
+                    }
                     for (int i = 0; i < g_app->view.ui_button_count; i++) {
                         if (g_app->view.ui_buttons[i].action == act) {
                             g_app->view.menu_cursor = i;
@@ -1034,6 +1655,10 @@ static void event(const sapp_event* ev) {
                         handle_ui_action(act);
                     }
                     break;
+                }
+                if (g_app->screen == SCREEN_MP_MENU) {
+                    g_app->mp_input_focus = 0;
+                    mp_sync_view();
                 }
                 if (in_campaign_ui &&
                     (ui_point_in_any_button(g_app->view.ui_buttons, g_app->view.ui_button_count,
@@ -1090,7 +1715,8 @@ static void event(const sapp_event* ev) {
                     paint_elev_at_screen(ev->mouse_x, ev->mouse_y, -1);
                 } else if (g_app->view.brush_mode != 0) {
                     paint_at_screen(ev->mouse_x, ev->mouse_y, TERRAIN_GRASS);
-                } else if (g_app->game_mode == GAME_MODE_CAMPAIGN && g_app->view.hq_selected) {
+                } else if ((g_app->game_mode == GAME_MODE_CAMPAIGN ||
+                            g_app->game_mode == GAME_MODE_MULTIPLAYER) && g_app->view.hq_selected) {
                     iso_vec2_t iso = screen_to_iso(ev->mouse_x, ev->mouse_y);
                     iso_vec2_t wp = { 0 };
                     if (map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wp)) {
@@ -1100,11 +1726,40 @@ static void event(const sapp_event* ev) {
                         if (ty < 0) ty = 0;
                         if (tx >= g_app->map.w) tx = g_app->map.w - 1;
                         if (ty >= g_app->map.h) ty = g_app->map.h - 1;
-                        campaign_hq_set_rally(&g_app->campaign, &g_app->map, 0u, tx, ty);
+                        if (g_app->game_mode == GAME_MODE_MULTIPLAYER) {
+                            net_cmd_t cmd;
+                            memset(&cmd, 0, sizeof(cmd));
+                            cmd.kind = (uint8_t)NET_CMD_RALLY;
+                            cmd.faction = g_app->local_faction & 1u;
+                            cmd.arg0 = (int16_t)tx;
+                            cmd.arg1 = (int16_t)ty;
+                            mp_dispatch_cmd(&cmd);
+                        } else {
+                            campaign_hq_set_rally(&g_app->campaign, &g_app->map, 0u, tx, ty);
+                        }
                     }
                 } else {
                     int bid = pick_building_at_screen(ev->mouse_x, ev->mouse_y);
-                    if (bid >= 0) {
+                    if (g_app->game_mode == GAME_MODE_MULTIPLAYER) {
+                        net_cmd_t cmd;
+                        memset(&cmd, 0, sizeof(cmd));
+                        cmd.faction = g_app->local_faction & 1u;
+                        cmd.unit_count = (uint16_t)mp_collect_selected_ids(cmd.unit_ids, NET_MAX_CMD_UNITS);
+                        if (cmd.unit_count > 0u) {
+                            if (bid >= 0) {
+                                cmd.kind = (uint8_t)NET_CMD_BLDG_INTERACT;
+                                cmd.arg0 = (int16_t)bid;
+                            } else {
+                                iso_vec2_t iso = screen_to_iso(ev->mouse_x, ev->mouse_y);
+                                iso_vec2_t wp = { 0 };
+                                (void)map_screen_to_world_h(&g_app->map, iso.x, iso.y, &wp);
+                                cmd.kind = (uint8_t)NET_CMD_MOVE;
+                                cmd.arg0 = (int16_t)floorf(wp.x);
+                                cmd.arg1 = (int16_t)floorf(wp.y);
+                            }
+                            mp_dispatch_cmd(&cmd);
+                        }
+                    } else if (bid >= 0) {
                         units_order_building_interact(&g_app->world, &g_app->map, &g_app->astar, &g_app->queue, bid);
                     } else {
                         iso_vec2_t iso = screen_to_iso(ev->mouse_x, ev->mouse_y);
@@ -1197,6 +1852,11 @@ static void cleanup(void) {
     int err_exit = 0;
     if (g_app) {
         err_exit = g_app->slog_errors;
+        if (g_app->net) {
+            net_shutdown(g_app->net);
+            free(g_app->net);
+            g_app->net = NULL;
+        }
         osc_audio_shutdown(&g_app->audio);
         render_shutdown(&g_app->render);
         free(g_app);
@@ -1224,6 +1884,18 @@ sapp_desc sokol_main(int argc, char* argv[]) {
             g_cli_smoke_campaign = true;
         } else if (strcmp(argv[i], "--no-audio") == 0) {
             g_cli_no_audio = true;
+        } else if (strcmp(argv[i], "--mp-host") == 0) {
+            g_cli_mp_host = true;
+            g_cli_mp_port = NET_DEFAULT_PORT;
+        } else if (strncmp(argv[i], "--mp-host=", 10) == 0) {
+            g_cli_mp_host = true;
+            int p = atoi(argv[i] + 10);
+            if (p > 0 && p <= 65535) g_cli_mp_port = (uint16_t)p;
+        } else if (strncmp(argv[i], "--mp-join=", 10) == 0) {
+            (void)mp_parse_ip_port(argv[i] + 10, g_cli_mp_join_ip, sizeof(g_cli_mp_join_ip), &g_cli_mp_join_port);
+        } else if (strncmp(argv[i], "--mp-map=", 9) == 0) {
+            int mm = atoi(argv[i] + 9);
+            if (mm >= 0 && mm < CAMPAIGN_MISSION_COUNT) g_cli_mp_map = mm;
         }
     }
 

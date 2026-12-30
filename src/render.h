@@ -11,6 +11,7 @@
 #include "astar.h"
 #include "campaign.h"
 #include "map.h"
+#include "net.h"
 #include "units.h"
 
 #define RENDER_MAX_INSTANCES 65536
@@ -62,7 +63,18 @@ typedef struct {
     int menu_cursor;
     float mouse_x, mouse_y;
     const campaign_t* campaign;
-    ui_button_t ui_buttons[24];
+    const net_session_t* net;
+    uint8_t local_faction;
+    bool mp_enemy_hq_known;
+    int mp_rtt_ms;
+    bool mp_is_host;
+    int mp_input_focus;         /* 0=none, 1=callsign, 2=join_addr */
+    const char* mp_callsign;
+    const char* mp_join_addr;
+    const char* mp_status;
+    bool mp_chat_open;
+    const char* mp_chat_draft;
+    ui_button_t ui_buttons[32];
     int ui_button_count;
 } render_view_t;
 

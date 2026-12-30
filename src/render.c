@@ -55,11 +55,11 @@ static inline uint32_t apply_fow_shade(uint32_t col, uint8_t fog) {
     return abgr((uint8_t)((r * 34) >> 8), (uint8_t)((g * 38) >> 8), (uint8_t)((b * 48) >> 8), a);
 }
 
-static inline uint8_t building_max_fog(const unit_world_t* w, const building_t* bl) {
+static inline uint8_t building_max_fog(const unit_world_t* w, uint8_t faction, const building_t* bl) {
     uint8_t mf = FOG_UNEXPLORED;
     for (int dy = 0; dy < (int)bl->h; dy++) {
         for (int dx = 0; dx < (int)bl->w; dx++) {
-            uint8_t f = units_tile_fog(w, 0u, bl->tx + dx, bl->ty + dy);
+            uint8_t f = units_tile_fog(w, faction, bl->tx + dx, bl->ty + dy);
             if (f > mf) mf = f;
         }
     }
@@ -181,7 +181,7 @@ static void push_semplice_text_scaled(
     }
 }
 
-static char s_ui_labels[24][96];
+static char s_ui_labels[32][96];
 
 static void ui_btn_push(
     render_view_t* view, float x, float y, float w, float h,
@@ -203,18 +203,22 @@ void render_build_ui(
     if (!view) return;
     view->ui_button_count = 0;
     const campaign_t* c = view->campaign;
+    const net_session_t* net = view->net;
     app_screen_t scr = (app_screen_t)view->screen;
+    const uint8_t lf = view->local_faction & 1u;
+    bool is_tactical_mode = (view->game_mode == GAME_MODE_CAMPAIGN ||
+                             view->game_mode == GAME_MODE_MULTIPLAYER);
 
-    if (scr == SCREEN_PLAYING && view->game_mode != GAME_MODE_CAMPAIGN) return;
+    if (scr == SCREEN_PLAYING && !is_tactical_mode) return;
 
     if (scr == SCREEN_PLAYING && c) {
-        const faction_econ_t* e = &c->econ[0];
+        const faction_econ_t* e = &c->econ[lf];
         bool hq_alive = (e->hq_bldg_id >= 0 && m && e->hq_bldg_id < m->building_count &&
                          m->buildings[e->hq_bldg_id].active && m->buildings[e->hq_bldg_id].hp > 0.0f);
         int pop = 0;
         if (w) {
             for (int i = 0; i < MAX_UNITS; i++) {
-                if (w->units[i].active && w->units[i].faction == 0u) pop++;
+                if (w->units[i].active && w->units[i].faction == lf) pop++;
             }
         }
         ui_btn_push(view, vp_w - 74.0f, 6.0f, 66.0f, 18.0f,
@@ -242,7 +246,7 @@ void render_build_ui(
                 if (br == PROD_BRANCH_BARRACKS) br_q_count = e->barracks_q.count;
                 else if (br == PROD_BRANCH_TANK_FACTORY) br_q_count = e->tank_q.count;
             }
-            bool br_ok = campaign_branch_alive(c, m, 0u, br);
+            bool br_ok = campaign_branch_alive(c, m, lf, br);
             bool can = hq_alive && br_ok && br_q_count < HQ_QUEUE_MAX &&
                        e->req >= (float)cost && pop + total_q < e->pop_cap;
             int idx = view->ui_button_count;
@@ -267,7 +271,9 @@ void render_build_ui(
 
     switch (scr) {
         case SCREEN_MAIN_MENU: {
-            float by = vp_h * 0.31f;
+            float m_bh = 36.0f;
+            float m_gap = 8.0f;
+            float by = vp_h * 0.27f;
             int cont_m = 1;
             if (c) {
                 cont_m = c->current_mission + 1;
@@ -277,15 +283,17 @@ void render_build_ui(
             snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
                      "CONTINUE CAMPAIGN  OP.%02d (%d VET)", cont_m, c ? c->roster_count : 0);
             bool has_save = c && (c->unlocked_mission > 0 || c->missions_won > 0 || c->roster_count > 0);
-            ui_btn_push(view, mx, by, bw, bh, UI_ACT_CONTINUE, s_ui_labels[idx], has_save);
+            ui_btn_push(view, mx, by, bw, m_bh, UI_ACT_CONTINUE, s_ui_labels[idx], has_save);
             idx++;
-            ui_btn_push(view, mx, by + (float)idx++ * (bh + gap), bw, bh,
+            ui_btn_push(view, mx, by + (float)idx++ * (m_bh + m_gap), bw, m_bh,
                         UI_ACT_NEW_CAMPAIGN, "NEW CAMPAIGN", true);
-            ui_btn_push(view, mx, by + (float)idx++ * (bh + gap), bw, bh,
+            ui_btn_push(view, mx, by + (float)idx++ * (m_bh + m_gap), bw, m_bh,
                         UI_ACT_MISSION_SELECT, "MISSION SELECT", true);
-            ui_btn_push(view, mx, by + (float)idx++ * (bh + gap), bw, bh,
+            ui_btn_push(view, mx, by + (float)idx++ * (m_bh + m_gap), bw, m_bh,
+                        UI_ACT_MULTIPLAYER, "MULTIPLAYER  (LAN / IP)", true);
+            ui_btn_push(view, mx, by + (float)idx++ * (m_bh + m_gap), bw, m_bh,
                         UI_ACT_SANDBOX, "SANDBOX BATTLE", true);
-            ui_btn_push(view, mx, by + (float)idx++ * (bh + gap), bw, bh,
+            ui_btn_push(view, mx, by + (float)idx++ * (m_bh + m_gap), bw, m_bh,
                         UI_ACT_QUIT, "QUIT", true);
             break;
         }
@@ -320,14 +328,21 @@ void render_build_ui(
             float by = vp_h * 0.42f;
             ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
                         UI_ACT_RESUME, "RESUME  [ESC]", true);
-            if (view->game_mode == GAME_MODE_CAMPAIGN) {
+            if (view->game_mode == GAME_MODE_MULTIPLAYER) {
                 ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
-                            UI_ACT_RESTART, "RESTART MISSION", true);
+                            UI_ACT_MP_LEAVE, "LEAVE MATCH", true);
+                ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                            UI_ACT_QUIT, "QUIT", true);
+            } else {
+                if (view->game_mode == GAME_MODE_CAMPAIGN) {
+                    ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                                UI_ACT_RESTART, "RESTART MISSION", true);
+                }
+                ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                            UI_ACT_MAIN_MENU, "MAIN MENU", true);
+                ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                            UI_ACT_QUIT, "QUIT", true);
             }
-            ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
-                        UI_ACT_MAIN_MENU, "MAIN MENU", true);
-            ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
-                        UI_ACT_QUIT, "QUIT", true);
             break;
         }
         case SCREEN_VICTORY: {
@@ -345,6 +360,122 @@ void render_build_ui(
             float by = vp_h * 0.57f;
             ui_btn_push(view, mx, by, bw, bh, UI_ACT_RETRY, "RETRY MISSION  [ENTER]", true);
             ui_btn_push(view, mx, by + bh + gap, bw, bh, UI_ACT_MAIN_MENU, "MAIN MENU", true);
+            break;
+        }
+        case SCREEN_MP_MENU: {
+            float py = 32.0f;
+            float row_w = pw - 64.0f;
+            float rx = bx + 32.0f;
+            float y = py + 92.0f;
+            const char* cname = (view->mp_callsign && view->mp_callsign[0]) ? view->mp_callsign : "CMDR";
+            const char* jaddr = (view->mp_join_addr) ? view->mp_join_addr : "127.0.0.1:27450";
+
+            snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
+                     "CALLSIGN: %s%s", cname, (view->mp_input_focus == 1) ? "_" : "");
+            ui_btn_push(view, rx, y, row_w, 30.0f, UI_ACT_MP_FIELD_NAME, s_ui_labels[idx], true);
+            idx++;
+            y += 38.0f;
+
+            snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
+                     "JOIN IP:PORT: %s%s", jaddr, (view->mp_input_focus == 2) ? "_" : "");
+            ui_btn_push(view, rx, y, row_w, 30.0f, UI_ACT_MP_FIELD_ADDR, s_ui_labels[idx], true);
+            idx++;
+            y += 40.0f;
+
+            float half_w = (row_w - 10.0f) * 0.5f;
+            ui_btn_push(view, rx, y, half_w, 34.0f,
+                        UI_ACT_MP_HOST, "HOST MATCH  (TCP 27450)", true);
+            ui_btn_push(view, rx + half_w + 10.0f, y, half_w, 34.0f,
+                        UI_ACT_MP_JOIN, "JOIN DIRECT", true);
+            y += 58.0f;
+
+            for (int i = 0; i < NET_MAX_LAN_HOSTS; i++) {
+                const net_lan_host_t* h = (net && i < NET_MAX_LAN_HOSTS) ? &net->lan_hosts[i] : NULL;
+                if (h && h->active) {
+                    const campaign_mission_t* ms = campaign_get_mission((int)h->mission_idx);
+                    snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
+                             "LAN: %-14s  %s:%u  %s  FOW:%s  [%u/%u]",
+                             h->name, h->ip, (unsigned)h->port,
+                             ms ? ms->title : "OP.01",
+                             h->fow_enabled ? "ON" : "OFF",
+                             (unsigned)h->players_cur, (unsigned)h->players_max);
+                    ui_btn_push(view, rx, y + (float)i * 34.0f, row_w, 28.0f,
+                                (ui_action_t)(UI_ACT_MP_LAN_0 + i), s_ui_labels[idx], true);
+                } else {
+                    snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
+                             "%s", (i == 0) ? "--- LISTENING FOR LAN HOSTS (UDP 27451) ---" : "--- EMPTY SLOT ---");
+                    ui_btn_push(view, rx, y + (float)i * 34.0f, row_w, 28.0f,
+                                (ui_action_t)(UI_ACT_MP_LAN_0 + i), s_ui_labels[idx], false);
+                }
+                idx++;
+            }
+            y += (float)NET_MAX_LAN_HOSTS * 34.0f + 16.0f;
+            ui_btn_push(view, rx, y, row_w, 34.0f, UI_ACT_BACK, "BACK  [ESC]", true);
+            break;
+        }
+        case SCREEN_MP_LOBBY: {
+            float py = 32.0f;
+            float row_w = pw - 64.0f;
+            float rx = bx + 32.0f;
+            bool is_host = (net && net->role == NET_ROLE_HOST) || view->mp_is_host;
+            int midx = net ? net->lobby.mission_idx : 0;
+            const campaign_mission_t* ms = campaign_get_mission(midx);
+            uint8_t hf = net ? net->lobby.host_faction : 0u;
+            bool fow = net ? net->lobby.fow_enabled : true;
+
+            float y = py + 150.0f;
+            snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
+                     "MAP: %s (%dx%d)%s",
+                     ms ? ms->title : "OP.01",
+                     ms ? ms->map_w : 128, ms ? ms->map_h : 128,
+                     is_host ? "  [CLICK TO CYCLE]" : "");
+            ui_btn_push(view, rx, y, row_w, 30.0f, UI_ACT_MP_MAP_CYCLE, s_ui_labels[idx], is_host);
+            idx++;
+            y += 36.0f;
+
+            float half_w = (row_w - 10.0f) * 0.5f;
+            snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
+                     "HOST SIDE: %s%s", (hf == 0u) ? "WEST (OLIVE)" : "EAST (CRIMSON)",
+                     is_host ? "  [SWAP]" : "");
+            ui_btn_push(view, rx, y, half_w, 30.0f, UI_ACT_MP_SWAP_SIDES, s_ui_labels[idx], is_host);
+            idx++;
+
+            snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
+                     "FOG OF WAR: %s%s", fow ? "ON" : "OFF", is_host ? "  [TOGGLE]" : "");
+            ui_btn_push(view, rx + half_w + 10.0f, y, half_w, 30.0f, UI_ACT_MP_TOGGLE_FOW, s_ui_labels[idx], is_host);
+            idx++;
+            y += 40.0f;
+
+            if (is_host) {
+                bool can_start = net && net->lobby.client_connected && net->lobby.client_ready;
+                ui_btn_push(view, rx, y, half_w, 34.0f, UI_ACT_MP_START,
+                            can_start ? "START MATCH" : "WAITING FOR OPPONENT READY", can_start);
+            } else {
+                bool ready = net && net->lobby.client_ready;
+                bool in_lob = net && net->state == NET_STATE_LOBBY;
+                snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]),
+                         "%s", ready ? "READY: YES  [CLICK TO UNREADY]" : "READY: NO   [CLICK WHEN READY]");
+                ui_btn_push(view, rx, y, half_w, 34.0f, UI_ACT_MP_READY, s_ui_labels[idx], in_lob);
+                idx++;
+            }
+            ui_btn_push(view, rx + half_w + 10.0f, y, half_w, 34.0f,
+                        UI_ACT_MP_LEAVE, "LEAVE LOBBY", true);
+            break;
+        }
+        case SCREEN_MP_RESULT: {
+            float by = vp_h * 0.54f;
+            bool is_host = (net && net->role == NET_ROLE_HOST) || view->mp_is_host;
+            bool can_rematch = is_host && net &&
+                               net->end_reason == NET_END_HQ_DESTROYED &&
+                               net->state == NET_STATE_RESULT;
+            if (can_rematch) {
+                ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                            UI_ACT_MP_RETURN_LOBBY, "RETURN TO LOBBY  (REMATCH)", true);
+            }
+            ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                        UI_ACT_MP_LEAVE, "MULTIPLAYER MENU", true);
+            ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
+                        UI_ACT_MAIN_MENU, "MAIN MENU", true);
             break;
         }
         default: break;
@@ -702,7 +833,7 @@ static void terrain_biome_tint(terrain_t t, float* r, float* g, float* b) {
 static uint32_t compute_vertex_lit_color(
     const map_t* m, const unit_world_t* w,
     int vx, int vy, float vh_here, terrain_t tile_t, uint32_t base_tint,
-    uint8_t tile_fog, float anim_time, bool is_liquid_water)
+    uint8_t tile_fog, float anim_time, uint8_t local_faction, bool is_liquid_water)
 {
     int vw = m->w + 1;
     int vxm = (vx > 0) ? vx - 1 : vx;
@@ -788,7 +919,7 @@ static uint32_t compute_vertex_lit_color(
 
         // Smooth FOW transition ONLY between EXPLORED and VISIBLE (never reveal UNEXPLORED!)
         if (tile_fog != FOG_UNEXPLORED) {
-            uint8_t nf = units_tile_fog(w, 0u, cx[k], cy[k]);
+            uint8_t nf = units_tile_fog(w, local_faction, cx[k], cy[k]);
             if (nf > vfog) vfog = nf;
         }
     }
@@ -977,6 +1108,8 @@ static void draw_overlays(
     const map_t* m, const unit_world_t* w, const campaign_t* camp,
     const render_view_t* view, iso_tile_bounds_t bounds, float vp_w, float vp_h)
 {
+    const uint8_t lf = view->local_faction & 1u;
+    const uint8_t ef = lf ^ 1u;
     sgl_defaults();
     sgl_load_pipeline(overlay_pip);
     sgl_matrix_mode_projection();
@@ -1019,7 +1152,7 @@ static void draw_overlays(
     // Subtle warm amber 5.5-tile sanctuary ring around intact/damaged friendly Field Canteens
     for (int b = 0; b < m->building_count; b++) {
         const building_t* bl = &m->buildings[b];
-        if (!bl->active || bl->kind != BLDG_CANTEEN || bl->faction != 0u) continue;
+        if (!bl->active || bl->kind != BLDG_CANTEEN || bl->faction != lf) continue;
         if (building_damage_stage(bl) >= 2) continue;
         emit_iso_circle_lines(m, (float)bl->tx + 0.5f, (float)bl->ty + 0.5f, 5.5f, 32, view, vp_w, vp_h, 244, 186, 86, 56);
     }
@@ -1030,9 +1163,9 @@ static void draw_overlays(
         for (int pass = 0; pass < 3 && enemy_drawn < 512; pass++) {
             for (int i = 0; i < MAX_UNITS && enemy_drawn < 512; i++) {
                 const unit_t* u = &w->units[i];
-                if (!u->active || u->faction != 1u) continue;
+                if (!u->active || u->faction != ef) continue;
                 if (u->state == UNIT_STATE_ROUTED || u->ammo == 0u) continue;
-                if (units_tile_fog(w, 0u, (int)floorf(u->x), (int)floorf(u->y)) != FOG_VISIBLE) continue;
+                if (units_tile_fog(w, lf, (int)floorf(u->x), (int)floorf(u->y)) != FOG_VISIBLE) continue;
                 bool is_arty = (u->kind == UNIT_ARTILLERY || u->kind == UNIT_HEAVY_ARTY);
                 bool is_arm  = unit_is_armored((unit_kind_t)u->kind);
                 bool match = (pass == 0 && is_arty) ||
@@ -1108,7 +1241,7 @@ static void draw_overlays(
                 if (!u->selected) continue;
                 fade = 1.0f;
             } else {
-                if (!u->selected && u->faction != 0u) continue;
+                if (!u->selected && u->faction != lf) continue;
                 if (u->path_fade <= 0.01f) continue;
                 fade = u->path_fade * u->path_fade;
             }
@@ -1134,7 +1267,7 @@ static void draw_overlays(
             const unit_t* u = &w->units[i];
             if (!u->active || u->garrison_bldg >= 0 || u->state == UNIT_STATE_IDLE || u->wp_idx >= u->wp_count) continue;
             float fade = (view->path_mode == 1) ? (u->selected ? 1.0f : 0.0f)
-                       : ((u->selected || u->faction == 0u) ? (u->path_fade * u->path_fade) : 0.0f);
+                       : ((u->selected || u->faction == lf) ? (u->path_fade * u->path_fade) : 0.0f);
             uint8_t alpha = (uint8_t)(215.0f * fade);
             if (alpha < 5u) continue;
             if (u->retreating && u->state != UNIT_STATE_ROUTED) sgl_c4b(120, 230, 255, alpha);
@@ -1150,9 +1283,10 @@ static void draw_overlays(
         sgl_end();
     }
 
-    // 3b. Campaign HQ rally line + flag marker (dashed green line from player HQ to rally tile)
-    if (camp && view->game_mode == GAME_MODE_CAMPAIGN && view->hq_selected && view->show_hud) {
-        const faction_econ_t* e = &camp->econ[0];
+    // 3b. Campaign/MP HQ rally line + flag marker (dashed green line from player HQ to rally tile)
+    if (camp && (view->game_mode == GAME_MODE_CAMPAIGN || view->game_mode == GAME_MODE_MULTIPLAYER) &&
+        view->hq_selected && view->show_hud) {
+        const faction_econ_t* e = &camp->econ[lf];
         if (e->hq_bldg_id >= 0 && e->hq_bldg_id < m->building_count &&
             m->buildings[e->hq_bldg_id].active && m->buildings[e->hq_bldg_id].hp > 0.0f) {
             const building_t* hq = &m->buildings[e->hq_bldg_id];
@@ -1190,9 +1324,9 @@ static void draw_overlays(
         for (int i = 0; i < w->tracer_count; i++) {
             const tracer_t* tr = &w->tracers[i];
             bool hide_origin = false;
-            if (w->fog_enabled && tr->faction != 0u) {
-                bool vis0 = (units_tile_fog(w, 0u, (int)floorf(tr->x0), (int)floorf(tr->y0)) == FOG_VISIBLE);
-                bool vis1 = (units_tile_fog(w, 0u, (int)floorf(tr->x1), (int)floorf(tr->y1)) == FOG_VISIBLE);
+            if (w->fog_enabled && tr->faction != lf) {
+                bool vis0 = (units_tile_fog(w, lf, (int)floorf(tr->x0), (int)floorf(tr->y0)) == FOG_VISIBLE);
+                bool vis1 = (units_tile_fog(w, lf, (int)floorf(tr->x1), (int)floorf(tr->y1)) == FOG_VISIBLE);
                 if (!vis0 && !vis1) continue;
                 if (!vis0) hide_origin = true;
             }
@@ -1428,12 +1562,16 @@ static void draw_ui_buttons(
     float line_h = (float)ATLAS_FONT_LINE_H * (float)text_scale;
     for (int i = 0; i < view->ui_button_count; i++) {
         const ui_button_t* b = &view->ui_buttons[i];
+        bool focused_field = (b->action == (int)UI_ACT_MP_FIELD_NAME && view->mp_input_focus == 1) ||
+                             (b->action == (int)UI_ACT_MP_FIELD_ADDR && view->mp_input_focus == 2);
         bool hover = b->enabled && view->mouse_x >= b->x && view->mouse_x <= b->x + b->w &&
                      view->mouse_y >= b->y && view->mouse_y <= b->y + b->h;
         bool cursor = (i == view->menu_cursor && view->screen != SCREEN_PLAYING);
         uint32_t bg = !b->enabled ? abgr(22, 26, 28, 190)
+                    : focused_field ? abgr(38, 66, 76, 245)
                     : (hover || cursor) ? abgr(48, 74, 62, 238) : abgr(20, 30, 32, 224);
         uint32_t bd = !b->enabled ? abgr(48, 56, 58, 180)
+                    : focused_field ? abgr(132, 236, 255, 255)
                     : (hover || cursor) ? abgr(150, 240, 150, 250) : abgr(72, 104, 92, 220);
         push_rect_px(r, atlas, b->x, b->y, b->w, b->h, bg);
         push_rect_px(r, atlas, b->x, b->y, b->w, 1.0f, bd);
@@ -1441,12 +1579,82 @@ static void draw_ui_buttons(
         push_rect_px(r, atlas, b->x, b->y, 1.0f, b->h, bd);
         push_rect_px(r, atlas, b->x + b->w - 1.0f, b->y, 1.0f, b->h, bd);
         uint32_t tc = !b->enabled ? abgr(100, 112, 110, 220)
+                    : focused_field ? abgr(240, 252, 255, 255)
                     : (hover || cursor) ? abgr(236, 255, 218, 255) : abgr(206, 228, 210, 255);
         float tw = (float)strlen(b->label) * 4.8f * (float)text_scale;
-        float tx = b->x + 6.0f;
-        if (text_scale > 1 && tw + 20.0f < b->w) tx = b->x + (b->w - tw) * 0.5f;
+        float tx = b->x + 8.0f;
+        if (text_scale > 1 && !focused_field && tw + 20.0f < b->w) tx = b->x + (b->w - tw) * 0.5f;
         push_semplice_text_scaled(r, atlas, tx,
                                   b->y + (b->h - line_h) * 0.5f, b->label, tc, text_scale);
+    }
+}
+
+static void draw_mp_chat_box(
+    render_state_t* r, const atlas_t* atlas, const render_view_t* view,
+    float x, float y, float w, float h, bool always_show_panel)
+{
+    const net_session_t* net = view->net;
+    int vis_indices[NET_CHAT_LOG_MAX];
+    int vis_cnt = 0;
+    if (net) {
+        int start = (net->chat_count > NET_CHAT_LOG_MAX) ? (net->chat_count - NET_CHAT_LOG_MAX) : 0;
+        for (int i = start; i < net->chat_count && i < NET_CHAT_LOG_MAX; i++) {
+            const net_chat_entry_t* ce = &net->chat_log[i];
+            if (!ce->active) continue;
+            if (always_show_panel || view->mp_chat_open || ce->age_sec < 12.0f) {
+                vis_indices[vis_cnt++] = i;
+            }
+        }
+    }
+    if (!always_show_panel && !view->mp_chat_open && vis_cnt == 0) return;
+
+    float row_h = 12.0f;
+    float box_h = h;
+    float box_y = y;
+    if (!always_show_panel) {
+        float need_h = (float)vis_cnt * row_h + (view->mp_chat_open ? 26.0f : 10.0f);
+        if (need_h < 24.0f) need_h = 24.0f;
+        box_y = y + h - need_h;
+        box_h = need_h;
+    }
+
+    push_rect_px(r, atlas, x, box_y, w, box_h, abgr(10, 16, 18, always_show_panel ? 220 : 196));
+    uint32_t bd = view->mp_chat_open ? abgr(130, 238, 255, 240) : abgr(66, 94, 86, 195);
+    push_rect_px(r, atlas, x, box_y, w, 1.0f, bd);
+    push_rect_px(r, atlas, x, box_y + box_h - 1.0f, w, 1.0f, bd);
+    push_rect_px(r, atlas, x, box_y, 1.0f, box_h, bd);
+    push_rect_px(r, atlas, x + w - 1.0f, box_y, 1.0f, box_h, bd);
+
+    float cy = box_y + 5.0f;
+    if (always_show_panel) {
+        push_semplice_text(r, atlas, x + 8.0f, cy, "OPPONENT CHAT  [ENTER: OPEN / SEND, ESC: CANCEL]",
+                           abgr(140, 178, 168, 255));
+        cy += 14.0f;
+    }
+    char line[128];
+    for (int k = 0; k < vis_cnt; k++) {
+        const net_chat_entry_t* ce = &net->chat_log[vis_indices[k]];
+        uint8_t a = 255u;
+        if (!always_show_panel && !view->mp_chat_open && ce->age_sec > 9.0f) {
+            float f = 1.0f - (ce->age_sec - 9.0f) / 3.0f;
+            if (f < 0.0f) f = 0.0f;
+            a = (uint8_t)(255.0f * f);
+        }
+        uint32_t col = (ce->faction == 0u) ? abgr(168, 238, 146, a) : abgr(244, 144, 134, a);
+        snprintf(line, sizeof(line), "[%s] %s: %s",
+                 (ce->faction == 0u) ? "WEST" : "EAST", ce->sender, ce->text);
+        push_semplice_text(r, atlas, x + 8.0f, cy, line, col);
+        cy += row_h;
+    }
+
+    float input_y = box_y + box_h - 18.0f;
+    if (view->mp_chat_open) {
+        push_rect_px(r, atlas, x + 4.0f, input_y - 2.0f, w - 8.0f, 16.0f, abgr(22, 42, 48, 240));
+        snprintf(line, sizeof(line), "CHAT: %s_", view->mp_chat_draft ? view->mp_chat_draft : "");
+        push_semplice_text(r, atlas, x + 8.0f, input_y + 1.0f, line, abgr(236, 255, 224, 255));
+    } else if (always_show_panel) {
+        push_semplice_text(r, atlas, x + 8.0f, input_y + 1.0f,
+                           "PRESS [ENTER] TO MESSAGE OPPONENT...", abgr(126, 152, 148, 220));
     }
 }
 
@@ -1486,26 +1694,39 @@ static void draw_campaign_hud(
 {
     const campaign_t* c = view->campaign;
     if (!c) return;
-    const faction_econ_t* e = &c->econ[0];
-    const faction_econ_t* ai = &c->econ[1];
+    const uint8_t lf = view->local_faction & 1u;
+    const uint8_t ef = lf ^ 1u;
+    const bool is_mp = (view->game_mode == GAME_MODE_MULTIPLAYER);
+    const faction_econ_t* e = &c->econ[lf];
+    const faction_econ_t* ai = &c->econ[ef];
     float ph = 0.0f, pm = 0.0f, eh = 0.0f, em = 0.0f;
     if (e->hq_bldg_id >= 0 && e->hq_bldg_id < m->building_count) {
         ph = m->buildings[e->hq_bldg_id].hp;
         pm = m->buildings[e->hq_bldg_id].hp_max;
     }
-    if (ai->hq_bldg_id >= 0 && ai->hq_bldg_id < m->building_count) {
+    if (is_mp && view->net && view->net->role == NET_ROLE_CLIENT) {
+        eh = view->net->enemy_hq_hp;
+        em = view->net->enemy_hq_hp_max;
+    } else if (ai->hq_bldg_id >= 0 && ai->hq_bldg_id < m->building_count) {
         eh = m->buildings[ai->hq_bldg_id].hp;
         em = m->buildings[ai->hq_bldg_id].hp_max;
     }
-    bool hq_ok   = campaign_branch_alive(c, m, 0u, PROD_BRANCH_HQ);
-    bool brk_ok  = campaign_branch_alive(c, m, 0u, PROD_BRANCH_BARRACKS);
-    bool tfac_ok = campaign_branch_alive(c, m, 0u, PROD_BRANCH_TANK_FACTORY);
+    bool hq_ok   = campaign_branch_alive(c, m, lf, PROD_BRANCH_HQ);
+    bool brk_ok  = campaign_branch_alive(c, m, lf, PROD_BRANCH_BARRACKS);
+    bool tfac_ok = campaign_branch_alive(c, m, lf, PROD_BRANCH_TANK_FACTORY);
 
-    int pop = campaign_count_faction_units(w, 0u);
+    int pop = campaign_count_faction_units(w, lf);
     const campaign_mission_t* ms = campaign_get_mission(c->active_mission);
     char air_buf[16];
-    if (w->air_cd[0] <= 0.05f) snprintf(air_buf, sizeof(air_buf), "RDY");
-    else snprintf(air_buf, sizeof(air_buf), "%.0fs", ceilf(w->air_cd[0]));
+    if (w->air_cd[lf] <= 0.05f) snprintf(air_buf, sizeof(air_buf), "RDY");
+    else snprintf(air_buf, sizeof(air_buf), "%.0fs", ceilf(w->air_cd[lf]));
+
+    char ehq_buf[24];
+    if (is_mp && w->fog_enabled && !view->mp_enemy_hq_known) {
+        snprintf(ehq_buf, sizeof(ehq_buf), "????");
+    } else {
+        snprintf(ehq_buf, sizeof(ehq_buf), "%4.0f/%4.0f", eh, em);
+    }
 
     float top_h = 62.0f;
     push_rect_px(r, atlas, 0.0f, 0.0f, vp_w, top_h, abgr(10, 14, 16, 212));
@@ -1513,26 +1734,45 @@ static void draw_campaign_hud(
 
     char buf[256];
     snprintf(buf, sizeof(buf),
-        "%s  REQ:%4.0f (+%.0f/s)  POP:%d/%d  OUR HQ:%4.0f/%4.0f  BRK:%s  TFAC:%s  ENEMY HQ:%4.0f/%4.0f  AIR:%s  FPS:%.0f",
-        ms ? ms->title : "CAMPAIGN", e->req, e->req_rate, pop, e->pop_cap,
+        "%s  REQ:%4.0f (+%.0f/s)  POP:%d/%d  OUR HQ:%4.0f/%4.0f  BRK:%s  TFAC:%s  ENEMY HQ:%s  AIR:%s  FPS:%.0f",
+        ms ? ms->title : (is_mp ? "PVP" : "CAMPAIGN"), e->req, e->req_rate, pop, e->pop_cap,
         ph, pm, brk_ok ? "OK" : "LOST", tfac_ok ? "OK" : "LOST",
-        eh, em, air_buf, view->fps);
+        ehq_buf, air_buf, view->fps);
     push_semplice_text(r, atlas, 8.0f, 6.0f, buf, abgr(232, 240, 210, 255));
 
-    snprintf(buf, sizeof(buf),
-        "TIME:%3.0fs  ENEMY KIA:%u  OUR KIA:%u  VETS:%d  PROMO:%d  WTH:%s %+.0fC  ICE:%.2f  A*Q:%u",
-        c->mission_time, (unsigned)c->enemy_kia, (unsigned)c->player_kia,
-        c->survivors_count, c->promotions_count,
-        units_weather_name(w, m), m->temperature_c, m->freeze_level,
-        (unsigned)(q ? q->count : 0u));
-    push_semplice_text(r, atlas, 8.0f, 18.0f, buf, abgr(166, 204, 188, 255));
+    if (is_mp) {
+        uint32_t our_kia = w->kia_by_faction[lf];
+        uint32_t en_kia  = w->kia_by_faction[ef];
+        snprintf(buf, sizeof(buf),
+            "TIME:%3.0fs  MP:%s  SIDE:%s  PING:%dms  ENEMY KIA:%u  OUR KIA:%u  WTH:%s %+.0fC  ICE:%.2f",
+            c->mission_time, view->mp_is_host ? "HOST" : "CLIENT",
+            (lf == 0u) ? "WEST" : "EAST", view->mp_rtt_ms,
+            (unsigned)en_kia, (unsigned)our_kia,
+            units_weather_name(w, m), m->temperature_c, m->freeze_level);
+        push_semplice_text(r, atlas, 8.0f, 18.0f, buf, abgr(166, 204, 188, 255));
 
-    push_semplice_text(r, atlas, 8.0f, 31.0f,
-        "TAB/[HQ]:BASE  R:RETREAT  K:EJECT  RMB:RALLY  F1-F12:PRODUCE  BSP:CANCEL  J:AIR(120REQ)  ESC:PAUSE",
-        abgr(164, 182, 178, 255));
-    push_semplice_text(r, atlas, 8.0f, 44.0f,
-        "CAM:WASD/MMB/Wheel  SEL:LMB/Drag  RMB:Move/Attack/Garrison  E:Rng P:Path G:Grid U:OSC SPC",
-        abgr(148, 168, 164, 255));
+        push_semplice_text(r, atlas, 8.0f, 31.0f,
+            "TAB/[HQ]:BASE  R:RETREAT  K:EJECT  RMB:RALLY  F1-F12:PRODUCE  BSP:CANCEL  J:AIR(120REQ)  ENTER:CHAT  ESC:MENU",
+            abgr(164, 182, 178, 255));
+        push_semplice_text(r, atlas, 8.0f, 44.0f,
+            "CAM:WASD/MMB/Wheel  SEL:LMB/Drag  RMB:Move/Attack/Garrison  E:Rng P:Path G:Grid U:OSC",
+            abgr(148, 168, 164, 255));
+    } else {
+        snprintf(buf, sizeof(buf),
+            "TIME:%3.0fs  ENEMY KIA:%u  OUR KIA:%u  VETS:%d  PROMO:%d  WTH:%s %+.0fC  ICE:%.2f  A*Q:%u",
+            c->mission_time, (unsigned)c->enemy_kia, (unsigned)c->player_kia,
+            c->survivors_count, c->promotions_count,
+            units_weather_name(w, m), m->temperature_c, m->freeze_level,
+            (unsigned)(q ? q->count : 0u));
+        push_semplice_text(r, atlas, 8.0f, 18.0f, buf, abgr(166, 204, 188, 255));
+
+        push_semplice_text(r, atlas, 8.0f, 31.0f,
+            "TAB/[HQ]:BASE  R:RETREAT  K:EJECT  RMB:RALLY  F1-F12:PRODUCE  BSP:CANCEL  J:AIR(120REQ)  ESC:PAUSE",
+            abgr(164, 182, 178, 255));
+        push_semplice_text(r, atlas, 8.0f, 44.0f,
+            "CAM:WASD/MMB/Wheel  SEL:LMB/Drag  RMB:Move/Attack/Garrison  E:Rng P:Path G:Grid U:OSC SPC",
+            abgr(148, 168, 164, 255));
+    }
 
     bool show_prod = (view->hq_selected || sel->sel_count == 0);
     if (show_prod) {
@@ -1571,6 +1811,10 @@ static void draw_campaign_hud(
                 HQ_QUEUE_MAX, (int)e->rally_tx, (int)e->rally_ty, pop, e->pop_cap);
             push_semplice_text(r, atlas, 8.0f, by + 7.0f, buf, abgr(206, 226, 198, 255));
         }
+    }
+    if (is_mp) {
+        float chat_w = (vp_w - 16.0f < 540.0f) ? (vp_w - 16.0f) : 540.0f;
+        draw_mp_chat_box(r, atlas, view, 8.0f, vp_h - 170.0f, chat_w, 106.0f, false);
     }
     draw_ui_buttons(r, atlas, view, 1);
 }
@@ -1665,11 +1909,14 @@ static void draw_menu_screen(
         }
         case SCREEN_PAUSED:
             push_semplice_text_scaled(r, atlas, px + 36.0f, py + 26.0f,
-                                      "PAUSED", abgr(168, 244, 148, 255), 3);
+                                      view->game_mode == GAME_MODE_MULTIPLAYER ? "MATCH MENU" : "PAUSED",
+                                      abgr(168, 244, 148, 255), 3);
             push_semplice_text(r, atlas, px + 36.0f, py + 70.0f,
-                               view->game_mode == GAME_MODE_CAMPAIGN
-                                   ? "OBJECTIVE: DESTROY ENEMY COMMAND HQ / PROTECT YOUR HQ"
-                                   : "SANDBOX BATTLE  //  ALL EDITOR & DEBUG TOOLS ACTIVE",
+                               view->game_mode == GAME_MODE_MULTIPLAYER
+                                   ? "LIVE MULTIPLAYER MATCH CONTINUES IN BACKGROUND"
+                                   : (view->game_mode == GAME_MODE_CAMPAIGN
+                                       ? "OBJECTIVE: DESTROY ENEMY COMMAND HQ / PROTECT YOUR HQ"
+                                       : "SANDBOX BATTLE  //  ALL EDITOR & DEBUG TOOLS ACTIVE"),
                                abgr(182, 212, 194, 255));
             break;
         case SCREEN_VICTORY:
@@ -1703,9 +1950,115 @@ static void draw_menu_screen(
                                "PRE-MISSION VETERAN ROSTER PRESERVED - RETRY WITH THE SAME FORCE",
                                abgr(248, 232, 164, 255));
             break;
+        case SCREEN_MP_MENU: {
+            push_semplice_text_scaled(r, atlas, px + 32.0f, py + 20.0f,
+                                      "MULTIPLAYER  (LAN / IP)", abgr(168, 244, 148, 255), 2);
+            push_semplice_text(r, atlas, px + 32.0f, py + 50.0f,
+                               "2-PLAYER 1V1 PVP  //  HOST-AUTHORITATIVE 60 HZ  //  TCP 27450 + LAN UDP 27451",
+                               abgr(176, 208, 190, 255));
+            push_semplice_text(r, atlas, px + 32.0f, py + 66.0f,
+                               "CLICK CALLSIGN OR JOIN IP:PORT TO EDIT  //  ENTER TO JOIN  //  ESC: BACK",
+                               abgr(140, 174, 160, 255));
+            push_semplice_text(r, atlas, px + 32.0f, py + 214.0f,
+                               "DISCOVERED LAN GAMES:", abgr(248, 232, 164, 255));
+            if (view->mp_status && view->mp_status[0]) {
+                snprintf(buf, sizeof(buf), "STATUS: %s", view->mp_status);
+                push_semplice_text(r, atlas, px + 32.0f, py + ph - 26.0f, buf, abgr(132, 232, 250, 255));
+            }
+            break;
+        }
+        case SCREEN_MP_LOBBY: {
+            const net_session_t* net = view->net;
+            bool is_host = (net && net->role == NET_ROLE_HOST) || view->mp_is_host;
+            uint8_t hf = net ? net->lobby.host_faction : 0u;
+            uint8_t lf = view->local_faction & 1u;
+            push_semplice_text_scaled(r, atlas, px + 32.0f, py + 20.0f,
+                                      "MULTIPLAYER LOBBY", abgr(168, 244, 148, 255), 2);
+            snprintf(buf, sizeof(buf), "ROLE:%s  PORT:%u  PING:%dms",
+                     is_host ? "HOST" : "CLIENT",
+                     net ? (unsigned)net->listen_port : (unsigned)NET_DEFAULT_PORT,
+                     view->mp_rtt_ms);
+            push_semplice_text(r, atlas, px + pw - 220.0f, py + 26.0f, buf, abgr(166, 208, 198, 255));
+
+            /* West & East slot strips */
+            for (int side = 0; side < 2; side++) {
+                float sy = py + 56.0f + (float)side * 36.0f;
+                float sw = pw - 64.0f;
+                bool host_here = (hf == (uint8_t)side);
+                bool occ = host_here || (net && net->lobby.client_connected);
+                const char* pname = host_here
+                    ? (net ? net->lobby.host_name : "HOST")
+                    : ((net && net->lobby.client_connected) ? net->lobby.client_name : "WAITING FOR OPPONENT...");
+                const char* badge = host_here
+                    ? "[HOST / READY]"
+                    : ((net && net->lobby.client_connected)
+                        ? (net->lobby.client_ready ? "[CLIENT / READY]" : "[CLIENT / NOT READY]")
+                        : "[OPEN]");
+                bool is_you = (lf == (uint8_t)side) && occ;
+                uint32_t sbg = (side == 0) ? abgr(24, 38, 28, 224) : abgr(42, 24, 24, 224);
+                uint32_t sbd = (side == 0) ? abgr(138, 214, 128, 235) : abgr(228, 118, 108, 235);
+                push_rect_px(r, atlas, px + 32.0f, sy, sw, 28.0f, sbg);
+                push_rect_px(r, atlas, px + 32.0f, sy, sw, 1.0f, sbd);
+                push_rect_px(r, atlas, px + 32.0f, sy + 27.0f, sw, 1.0f, sbd);
+                snprintf(buf, sizeof(buf), "%s  %-16s %s  %s",
+                         (side == 0) ? "WEST (OLIVE)  " : "EAST (CRIMSON)",
+                         pname, is_you ? "(YOU)" : "     ", badge);
+                push_semplice_text(r, atlas, px + 42.0f, sy + 9.0f, buf,
+                                   occ ? abgr(234, 244, 224, 255) : abgr(156, 168, 164, 215));
+            }
+
+            if (view->mp_status && view->mp_status[0]) {
+                snprintf(buf, sizeof(buf), "STATUS: %s", view->mp_status);
+                push_semplice_text(r, atlas, px + 32.0f, py + 132.0f, buf, abgr(132, 232, 250, 255));
+            }
+
+            float chat_y = py + 272.0f;
+            float chat_h = ph - 288.0f;
+            if (chat_h < 96.0f) chat_h = 96.0f;
+            draw_mp_chat_box(r, atlas, view, px + 32.0f, chat_y, pw - 64.0f, chat_h, true);
+            break;
+        }
+        case SCREEN_MP_RESULT: {
+            const net_session_t* net = view->net;
+            uint8_t lf = view->local_faction & 1u;
+            uint8_t reason = net ? net->end_reason : (uint8_t)NET_END_TIMEOUT;
+            bool disc = (!net || net->state == NET_STATE_DISCONNECTED || reason == NET_END_TIMEOUT);
+            bool won = (!disc && net->winner_faction == lf);
+            const char* title = disc ? "CONNECTION LOST" : (won ? "MULTIPLAYER VICTORY" : "MULTIPLAYER DEFEAT");
+            uint32_t tcol = disc ? abgr(244, 198, 86, 255)
+                          : (won ? abgr(168, 244, 148, 255) : abgr(248, 112, 92, 255));
+            push_semplice_text_scaled(r, atlas, px + 36.0f, py + 26.0f, title, tcol, 3);
+
+            const char* detail = "MATCH COMPLETE";
+            if (reason == NET_END_HQ_DESTROYED) {
+                detail = won ? "ENEMY COMMAND HQ DESTROYED" : "YOUR COMMAND HQ WAS DESTROYED";
+            } else if (reason == NET_END_HOST_QUIT) {
+                detail = "HOST LEFT THE MATCH";
+            } else if (reason == NET_END_CLIENT_QUIT) {
+                detail = "OPPONENT LEFT THE MATCH";
+            } else if (disc) {
+                detail = (view->mp_status && view->mp_status[0]) ? view->mp_status : "PEER DISCONNECTED / TIMED OUT";
+            }
+            push_semplice_text(r, atlas, px + 36.0f, py + 74.0f, detail, abgr(214, 228, 206, 255));
+
+            float mt = net ? net->end_mission_time : (c ? c->mission_time : 0.0f);
+            unsigned wkia = net ? (unsigned)net->end_kia[0] : (c ? (unsigned)c->player_kia : 0u);
+            unsigned ekia = net ? (unsigned)net->end_kia[1] : (c ? (unsigned)c->enemy_kia : 0u);
+            snprintf(buf, sizeof(buf),
+                "TIME: %.0fs   WEST KIA: %u   EAST KIA: %u   YOUR SIDE: %s",
+                mt, wkia, ekia, (lf == 0u) ? "WEST" : "EAST");
+            push_semplice_text(r, atlas, px + 36.0f, py + 94.0f, buf, abgr(248, 232, 164, 255));
+            if (net && net->role == NET_ROLE_CLIENT && !disc && reason == NET_END_HQ_DESTROYED) {
+                push_semplice_text(r, atlas, px + 36.0f, py + 114.0f,
+                                   "WAITING FOR HOST TO RETURN TO LOBBY FOR REMATCH...",
+                                   abgr(132, 232, 250, 255));
+            }
+            break;
+        }
         default: break;
     }
-    draw_ui_buttons(r, atlas, view, 2);
+    int btn_scale = (scr == SCREEN_MP_MENU || scr == SCREEN_MP_LOBBY) ? 1 : 2;
+    draw_ui_buttons(r, atlas, view, btn_scale);
 }
 
 static void emit_unit_inspector(
@@ -1822,7 +2175,7 @@ static void emit_hud_batch(
         draw_menu_screen(r, atlas, view, vp_w, vp_h);
         return;
     }
-    if (view->game_mode == GAME_MODE_CAMPAIGN) {
+    if (view->game_mode == GAME_MODE_CAMPAIGN || view->game_mode == GAME_MODE_MULTIPLAYER) {
         draw_campaign_hud(r, m, w, q, atlas, view, vp_w, vp_h, &sel);
         if (!view->hq_selected && sel_count > 0) {
             emit_unit_inspector(r, m, w, atlas, vp_w, vp_h, &sel);
@@ -1888,6 +2241,10 @@ void render_frame(
     const float vp_w = (float)sapp_width();
     const float vp_h = (float)sapp_height();
     if (vp_w < 1.0f || vp_h < 1.0f) return;
+    const uint8_t lf = view->local_faction & 1u;
+    const uint8_t ef = lf ^ 1u;
+    const bool is_tactical_mode = (view->game_mode == GAME_MODE_CAMPAIGN ||
+                                   view->game_mode == GAME_MODE_MULTIPLAYER);
 
     r->inst_count = 0;
     r->inst_limit = RENDER_MAX_INSTANCES - RENDER_HUD_RESERVE;
@@ -1906,7 +2263,7 @@ void render_frame(
     for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
         for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
             int idx = ty * m->w + tx;
-            uint8_t tfog = units_tile_fog(w, 0u, tx, ty);
+            uint8_t tfog = units_tile_fog(w, lf, tx, ty);
             terrain_t t = (terrain_t)m->terrain[idx];
             bool is_liquid = (t == TERRAIN_WATER && !(map_is_river_frozen(m) && m->ice_broken[idx] == 0u));
 
@@ -1917,10 +2274,10 @@ void render_frame(
             uint32_t base_tint = 0;
             sprite_id_t sid = mesh_tile_sprite(m, tx, ty, ch, &base_tint);
 
-            uint32_t c_nw = compute_vertex_lit_color(m, w, tx,     ty,     ch[0], t, base_tint, tfog, view->anim_time, is_liquid);
-            uint32_t c_ne = compute_vertex_lit_color(m, w, tx + 1, ty,     ch[1], t, base_tint, tfog, view->anim_time, is_liquid);
-            uint32_t c_se = compute_vertex_lit_color(m, w, tx + 1, ty + 1, ch[2], t, base_tint, tfog, view->anim_time, is_liquid);
-            uint32_t c_sw = compute_vertex_lit_color(m, w, tx,     ty + 1, ch[3], t, base_tint, tfog, view->anim_time, is_liquid);
+            uint32_t c_nw = compute_vertex_lit_color(m, w, tx,     ty,     ch[0], t, base_tint, tfog, view->anim_time, lf, is_liquid);
+            uint32_t c_ne = compute_vertex_lit_color(m, w, tx + 1, ty,     ch[1], t, base_tint, tfog, view->anim_time, lf, is_liquid);
+            uint32_t c_se = compute_vertex_lit_color(m, w, tx + 1, ty + 1, ch[2], t, base_tint, tfog, view->anim_time, lf, is_liquid);
+            uint32_t c_sw = compute_vertex_lit_color(m, w, tx,     ty + 1, ch[3], t, base_tint, tfog, view->anim_time, lf, is_liquid);
             uint32_t c_mid = blend_four_colors(c_nw, c_ne, c_se, c_sw);
 
             iso_vec2_t p_nw = iso_world_to_screen_h((float)tx,       (float)ty,       ch[0]);
@@ -2051,7 +2408,7 @@ void render_frame(
     for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
         for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
             int idx = ty * m->w + tx;
-            uint8_t tfog = units_tile_fog(w, 0u, tx, ty);
+            uint8_t tfog = units_tile_fog(w, lf, tx, ty);
             if (tfog == FOG_UNEXPLORED) continue;
             if (m->bldg_at[idx] < 0 && m->prop_kind[idx] == PROP_CRATER) {
                 float eh = map_get_height_at(m, (float)tx + 0.5f, (float)ty + 0.5f);
@@ -2071,9 +2428,9 @@ void render_frame(
             int tx = (int)floorf(d->x);
             int ty = (int)floorf(d->y);
             if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
-            uint8_t dfog = units_tile_fog(w, 0u, tx, ty);
+            uint8_t dfog = units_tile_fog(w, lf, tx, ty);
             if (dfog == FOG_UNEXPLORED) continue;
-            if (d->kind == DECAL_TRACK && d->faction != 0u && dfog != FOG_VISIBLE) continue;
+            if (d->kind == DECAL_TRACK && d->faction != lf && dfog != FOG_VISIBLE) continue;
 
             iso_vec2_t p = iso_world_to_screen_h(d->x, d->y, map_get_height_at(m, d->x, d->y));
             if (d->kind == DECAL_TRACK) {
@@ -2108,7 +2465,7 @@ void render_frame(
     for (int ty = bounds.min_ty; ty <= bounds.max_ty; ty++) {
         for (int tx = bounds.min_tx; tx <= bounds.max_tx; tx++) {
             int idx = ty * m->w + tx;
-            uint8_t tfog = units_tile_fog(w, 0u, tx, ty);
+            uint8_t tfog = units_tile_fog(w, lf, tx, ty);
             if (tfog == FOG_UNEXPLORED || m->bldg_at[idx] >= 0) continue;
             uint8_t pk = m->prop_kind[idx];
             if (pk == PROP_STUMP || pk == PROP_RUINED_WALL || pk == PROP_SCRAP) {
@@ -2127,7 +2484,7 @@ void render_frame(
         if (!bl->active) continue;
         if (bl->tx + bl->w < bounds.min_tx || bl->tx > bounds.max_tx ||
             bl->ty + bl->h < bounds.min_ty || bl->ty > bounds.max_ty) continue;
-        if (building_max_fog(w, bl) == FOG_UNEXPLORED) continue;
+        if (building_max_fog(w, lf, bl) == FOG_UNEXPLORED) continue;
         r->sort_items[sort_count++] = (render_sort_item_t){
             .depth = iso_depth_key((float)bl->tx + (float)bl->w * 0.5f, (float)bl->ty + (float)bl->h * 0.5f) + 0.04f,
             .idx = (uint16_t)b,
@@ -2142,7 +2499,7 @@ void render_frame(
         int tx = (int)floorf(u->x);
         int ty = (int)floorf(u->y);
         if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
-        if (u->faction != 0u && units_tile_fog(w, 0u, tx, ty) != FOG_VISIBLE) continue;
+        if (u->faction != lf && units_tile_fog(w, lf, tx, ty) != FOG_VISIBLE) continue;
 
         vis_units++;
         if (sort_count < RENDER_MAX_SORT) {
@@ -2159,7 +2516,7 @@ void render_frame(
         int tx = (int)floorf(pt->x);
         int ty = (int)floorf(pt->y);
         if (tx < bounds.min_tx || tx > bounds.max_tx || ty < bounds.min_ty || ty > bounds.max_ty) continue;
-        if (units_tile_fog(w, 0u, tx, ty) != FOG_VISIBLE) continue;
+        if (units_tile_fog(w, lf, tx, ty) != FOG_VISIBLE) continue;
         r->sort_items[sort_count++] = (render_sort_item_t){
             .depth = iso_depth_key(pt->x, pt->y) + 0.08f,
             .idx = (uint16_t)i,
@@ -2176,7 +2533,7 @@ void render_frame(
             static const sprite_id_t k_rock[4] = { SPR_TILE_ROCK, SPR_TILE_ROCK1, SPR_TILE_ROCK2, SPR_TILE_ROCK3 };
             int tx = it->idx % m->w;
             int ty = it->idx / m->w;
-            uint8_t rfog = units_tile_fog(w, 0u, tx, ty);
+            uint8_t rfog = units_tile_fog(w, lf, tx, ty);
             float eh = map_get_height_at(m, (float)tx + 0.5f, (float)ty + 0.5f);
             iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, eh);
             sprite_id_t rsid = k_rock[m->variant[it->idx] & 3u];
@@ -2187,7 +2544,7 @@ void render_frame(
         if (it->kind == 4u) {
             int tx = it->idx % m->w;
             int ty = it->idx / m->w;
-            uint8_t pfog = units_tile_fog(w, 0u, tx, ty);
+            uint8_t pfog = units_tile_fog(w, lf, tx, ty);
             float eh = map_get_height_at(m, (float)tx + 0.5f, (float)ty + 0.5f);
             iso_vec2_t p = iso_world_to_screen_h((float)tx + 0.5f, (float)ty + 0.5f, eh);
             sprite_id_t psid = prop_sprite_id(m->prop_kind[it->idx], m->variant[it->idx]);
@@ -2197,7 +2554,7 @@ void render_frame(
         }
         if (it->kind == 3u) {
             const building_t* bl = &m->buildings[it->idx];
-            uint8_t bfog = building_max_fog(w, bl);
+            uint8_t bfog = building_max_fog(w, lf, bl);
             float bh = (float)map_get_height(m, bl->tx, bl->ty);
             iso_vec2_t p = iso_world_to_screen_h((float)bl->tx + (float)bl->w * 0.5f, (float)bl->ty + (float)bl->h * 0.5f, bh);
             sprite_id_t bsid = building_sprite_id(bl);
@@ -2214,11 +2571,11 @@ void render_frame(
             const sprite_rect_t* sr = &atlas->rects[bsid];
             float top_y = p.y - sr->pivot_y - 3.0f;
 
-            // Campaign Base Complex (HQ / Barracks / Tank Factory) HP bar + overhead tag + selection brackets
-            if (is_base_bldg && view->game_mode == GAME_MODE_CAMPAIGN &&
+            // Campaign/MP Base Complex (HQ / Barracks / Tank Factory) HP bar + overhead tag + selection brackets
+            if (is_base_bldg && is_tactical_mode &&
                 bfog != FOG_UNEXPLORED && bl->hp_max > 0.0f) {
-                bool is_enemy = (bl->faction == 1u);
-                bool show_hp = campaign_bldg_hp_visible(bl->kind, bl->faction, bfog);
+                bool is_enemy = (bl->faction == ef);
+                bool show_hp = campaign_bldg_hp_visible_for(bl->kind, bl->faction, lf, bfog);
                 if (show_hp) {
                     float frac = bl->hp / bl->hp_max;
                     if (frac < 0.0f) frac = 0.0f;
@@ -2254,7 +2611,7 @@ void render_frame(
                 }
                 push_semplice_text(r, atlas, p.x - tx_off, top_y - (show_hp ? 11.0f : 8.0f), tag, tag_col);
                 top_y -= (show_hp ? 14.0f : 11.0f);
-                if (view->hq_selected && bl->faction == 0u) {
+                if (view->hq_selected && bl->faction == lf) {
                     float x0 = p.x - sr->pivot_x - 2.0f;
                     float y0 = p.y - sr->pivot_y - 2.0f;
                     float x1 = x0 + sr->w + 4.0f;
@@ -2273,7 +2630,7 @@ void render_frame(
             }
 
             // Micro HP bar & garrison badge ONLY when visible (or friendly-occupied)
-            if (!(is_base_bldg && view->game_mode == GAME_MODE_CAMPAIGN) &&
+            if (!(is_base_bldg && is_tactical_mode) &&
                 bfog == FOG_VISIBLE && bl->hp < bl->hp_max && bl->hp_max > 0.0f) {
                 float bw = (bl->w > 1u) ? 26.0f : 16.0f;
                 float frac = bl->hp / bl->hp_max;
@@ -2282,7 +2639,7 @@ void render_frame(
                 push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw * frac, 2.0f, hc);
                 top_y -= 4.0f;
             }
-            if (bl->occupant_count > 0u && (bfog == FOG_VISIBLE || bl->occupant_faction == 0u)) {
+            if (bl->occupant_count > 0u && (bfog == FOG_VISIBLE || bl->occupant_faction == lf)) {
                 uint32_t ft = (bl->occupant_faction == 0u) ? abgr(140, 236, 120, 255) : abgr(242, 102, 92, 255);
                 push_sprite(r, atlas, SPR_ICON_GARRISON, p.x - 5.0f, top_y - 1.0f, ft);
                 for (int oc = 0; oc < (int)bl->occupant_count && oc < 8; oc++) {
@@ -2404,7 +2761,7 @@ void render_frame(
         int tx = (int)floorf(u->x);
         int ty = (int)floorf(u->y);
         if (tx < bounds.min_tx - 2 || tx > bounds.max_tx + 2 || ty < bounds.min_ty - 2 || ty > bounds.max_ty + 2) continue;
-        if (u->faction != 0u && units_tile_fog(w, 0u, tx, ty) != FOG_VISIBLE) continue;
+        if (u->faction != lf && units_tile_fog(w, lf, tx, ty) != FOG_VISIBLE) continue;
 
         vis_units++;
         iso_vec2_t p = iso_world_to_screen_h(u->x, u->y, map_get_height_at(m, u->x, u->y));
@@ -2433,8 +2790,8 @@ void render_frame(
         const airstrike_t* as = &w->airstrikes[a];
         if (!as->active) continue;
         if (as->warning_timer > 0.0f || as->bombs_left > 0u) {
-            if (as->faction == 0u ||
-                units_tile_fog(w, 0u, (int)floorf(as->target_x), (int)floorf(as->target_y)) == FOG_VISIBLE) {
+            if (as->faction == lf ||
+                units_tile_fog(w, lf, (int)floorf(as->target_x), (int)floorf(as->target_y)) == FOG_VISIBLE) {
                 iso_vec2_t tp = iso_world_to_screen_h(
                     as->target_x, as->target_y, map_get_height_at(m, as->target_x, as->target_y));
                 uint8_t pulse = (uint8_t)(185.0f + 65.0f * sinf(view->anim_time * 14.0f));
@@ -2442,8 +2799,8 @@ void render_frame(
             }
         }
         if (as->warning_timer <= 0.0f) {
-            if (as->faction != 0u && w->fog_enabled &&
-                units_tile_fog(w, 0u, (int)floorf(as->x), (int)floorf(as->y)) != FOG_VISIBLE) {
+            if (as->faction != lf && w->fog_enabled &&
+                units_tile_fog(w, lf, (int)floorf(as->x), (int)floorf(as->y)) != FOG_VISIBLE) {
                 continue;
             }
             float gx = (as->x < 0.0f) ? 0.0f : ((as->x >= (float)m->w) ? (float)m->w - 0.1f : as->x);

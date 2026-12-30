@@ -6276,6 +6276,242 @@ static void test_mp_framing_and_map_rle_roundtrip(void) {
     free(enc); free(c2); free(c); free(w2); free(w); free(q); free(astar); free(m2); free(m);
     free(cli); free(host);
 }
+
+static void mp_pump_pair(
+    net_session_t* nh, map_t* mh, unit_world_t* wh, campaign_t* ch, astar_ctx_t* ah, path_queue_t* qh,
+    net_session_t* nc, map_t* mc, unit_world_t* wc, campaign_t* cc,
+    uint32_t* tick, int rounds)
+{
+    for (int r = 0; r < rounds; r++) {
+        if (nh->state == NET_STATE_IN_MATCH) {
+            units_tick(wh, mh, ah, qh, UNIT_FIXED_DT);
+            campaign_tick(ch, mh, wh, ah, qh, UNIT_FIXED_DT);
+            (*tick)++;
+            net_host_step(nh, mh, wh, ch, ah, qh, 0.05f, *tick);
+        } else {
+            net_lobby_poll(nh, 0.02f);
+        }
+        net_client_step(nc, mc, wc, cc, 0.05f);
+        if (nc->state == NET_STATE_IN_MATCH) {
+            net_client_tick_visuals(nc, mc, wc, 0.016f);
+        }
+        test_sleep_ms(3);
+    }
+}
+
+static void test_mp_loopback_lobby_snapshots_and_fow_honesty(void) {
+    map_t* mh = calloc(1, sizeof(map_t));
+    map_t* mc = calloc(1, sizeof(map_t));
+    astar_ctx_t* ah = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* qh = calloc(1, sizeof(path_queue_t));
+    unit_world_t* wh = calloc(1, sizeof(unit_world_t));
+    unit_world_t* wc = calloc(1, sizeof(unit_world_t));
+    campaign_t* ch = calloc(1, sizeof(campaign_t));
+    campaign_t* cc = calloc(1, sizeof(campaign_t));
+    net_session_t* nh = calloc(1, sizeof(net_session_t));
+    net_session_t* nc = calloc(1, sizeof(net_session_t));
+    uint32_t tick = 0u;
+
+    net_init(nh);
+    net_init(nc);
+    ASSERT_TRUE(net_host_start(nh, 0u, "WEST_HOST", 0, true));
+    ASSERT_TRUE(net_client_connect(nc, "127.0.0.1", nh->listen_port, "EAST_CLI"));
+
+    for (int i = 0; i < 60 && !(nh->lobby.client_connected && nc->state == NET_STATE_LOBBY); i++) {
+        net_lobby_poll(nh, 0.02f);
+        net_client_step(nc, mc, wc, cc, 0.02f);
+        test_sleep_ms(4);
+    }
+    ASSERT_TRUE(nh->lobby.client_connected);
+    ASSERT_EQ_INT(nc->state, NET_STATE_LOBBY);
+
+    // Lobby chat bidirectional test + ASCII sanitization
+    ASSERT_TRUE(net_send_chat(nc, 1u, "gl hf\x07\x01!"));
+    ASSERT_TRUE(net_send_chat(nh, 0u, "ready?"));
+    for (int i = 0; i < 30 && (nh->chat_count < 2 || nc->chat_count < 2); i++) {
+        net_lobby_poll(nh, 0.02f);
+        net_client_step(nc, mc, wc, cc, 0.02f);
+        test_sleep_ms(4);
+    }
+    ASSERT_TRUE(nh->chat_count >= 2 && nc->chat_count >= 2);
+    bool saw_glhf = false, saw_ready = false;
+    for (int i = 0; i < nh->chat_count; i++) {
+        if (strcmp(nh->chat_log[i].text, "gl hf!") == 0) saw_glhf = true;
+    }
+    for (int i = 0; i < nc->chat_count; i++) {
+        if (strcmp(nc->chat_log[i].text, "ready?") == 0) saw_ready = true;
+    }
+    ASSERT_TRUE(saw_glhf);
+    ASSERT_TRUE(saw_ready);
+
+    // Ready + start OP.01 PvP match
+    ASSERT_TRUE(net_client_set_ready(nc, true));
+    for (int i = 0; i < 30 && !nh->lobby.client_ready; i++) {
+        net_lobby_poll(nh, 0.02f);
+        net_client_step(nc, mc, wc, cc, 0.02f);
+        test_sleep_ms(4);
+    }
+    ASSERT_TRUE(nh->lobby.client_ready);
+
+    campaign_new(ch);
+    campaign_start_pvp_mission(ch, 0, 5150u, true, mh, wh, ah, qh);
+    ASSERT_TRUE(net_host_start_match(nh, mh, ch, wh));
+    net_reset_match_baselines(nh, mh, wh);
+
+    for (int i = 0; i < 80 && nc->state != NET_STATE_IN_MATCH; i++) {
+        net_host_step(nh, mh, wh, ch, ah, qh, 0.05f, tick);
+        net_client_step(nc, mc, wc, cc, 0.05f);
+        test_sleep_ms(4);
+    }
+    ASSERT_EQ_INT(nh->state, NET_STATE_IN_MATCH);
+    ASSERT_EQ_INT(nc->state, NET_STATE_IN_MATCH);
+    ASSERT_EQ_INT(nc->local_faction, 1);
+
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 6);
+
+    // Wire-level FOW honesty: Client sees all its own faction 1 units, ZERO hidden faction 0 units, enemy HQ unknown
+    const campaign_mission_t* ms0 = campaign_get_mission(0);
+    ASSERT_EQ_INT(campaign_count_faction_units(wc, 1u), ms0->player_start_units);
+    ASSERT_EQ_INT(campaign_count_faction_units(wc, 0u), 0);
+    ASSERT_TRUE(!nc->enemy_hq_known);
+    ASSERT_NEAR(nc->enemy_hq_hp, 0.0f, 0.01);
+
+    // Find one host soldier (f0) and one client soldier (f1)
+    uint16_t h_sol = 0xFFFFu, c_sol = 0xFFFFu;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (wh->units[i].active && wh->units[i].kind == UNIT_SOLDIER) {
+            if (wh->units[i].faction == 0u && h_sol == 0xFFFFu) h_sol = (uint16_t)i;
+            if (wh->units[i].faction == 1u && c_sol == 0xFFFFu) c_sol = (uint16_t)i;
+        }
+    }
+    ASSERT_TRUE(h_sol < MAX_UNITS && c_sol < MAX_UNITS);
+
+    // Forged client MOVE referencing host unit + legitimate client MOVE + PRODUCE + RALLY
+    net_cmd_t forged = { .kind = NET_CMD_MOVE, .faction = 1u, .arg0 = 64, .arg1 = 64, .unit_count = 1u };
+    forged.unit_ids[0] = h_sol;
+    ASSERT_TRUE(net_send_command(nc, &forged));
+
+    net_cmd_t mv = { .kind = NET_CMD_MOVE, .faction = 1u, .arg0 = 90, .arg1 = 64, .unit_count = 1u };
+    mv.unit_ids[0] = c_sol;
+    ASSERT_TRUE(net_send_command(nc, &mv));
+
+    net_cmd_t prod = { .kind = NET_CMD_PRODUCE, .faction = 1u, .arg0 = (int16_t)UNIT_SOLDIER };
+    ASSERT_TRUE(net_send_command(nc, &prod));
+
+    net_cmd_t rally = { .kind = NET_CMD_RALLY, .faction = 1u, .arg0 = 96, .arg1 = 64 };
+    ASSERT_TRUE(net_send_command(nc, &rally));
+
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 12);
+
+    ASSERT_EQ_INT(wh->units[h_sol].wp_count, 0);
+    ASSERT_TRUE(!wh->units[h_sol].path_pending);
+    ASSERT_TRUE(wh->units[c_sol].state == UNIT_STATE_MOVING);
+    ASSERT_TRUE(wc->units[c_sol].wp_count > 0); /* NET_MSG_UNIT_PATHS streamed to client */
+    ASSERT_EQ_INT(ch->econ[1].rally_tx, 96);
+    ASSERT_EQ_INT(cc->econ[1].rally_tx, 96);
+    ASSERT_TRUE(campaign_total_queued(&ch->econ[1]) >= 1 ||
+                campaign_count_faction_units(wh, 1u) > ms0->player_start_units);
+
+    // Enemy unit enters East FOG_VISIBLE -> appears on client; retreats to fog -> removed on client!
+    float old_hx = wh->units[h_sol].x, old_hy = wh->units[h_sol].y;
+    wh->units[h_sol].hp = wh->units[h_sol].hp_max = 5000.0f;
+    wh->units[c_sol].hp = wh->units[c_sol].hp_max = 5000.0f;
+    wh->units[h_sol].x = wh->units[c_sol].x - 3.0f;
+    wh->units[h_sol].y = wh->units[c_sol].y;
+    units_update_fog(wh, mh);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 4);
+    ASSERT_TRUE(wh->units[h_sol].active);
+    ASSERT_TRUE(wc->units[h_sol].active);
+
+    wh->units[h_sol].x = old_hx;
+    wh->units[h_sol].y = old_hy;
+    wh->units[h_sol].wp_count = 0;
+    wh->units[h_sol].state = UNIT_STATE_IDLE;
+    units_update_fog(wh, mh);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 4);
+    ASSERT_TRUE(!wc->units[h_sol].active);
+
+    // Enemy E-BRK HP honesty in FOG_EXPLORED vs FOG_VISIBLE
+    int h_brk = ch->econ[0].barracks_bldg_id;
+    ASSERT_TRUE(h_brk >= 0);
+    float brk_hp_init = mh->buildings[h_brk].hp;
+    float old_cx = wh->units[c_sol].x, old_cy = wh->units[c_sol].y;
+    /* Reveal host barracks briefly */
+    wh->units[c_sol].x = (float)mh->buildings[h_brk].tx + 3.0f;
+    wh->units[c_sol].y = (float)mh->buildings[h_brk].ty + 1.0f;
+    wh->units[c_sol].state = UNIT_STATE_IDLE;
+    wh->units[c_sol].wp_count = 0;
+    units_update_fog(wh, mh);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 3);
+    /* Pull c_sol away so h_brk is FOG_EXPLORED (not FOG_VISIBLE) */
+    wh->units[c_sol].x = old_cx;
+    wh->units[c_sol].y = old_cy;
+    units_update_fog(wh, mh);
+    ASSERT_EQ_INT(units_bldg_fog(wh, 1u, &mh->buildings[h_brk]), FOG_EXPLORED);
+    (void)map_damage_building(mh, h_brk, 200.0f);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 4);
+    /* Client must NOT see live 200 HP drop while h_brk is only FOG_EXPLORED */
+    ASSERT_NEAR(mc->buildings[h_brk].hp, brk_hp_init, 1.5);
+    /* Re-spot h_brk -> client immediately learns real damaged HP */
+    wh->units[c_sol].x = (float)mh->buildings[h_brk].tx + 3.0f;
+    wh->units[c_sol].y = (float)mh->buildings[h_brk].ty + 1.0f;
+    units_update_fog(wh, mh);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 4);
+    ASSERT_NEAR(mc->buildings[h_brk].hp, mh->buildings[h_brk].hp, 1.5);
+
+    // Collapse Host HQ -> Host sends MATCH_END -> Client transitions to RESULT with winner == 1
+    (void)map_damage_building(mh, ch->econ[0].hq_bldg_id, 99999.0f);
+    ASSERT_EQ_INT(campaign_check_outcome_for(ch, mh, 0u), CAMP_OUTCOME_DEFEAT);
+    ASSERT_TRUE(net_host_send_match_end(nh, 1u, NET_END_HQ_DESTROYED, ch));
+    for (int i = 0; i < 40 && nc->state != NET_STATE_RESULT; i++) {
+        net_flush(nh);
+        net_client_step(nc, mc, wc, cc, 0.05f);
+        test_sleep_ms(4);
+    }
+    ASSERT_EQ_INT(nc->state, NET_STATE_RESULT);
+    ASSERT_EQ_INT(nc->winner_faction, 1);
+    ASSERT_EQ_INT(nc->end_reason, NET_END_HQ_DESTROYED);
+
+    // Rematch over SAME TCP socket: RETURN_LOBBY -> OP.02 (144x144) with zero ghosts
+    ASSERT_TRUE(net_host_return_to_lobby(nh));
+    for (int i = 0; i < 40 && nc->state != NET_STATE_LOBBY; i++) {
+        net_lobby_poll(nh, 0.02f);
+        net_client_step(nc, mc, wc, cc, 0.02f);
+        test_sleep_ms(4);
+    }
+    ASSERT_EQ_INT(nh->state, NET_STATE_LOBBY);
+    ASSERT_EQ_INT(nc->state, NET_STATE_LOBBY);
+    ASSERT_TRUE(!nc->lobby.client_ready);
+
+    nh->lobby.mission_idx = 1;
+    campaign_new(ch);
+    campaign_start_pvp_mission(ch, 1, 6161u, true, mh, wh, ah, qh);
+    ASSERT_TRUE(net_host_start_match(nh, mh, ch, wh));
+    net_reset_match_baselines(nh, mh, wh);
+    for (int i = 0; i < 80 && nc->state != NET_STATE_IN_MATCH; i++) {
+        net_host_step(nh, mh, wh, ch, ah, qh, 0.05f, tick);
+        net_client_step(nc, mc, wc, cc, 0.05f);
+        test_sleep_ms(4);
+    }
+    ASSERT_EQ_INT(mc->w, 144);
+    ASSERT_EQ_INT(mc->h, 144);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 5);
+    ASSERT_EQ_INT(campaign_count_faction_units(wc, 1u), campaign_get_mission(1)->player_start_units);
+    ASSERT_EQ_INT(campaign_count_faction_units(wc, 0u), 0);
+
+    // Clean disconnect via BYE
+    net_disconnect(nc, "CLIENT LEFT");
+    for (int i = 0; i < 30 && nh->lobby.client_connected; i++) {
+        net_host_step(nh, mh, wh, ch, ah, qh, 0.05f, tick);
+        test_sleep_ms(4);
+    }
+    ASSERT_TRUE(!nh->lobby.client_connected);
+    ASSERT_EQ_INT(nh->state, NET_STATE_RESULT);
+
+    net_shutdown(nc);
+    net_shutdown(nh);
+    free(nc); free(nh); free(cc); free(ch); free(wc); free(wh); free(qh); free(ah); free(mc); free(mh);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -6437,6 +6673,7 @@ int main(void) {
     RUN_TEST(test_fix_massive_missions_review_findings);
     RUN_TEST(test_mp_faction_scoped_orders_and_pvp_symmetry);
     RUN_TEST(test_mp_framing_and_map_rle_roundtrip);
+    RUN_TEST(test_mp_loopback_lobby_snapshots_and_fow_honesty);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

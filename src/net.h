@@ -210,6 +210,8 @@ typedef struct {
     uint8_t prev_ice[MAP_MAX_CELLS];
     uint8_t prev_scrap[MAP_MAX_CELLS];
     uint8_t prev_tile_fog_seen[MAP_MAX_CELLS];
+    uint16_t prev_wp_sig[MAX_UNITS];
+    bool tiles_dirty;
     uint32_t last_sent_map_gen;
     int last_tracer_head;
     int last_tracer_count;
@@ -217,7 +219,8 @@ typedef struct {
     int last_decal_count;
     int last_particle_head;
     int last_particle_count;
-    int last_audio_sent_idx;
+    audio_event_t pending_audio[32];
+    int pending_audio_count;
 
     /* Client visual interpolation */
     net_unit_interp_t interp[MAX_UNITS];
@@ -250,5 +253,19 @@ bool net_client_set_ready(net_session_t* n, bool ready);
 bool net_host_send_lobby_state(net_session_t* n);
 bool net_host_start_match(net_session_t* n, const map_t* m, const campaign_t* c, const unit_world_t* w);
 void net_disconnect(net_session_t* n, const char* status_msg);
+
+bool net_apply_command(
+    const net_cmd_t* cmd, map_t* m, unit_world_t* w, campaign_t* c,
+    astar_ctx_t* astar, path_queue_t* q, bool is_local_ui);
+bool net_send_command(net_session_t* n, const net_cmd_t* cmd);
+void net_reset_match_baselines(net_session_t* n, const map_t* m, const unit_world_t* w);
+void net_host_step(
+    net_session_t* n, map_t* m, unit_world_t* w, campaign_t* c,
+    astar_ctx_t* astar, path_queue_t* q, float real_dt, uint32_t sim_tick);
+void net_client_step(net_session_t* n, map_t* m, unit_world_t* w, campaign_t* c, float real_dt);
+void net_client_tick_visuals(net_session_t* n, map_t* m, unit_world_t* w, float real_dt);
+bool net_host_send_match_end(net_session_t* n, uint8_t winner_faction, uint8_t reason, const campaign_t* c);
+bool net_host_return_to_lobby(net_session_t* n);
+bool net_send_chat(net_session_t* n, uint8_t sender_faction, const char* text);
 
 #endif

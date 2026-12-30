@@ -1184,10 +1184,10 @@ static void frame(void) {
         }
     }
 
-    osc_audio_emit_events(
+    osc_audio_emit_events_for(
         &g_app->audio, &g_app->world,
         g_app->view.cam_x, g_app->view.cam_y, g_app->view.zoom,
-        (float)sapp_width(), (float)sapp_height(), now_sec);
+        (float)sapp_width(), (float)sapp_height(), now_sec, g_app->local_faction);
 
     if (g_app->audio.enabled) {
         int wk = (int)g_app->world.weather.kind;

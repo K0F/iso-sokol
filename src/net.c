@@ -286,11 +286,32 @@ void net_discovery_stop(net_session_t* n) {
     net_close_sock(&n->disc_sock);
 }
 
-void net_disconnect(net_session_t* n, const char* status_msg) {
+static void net_disconnect_internal(net_session_t* n, const char* status_msg, bool send_bye) {
     if (!n) return;
-    if (n->peer_sock >= 0 && n->state != NET_STATE_DISCONNECTED && n->state != NET_STATE_IDLE) {
-        (void)net_send_frame(n, NET_MSG_BYE, NULL, 0u);
-        (void)net_flush(n);
+    bool was_live = (n->peer_sock >= 0 && n->state != NET_STATE_DISCONNECTED && n->state != NET_STATE_IDLE);
+    n->state = NET_STATE_DISCONNECTED;
+    if (send_bye && was_live) {
+        if (n->send_len + 5u <= NET_BUF_CAP) {
+            uint8_t* dst = n->send_buf + n->send_len;
+            dst[0] = 0u; dst[1] = 0u; dst[2] = 0u; dst[3] = 0u;
+            dst[4] = (uint8_t)NET_MSG_BYE;
+            n->send_len += 5u;
+        }
+        /* Best-effort single-pass non-recursive flush before closing */
+        while (n->send_len > 0u) {
+#ifdef _WIN32
+            int sent = send((SOCKET)n->peer_sock, (const char*)n->send_buf, (int)n->send_len, 0);
+#else
+            ssize_t sent = send((int)n->peer_sock, n->send_buf, n->send_len, MSG_NOSIGNAL);
+#endif
+            if (sent > 0) {
+                uint32_t u = (uint32_t)sent;
+                if (u < n->send_len) memmove(n->send_buf, n->send_buf + u, n->send_len - u);
+                n->send_len -= u;
+            } else {
+                break;
+            }
+        }
     }
     net_close_sock(&n->peer_sock);
     net_close_sock(&n->listen_sock);
@@ -301,10 +322,13 @@ void net_disconnect(net_session_t* n, const char* status_msg) {
     n->lobby.client_connected = false;
     n->lobby.host_ready = false;
     n->lobby.client_ready = false;
-    n->state = NET_STATE_DISCONNECTED;
     if (status_msg && status_msg[0]) {
         net_sanitize_ascii(n->status_msg, sizeof(n->status_msg), status_msg, "DISCONNECTED");
     }
+}
+
+void net_disconnect(net_session_t* n, const char* status_msg) {
+    net_disconnect_internal(n, status_msg, true);
 }
 
 void net_shutdown(net_session_t* n) {
@@ -335,11 +359,42 @@ static void net_host_drop_peer_only(net_session_t* n, const char* reason) {
         n->end_reason = NET_END_CLIENT_QUIT;
         n->winner_faction = n->local_faction;
         n->state = NET_STATE_RESULT;
+    } else if (n->state == NET_STATE_RESULT) {
+        /* Stay on result screen; do not flip to LOBBY or accept new background joiners */
     } else if (n->listen_sock >= 0) {
         n->state = NET_STATE_LOBBY;
     } else {
         n->state = NET_STATE_DISCONNECTED;
     }
+}
+
+static void net_handle_peer_drop(net_session_t* n, const char* msg) {
+    if (!n) return;
+    if (n->role == NET_ROLE_HOST) {
+        net_host_drop_peer_only(n, msg);
+        return;
+    }
+    if (n->state == NET_STATE_RESULT) {
+        net_close_sock(&n->peer_sock);
+        n->send_len = 0u;
+        n->recv_len = 0u;
+        n->peer_eof = false;
+        n->lobby.client_connected = false;
+        if (msg && msg[0]) net_sanitize_ascii(n->status_msg, sizeof(n->status_msg), msg, "HOST LEFT");
+        return;
+    }
+    if (n->state == NET_STATE_IN_MATCH) {
+        n->end_reason = NET_END_HOST_QUIT;
+        n->winner_faction = 255u;
+        net_close_sock(&n->peer_sock);
+        n->send_len = 0u;
+        n->recv_len = 0u;
+        n->peer_eof = false;
+        n->state = NET_STATE_RESULT;
+        if (msg && msg[0]) net_sanitize_ascii(n->status_msg, sizeof(n->status_msg), msg, "CONNECTION LOST");
+        return;
+    }
+    net_disconnect_internal(n, msg, false);
 }
 
 bool net_flush(net_session_t* n) {
@@ -359,8 +414,7 @@ bool net_flush(net_session_t* n) {
         } else if (sent < 0 && net_last_wouldblock()) {
             return true;
         } else {
-            if (n->role == NET_ROLE_HOST) net_host_drop_peer_only(n, "OPPONENT DISCONNECTED");
-            else net_disconnect(n, "CONNECTION LOST");
+            net_handle_peer_drop(n, (n->role == NET_ROLE_HOST) ? "OPPONENT DISCONNECTED" : "CONNECTION LOST");
             return false;
         }
     }
@@ -409,8 +463,7 @@ static bool net_pump_recv(net_session_t* n) {
             break;
         } else {
             if (net_last_wouldblock()) break;
-            if (n->role == NET_ROLE_HOST) net_host_drop_peer_only(n, "OPPONENT DISCONNECTED");
-            else net_disconnect(n, "CONNECTION LOST");
+            net_handle_peer_drop(n, (n->role == NET_ROLE_HOST) ? "OPPONENT DISCONNECTED" : "CONNECTION LOST");
             return false;
         }
     }
@@ -424,8 +477,7 @@ int net_recv_frame(net_session_t* n, uint8_t* out_type, uint8_t* out_payload, ui
     }
     if (n->recv_len < 5u) {
         if (n->peer_eof) {
-            if (n->role == NET_ROLE_HOST) net_host_drop_peer_only(n, "OPPONENT DISCONNECTED");
-            else net_disconnect(n, "CONNECTION CLOSED");
+            net_handle_peer_drop(n, (n->role == NET_ROLE_HOST) ? "OPPONENT DISCONNECTED" : "CONNECTION CLOSED");
             return -1;
         }
         return 0;
@@ -437,8 +489,7 @@ int net_recv_frame(net_session_t* n, uint8_t* out_type, uint8_t* out_payload, ui
                   | ((uint32_t)n->recv_buf[3] << 24);
     uint8_t mtype = n->recv_buf[4];
     if (plen > NET_MAX_FRAME_BYTES) {
-        if (n->role == NET_ROLE_HOST) net_host_drop_peer_only(n, "PROTOCOL ERROR");
-        else net_disconnect(n, "PROTOCOL ERROR");
+        net_handle_peer_drop(n, "PROTOCOL ERROR");
         return -1;
     }
     uint32_t total = 5u + plen;
@@ -446,16 +497,14 @@ int net_recv_frame(net_session_t* n, uint8_t* out_type, uint8_t* out_payload, ui
         if (!n->peer_eof && !net_pump_recv(n)) return -1;
         if (n->recv_len < total) {
             if (n->peer_eof) {
-                if (n->role == NET_ROLE_HOST) net_host_drop_peer_only(n, "OPPONENT DISCONNECTED");
-                else net_disconnect(n, "CONNECTION CLOSED");
+                net_handle_peer_drop(n, (n->role == NET_ROLE_HOST) ? "OPPONENT DISCONNECTED" : "CONNECTION CLOSED");
                 return -1;
             }
             return 0;
         }
     }
     if (plen > max_len) {
-        if (n->role == NET_ROLE_HOST) net_host_drop_peer_only(n, "FRAME TOO LARGE");
-        else net_disconnect(n, "FRAME TOO LARGE");
+        net_handle_peer_drop(n, "FRAME TOO LARGE");
         return -1;
     }
     if (out_type) *out_type = mtype;
@@ -1250,7 +1299,7 @@ bool net_apply_command(
         case NET_CMD_BLDG_INTERACT:
             if (cnt <= 0) return false;
             units_order_building_interact_list(w, m, astar, q, cmd->faction,
-                                               cmd->unit_ids, cnt, (int)cmd->arg0);
+                                               cmd->unit_ids, cnt, (int)cmd->arg0, is_local_ui);
             return true;
         case NET_CMD_RETREAT:
             if (cnt <= 0) return false;
@@ -1269,6 +1318,7 @@ bool net_apply_command(
             campaign_hq_set_rally(c, m, cmd->faction, (int)cmd->arg0, (int)cmd->arg1);
             return true;
         case NET_CMD_AIRSTRIKE: {
+            if (!isfinite(cmd->fx) || !isfinite(cmd->fy)) return false;
             faction_econ_t* e = &c->econ[cmd->faction];
             if (e->req >= 120.0f && w->air_cd[cmd->faction] <= 0.0f) {
                 if (units_call_airstrike(w, m, cmd->faction, cmd->fx, cmd->fy)) {
@@ -1455,6 +1505,7 @@ void net_reset_match_baselines(net_session_t* n, const map_t* m, const unit_worl
         memcpy(n->prev_ice, m->ice_broken, (size_t)ncells);
         memcpy(n->prev_scrap, m->scrap, (size_t)ncells);
         n->last_sent_map_gen = m->generation;
+        n->last_sent_visual_gen = m->visual_gen;
         for (int b = 0; b < m->building_count && b < MAP_MAX_BUILDINGS; b++) {
             n->bldg_vis_hp[b] = clamp_u16_f(m->buildings[b].hp);
         }
@@ -1496,7 +1547,9 @@ static void net_host_capture_audio(net_session_t* n, const unit_world_t* w, uint
 
 static void net_host_send_unit_paths(net_session_t* n, const unit_world_t* w, uint8_t cf) {
     if (!n || !w || n->peer_sock < 0) return;
+    if (n->send_len > NET_BACKPRESSURE_LIMIT) return;
     uint16_t changed_ids[MAX_UNITS];
+    uint16_t changed_sigs[MAX_UNITS];
     int changed_n = 0;
     for (int i = 0; i < MAX_UNITS; i++) {
         const unit_t* u = &w->units[i];
@@ -1513,8 +1566,9 @@ static void net_host_send_unit_paths(net_session_t* n, const unit_world_t* w, ui
         uint16_t sig = (uint16_t)((h ^ (h >> 16)) & 0xFFFFu);
         if (sig == 0u) sig = 1u;
         if (sig != n->prev_wp_sig[i]) {
-            n->prev_wp_sig[i] = sig;
-            changed_ids[changed_n++] = (uint16_t)i;
+            changed_ids[changed_n] = (uint16_t)i;
+            changed_sigs[changed_n] = sig;
+            changed_n++;
         }
     }
     if (changed_n <= 0) return;
@@ -1538,8 +1592,10 @@ static void net_host_send_unit_paths(net_session_t* n, const unit_world_t* w, ui
             wr_i16(&wr, quant_pos64(u->wps[src_idx].y));
         }
     }
-    if (!wr.err) {
-        (void)net_send_frame(n, NET_MSG_UNIT_PATHS, n->scratch_frame, wr.pos);
+    if (!wr.err && net_send_frame(n, NET_MSG_UNIT_PATHS, n->scratch_frame, wr.pos)) {
+        for (int k = 0; k < cap_n; k++) {
+            n->prev_wp_sig[changed_ids[k]] = changed_sigs[k];
+        }
     }
 }
 
@@ -1657,9 +1713,10 @@ static void net_host_send_snapshot(
     }
 
     /* 5. Dirty tile deltas (FOW-gated until tile becomes explored) */
-    if (m->generation != n->last_sent_map_gen) {
+    if (m->generation != n->last_sent_map_gen || m->visual_gen != n->last_sent_visual_gen) {
         n->tiles_dirty = true;
         n->last_sent_map_gen = m->generation;
+        n->last_sent_visual_gen = m->visual_gen;
     }
     uint16_t tile_idx[2048];
     int tile_n = 0;
@@ -2348,7 +2405,14 @@ void net_client_step(net_session_t* n, map_t* m, unit_world_t* w, campaign_t* c,
         } else if (mtype == NET_MSG_PING || mtype == NET_MSG_PONG) {
             net_handle_common_ping_pong(n, mtype, n->scratch_frame, plen);
         } else if (mtype == NET_MSG_BYE) {
-            if (n->state == NET_STATE_IN_MATCH || n->state == NET_STATE_RESULT) {
+            if (n->state == NET_STATE_RESULT) {
+                net_close_sock(&n->peer_sock);
+                n->send_len = 0u;
+                n->recv_len = 0u;
+                n->peer_eof = false;
+                n->lobby.client_connected = false;
+                snprintf(n->status_msg, sizeof(n->status_msg), "HOST LEFT");
+            } else if (n->state == NET_STATE_IN_MATCH) {
                 n->end_reason = NET_END_HOST_QUIT;
                 n->winner_faction = 255u;
                 net_close_sock(&n->peer_sock);

@@ -100,6 +100,7 @@ typedef struct {
     int w;
     int h;
     uint32_t generation;
+    uint32_t visual_gen;
     uint8_t terrain[MAP_MAX_CELLS];
     uint8_t variant[MAP_MAX_CELLS];
     uint8_t height[MAP_MAX_CELLS];

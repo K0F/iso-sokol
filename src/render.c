@@ -467,7 +467,8 @@ void render_build_ui(
             bool is_host = (net && net->role == NET_ROLE_HOST) || view->mp_is_host;
             bool can_rematch = is_host && net &&
                                net->end_reason == NET_END_HQ_DESTROYED &&
-                               net->state == NET_STATE_RESULT;
+                               net->state == NET_STATE_RESULT &&
+                               net->lobby.client_connected && net->peer_sock >= 0;
             if (can_rematch) {
                 ui_btn_push(view, mx, by + (float)(idx++) * (bh + gap), bw, bh,
                             UI_ACT_MP_RETURN_LOBBY, "RETURN TO LOBBY  (REMATCH)", true);
@@ -2022,9 +2023,12 @@ static void draw_menu_screen(
             const net_session_t* net = view->net;
             uint8_t lf = view->local_faction & 1u;
             uint8_t reason = net ? net->end_reason : (uint8_t)NET_END_TIMEOUT;
-            bool disc = (!net || net->state == NET_STATE_DISCONNECTED || reason == NET_END_TIMEOUT);
+            bool disc = (!net || net->state == NET_STATE_DISCONNECTED ||
+                         reason == NET_END_TIMEOUT || net->winner_faction >= 2u);
             bool won = (!disc && net->winner_faction == lf);
-            const char* title = disc ? "CONNECTION LOST" : (won ? "MULTIPLAYER VICTORY" : "MULTIPLAYER DEFEAT");
+            const char* title = disc
+                ? ((reason == NET_END_HOST_QUIT) ? "HOST LEFT MATCH" : "CONNECTION LOST")
+                : (won ? "MULTIPLAYER VICTORY" : "MULTIPLAYER DEFEAT");
             uint32_t tcol = disc ? abgr(244, 198, 86, 255)
                           : (won ? abgr(168, 244, 148, 255) : abgr(248, 112, 92, 255));
             push_semplice_text_scaled(r, atlas, px + 36.0f, py + 26.0f, title, tcol, 3);
@@ -2048,10 +2052,13 @@ static void draw_menu_screen(
                 "TIME: %.0fs   WEST KIA: %u   EAST KIA: %u   YOUR SIDE: %s",
                 mt, wkia, ekia, (lf == 0u) ? "WEST" : "EAST");
             push_semplice_text(r, atlas, px + 36.0f, py + 94.0f, buf, abgr(248, 232, 164, 255));
-            if (net && net->role == NET_ROLE_CLIENT && !disc && reason == NET_END_HQ_DESTROYED) {
+            if (net && net->role == NET_ROLE_CLIENT && !disc && reason == NET_END_HQ_DESTROYED && net->peer_sock >= 0) {
                 push_semplice_text(r, atlas, px + 36.0f, py + 114.0f,
                                    "WAITING FOR HOST TO RETURN TO LOBBY FOR REMATCH...",
                                    abgr(132, 232, 250, 255));
+            } else if (net && net->peer_sock < 0 && view->mp_status && view->mp_status[0]) {
+                snprintf(buf, sizeof(buf), "STATUS: %s", view->mp_status);
+                push_semplice_text(r, atlas, px + 36.0f, py + 114.0f, buf, abgr(244, 198, 86, 255));
             }
             break;
         }

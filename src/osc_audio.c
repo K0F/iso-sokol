@@ -487,16 +487,17 @@ float osc_audio_scale_amp(float base_amp, uint8_t intensity) {
     return out;
 }
 
-void osc_audio_emit_events(
+void osc_audio_emit_events_for(
     osc_audio_t* a, unit_world_t* w,
     float cam_x, float cam_y, float zoom, float vp_w, float vp_h,
-    double now_sec)
+    double now_sec, uint8_t local_faction)
 {
     if (!a || !w) return;
     if (!a->enabled) {
         units_clear_audio_events(w);
         return;
     }
+    const uint8_t lf = local_faction & 1u;
 
     static const double k_fire_cd[10] = {
         0.032, 0.080, 0.026, 0.090, 0.120,
@@ -516,9 +517,9 @@ void osc_audio_emit_events(
         }
 
         if (w->fog_enabled) {
-            bool is_friendly_air = ((audio_evt_kind_t)e->kind == AUDIO_EVT_AIR && e->subtype == 0u);
+            bool is_friendly_air = ((audio_evt_kind_t)e->kind == AUDIO_EVT_AIR && e->subtype == lf);
             if (!is_friendly_air &&
-                units_tile_fog(w, 0u, (int)floorf(e->wx), (int)floorf(e->wy)) != FOG_VISIBLE) {
+                units_tile_fog(w, lf, (int)floorf(e->wx), (int)floorf(e->wy)) != FOG_VISIBLE) {
                 continue;
             }
         }
@@ -621,4 +622,12 @@ void osc_audio_emit_events(
     }
 
     units_clear_audio_events(w);
+}
+
+void osc_audio_emit_events(
+    osc_audio_t* a, unit_world_t* w,
+    float cam_x, float cam_y, float zoom, float vp_w, float vp_h,
+    double now_sec)
+{
+    osc_audio_emit_events_for(a, w, cam_x, cam_y, zoom, vp_w, vp_h, now_sec, 0u);
 }

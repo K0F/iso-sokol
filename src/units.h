@@ -300,7 +300,7 @@ void units_order_move_list(
 void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int bldg_id);
 void units_order_building_interact_list(
     unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q,
-    uint8_t faction, const uint16_t* ids, int count, int bldg_id);
+    uint8_t faction, const uint16_t* ids, int count, int bldg_id, bool set_marker);
 void units_eject_garrison_selected(unit_world_t* w, map_t* m);
 void units_eject_garrison_list(unit_world_t* w, map_t* m, uint8_t faction, const uint16_t* ids, int count);
 void units_order_all_cross_map(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q);

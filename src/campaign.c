@@ -467,6 +467,7 @@ static void tick_scrap_salvage(campaign_t* c, map_t* m, unit_world_t* w, float d
                 if (m->prop_kind[idx] != PROP_SCRAP || m->scrap[idx] == 0u) continue;
                 m->prop_kind[idx] = (uint8_t)PROP_NONE;
                 m->scrap[idx] = 0u;
+                m->visual_gen++;
                 c->econ[u->faction].req += 15.0f;
                 c->salvage_cd[i] = 1.0f;
                 emit_salvage_fx(w, (float)tx + 0.5f, (float)ty + 0.5f);

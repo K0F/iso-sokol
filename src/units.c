@@ -856,6 +856,7 @@ void units_update_fog(unit_world_t* w, const map_t* m) {
 
 bool units_call_airstrike(unit_world_t* w, const map_t* m, uint8_t faction, float tx, float ty) {
     if (!w || !m || faction >= 2u) return false;
+    if (!isfinite(tx) || !isfinite(ty)) return false;
     if (w->air_cd[faction] > 0.0f) return false;
     if (tx < 0.0f || ty < 0.0f || tx >= (float)m->w || ty >= (float)m->h) return false;
     if (w->fog_enabled && units_tile_fog(w, faction, (int)floorf(tx), (int)floorf(ty)) == FOG_UNEXPLORED) {
@@ -1459,7 +1460,7 @@ static inline bool building_is_military_base(uint8_t kind) {
 
 void units_order_building_interact_list(
     unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q,
-    uint8_t faction, const uint16_t* ids, int count, int bldg_id)
+    uint8_t faction, const uint16_t* ids, int count, int bldg_id, bool set_marker)
 {
     if (!w || !m || !astar || !q || !ids || count <= 0) return;
     if (bldg_id < 0 || bldg_id >= m->building_count) return;
@@ -1537,7 +1538,7 @@ void units_order_building_interact_list(
                 if (rx >= m->w - 1) rx = m->w - 2;
                 if (ry < 1) ry = 1;
                 if (ry >= m->h - 1) ry = m->h - 2;
-                order_group_to_tile(w, m, astar, q, &id, 1, rx, ry, true, false);
+                order_group_to_tile(w, m, astar, q, &id, 1, rx, ry, set_marker, false);
                 u->target_bldg = (int8_t)bldg_id;
             } else {
                 bool need_approach = (d > r) || (!is_ind && !astar_los_clear_ex(m, u->x, u->y, bcx, bcy, u->garrison_bldg, bldg_id));
@@ -1553,7 +1554,7 @@ void units_order_building_interact_list(
     }
 
     if (move_n > 0) {
-        order_group_to_tile(w, m, astar, q, move_ids, move_n, b->tx, b->ty, true, false);
+        order_group_to_tile(w, m, astar, q, move_ids, move_n, b->tx, b->ty, set_marker, false);
     }
 }
 
@@ -1566,7 +1567,7 @@ void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar
             ids[n++] = (uint16_t)i;
         }
     }
-    units_order_building_interact_list(w, m, astar, q, 0u, ids, n, bldg_id);
+    units_order_building_interact_list(w, m, astar, q, 0u, ids, n, bldg_id, true);
 }
 
 void units_eject_garrison_list(unit_world_t* w, map_t* m, uint8_t faction, const uint16_t* ids, int count) {
@@ -1793,6 +1794,7 @@ static void kill_unit(
                      cur_p == PROP_BUSH || cur_p == PROP_REEDS)) {
                     m->prop_kind[vidx] = PROP_SCRAP;
                     m->prop_hp[vidx] = 0u;
+                    m->visual_gen++;
                 }
             }
         }
@@ -3752,7 +3754,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         }
 
         // Idle unselected supply truck auto-dispatches to low-ammo / low-supply / damaged vehicles & buildings (<= 14 tiles)
-        if (uk == UNIT_SUPPLY && !u->selected && u->state == UNIT_STATE_IDLE && u->garrison_bldg < 0 &&
+        if (uk == UNIT_SUPPLY && (w->pvp_mode || !u->selected) && u->state == UNIT_STATE_IDLE && u->garrison_bldg < 0 &&
             (u->cargo_ammo > 10u || u->cargo_supply > 15.0f) && !u->path_pending && u->cover_seek_cd <= 0.0f) {
             bool already_servicing = false;
             int best_gx = -1, best_gy = -1;
@@ -3823,7 +3825,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         }
 
         // Idle unselected medic auto-rush to nearby wounded friendly infantry (<= 10.0 tiles, throttled via cover_seek_cd)
-        if (uk == UNIT_MEDIC && !u->selected && u->state == UNIT_STATE_IDLE && u->garrison_bldg < 0 &&
+        if (uk == UNIT_MEDIC && (w->pvp_mode || !u->selected) && u->state == UNIT_STATE_IDLE && u->garrison_bldg < 0 &&
             u->cargo_supply > 5.0f && !u->path_pending && u->cover_seek_cd <= 0.0f) {
             int best_w = -1;
             float best_ws = 1e9f;

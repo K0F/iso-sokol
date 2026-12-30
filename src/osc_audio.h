@@ -51,6 +51,10 @@ bool osc_audio_set_enabled(osc_audio_t* a, bool enabled);
 bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path);
 void osc_audio_send_weather(osc_audio_t* a, int weather_kind, float intensity, int thunder_flag);
 void osc_audio_shutdown(osc_audio_t* a);
+void osc_audio_emit_events_for(
+    osc_audio_t* a, unit_world_t* w,
+    float cam_x, float cam_y, float zoom, float vp_w, float vp_h,
+    double now_sec, uint8_t local_faction);
 void osc_audio_emit_events(
     osc_audio_t* a, unit_world_t* w,
     float cam_x, float cam_y, float zoom, float vp_w, float vp_h,

@@ -194,9 +194,11 @@ bool map_damage_prop(map_t* m, int tx, int ty, int dmg) {
         } else {
             m->prop_kind[idx] = (uint8_t)PROP_NONE;
         }
+        m->visual_gen++;
         return true;
     }
     m->prop_hp[idx] = (uint8_t)((int)m->prop_hp[idx] - dmg);
+    m->visual_gen++;
     return false;
 }
 
@@ -215,6 +217,7 @@ void map_add_scrap(map_t* m, int tx, int ty, int amount) {
             m->prop_hp[idx] = 0u;
         }
     }
+    m->visual_gen++;
 }
 
 void map_create_crater(map_t* m, int tx, int ty) {
@@ -227,6 +230,7 @@ void map_create_crater(map_t* m, int tx, int ty) {
         m->prop_kind[idx] != PROP_REEDS && m->prop_kind[idx] != PROP_TALL_GRASS) return;
     m->prop_kind[idx] = (uint8_t)PROP_CRATER;
     m->prop_hp[idx] = 0u;
+    m->visual_gen++;
 }
 
 bool map_update_temperature(map_t* m, float target_temp_c, float dt) {

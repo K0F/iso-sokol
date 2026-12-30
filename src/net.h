@@ -213,6 +213,7 @@ typedef struct {
     uint16_t prev_wp_sig[MAX_UNITS];
     bool tiles_dirty;
     uint32_t last_sent_map_gen;
+    uint32_t last_sent_visual_gen;
     int last_tracer_head;
     int last_tracer_count;
     int last_decal_head;

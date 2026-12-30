@@ -18,7 +18,7 @@ Requires `sokol` headers in `../sokol` (override via `SOKOL=/path/to/sokol`).
 ```bash
 make                        # GLES3 (default)
 make BACKEND=glcore         # Desktop OpenGL 4.1 Core
-make test                   # 84 ASan + UBSan engine unit tests
+make test                   # 85 ASan + UBSan engine unit tests
 make bench                  # A* & simulation throughput benchmark
 ```
 

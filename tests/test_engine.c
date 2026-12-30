@@ -6081,10 +6081,10 @@ static void test_mp_faction_scoped_orders_and_pvp_symmetry(void) {
     // Building interact for faction 1: enter own barracks, attack enemy barracks, then eject
     int f1_brk = c->econ[1].barracks_bldg_id;
     int f0_brk = c->econ[0].barracks_bldg_id;
-    units_order_building_interact_list(w, m, astar, q, 1u, &s1, 1, f1_brk);
+    units_order_building_interact_list(w, m, astar, q, 1u, &s1, 1, f1_brk, false);
     ASSERT_EQ_INT(w->units[s1].enter_bldg, f1_brk);
     ASSERT_EQ_INT(w->units[s1].target_bldg, -1);
-    units_order_building_interact_list(w, m, astar, q, 1u, &s1, 1, f0_brk);
+    units_order_building_interact_list(w, m, astar, q, 1u, &s1, 1, f0_brk, false);
     ASSERT_EQ_INT(w->units[s1].target_bldg, f0_brk);
     ASSERT_EQ_INT(w->units[s1].enter_bldg, -1);
 
@@ -6512,6 +6512,379 @@ static void test_mp_loopback_lobby_snapshots_and_fow_honesty(void) {
     net_shutdown(nh);
     free(nc); free(nh); free(cc); free(ch); free(wc); free(wh); free(qh); free(ah); free(mc); free(mh);
 }
+
+static void test_fix_mp_review_findings(void) {
+    /* 1. Critical #1: NaN / Inf airstrike rejection (direct API + loopback wire command) */
+    map_t* mh = calloc(1, sizeof(map_t));
+    map_t* mc = calloc(1, sizeof(map_t));
+    astar_ctx_t* ah = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* qh = calloc(1, sizeof(path_queue_t));
+    unit_world_t* wh = calloc(1, sizeof(unit_world_t));
+    unit_world_t* wc = calloc(1, sizeof(unit_world_t));
+    campaign_t* ch = calloc(1, sizeof(campaign_t));
+    campaign_t* cc = calloc(1, sizeof(campaign_t));
+    net_session_t* nh = calloc(1, sizeof(net_session_t));
+    net_session_t* nc = calloc(1, sizeof(net_session_t));
+    net_session_t* rogue = calloc(1, sizeof(net_session_t));
+
+    map_init(mh, 48, 48, TERRAIN_GRASS);
+    astar_ctx_init(ah);
+    path_queue_init(qh);
+    units_init(wh);
+    wh->fog_enabled = false;
+    ASSERT_TRUE(!units_call_airstrike(wh, mh, 0u, (float)NAN, 10.0f));
+    ASSERT_TRUE(!units_call_airstrike(wh, mh, 0u, 10.0f, (float)INFINITY));
+    ASSERT_TRUE(!units_call_airstrike(wh, mh, 0u, (float)-INFINITY, (float)NAN));
+    for (int i = 0; i < MAX_AIRSTRIKES; i++) {
+        ASSERT_TRUE(!wh->airstrikes[i].active);
+    }
+
+    /* 2. Important #1: osc_audio_emit_events_for East POV FOW filtering */
+    map_init(mh, 48, 48, TERRAIN_GRASS);
+    units_init(wh);
+    wh->fog_enabled = true;
+    int w_sol_a = units_spawn(wh, mh, UNIT_SOLDIER, 0u,  5.5f, 20.5f);
+    int e_sol_a = units_spawn(wh, mh, UNIT_SOLDIER, 1u, 40.5f, 20.5f);
+    ASSERT_TRUE(w_sol_a >= 0 && e_sol_a >= 0);
+    units_update_fog(wh, mh);
+    osc_audio_t au;
+    osc_audio_init(&au, "127.0.0.1", 57121u, false);
+    au.enabled = true; /* dry-run packet counter without opening a UDP socket */
+    wh->audio_event_count = 0;
+    wh->audio_events[wh->audio_event_count++] = (audio_event_t){
+        .wx = 40.5f, .wy = 20.5f, .kind = AUDIO_EVT_FIRE, .subtype = 0u, .flag = 0u, .intensity = 200u
+    };
+    iso_vec2_t ecam = iso_world_to_screen(40.5f, 20.5f);
+    osc_audio_emit_events_for(&au, wh, ecam.x, ecam.y, 1.5f, 1280.0f, 720.0f, 10.0, 1u);
+    ASSERT_EQ_INT((int)au.packets_sent, 1);
+
+    /* Hidden West fire must NOT emit audio for East POV */
+    wh->audio_event_count = 0;
+    wh->audio_events[wh->audio_event_count++] = (audio_event_t){
+        .wx = 5.5f, .wy = 20.5f, .kind = AUDIO_EVT_FIRE, .subtype = 0u, .flag = 0u, .intensity = 200u
+    };
+    iso_vec2_t wcam = iso_world_to_screen(5.5f, 20.5f);
+    osc_audio_emit_events_for(&au, wh, wcam.x, wcam.y, 1.5f, 1280.0f, 720.0f, 12.0, 1u);
+    ASSERT_EQ_INT((int)au.packets_sent, 1);
+
+    /* Friendly East airstrike (subtype == 1u) emits even over unexplored tiles for East POV */
+    wh->audio_event_count = 0;
+    wh->audio_events[wh->audio_event_count++] = (audio_event_t){
+        .wx = 5.5f, .wy = 20.5f, .kind = AUDIO_EVT_AIR, .subtype = 1u, .flag = 0u, .intensity = 240u
+    };
+    osc_audio_emit_events_for(&au, wh, wcam.x, wcam.y, 1.5f, 1280.0f, 720.0f, 14.0, 1u);
+    ASSERT_EQ_INT((int)au.packets_sent, 2);
+    osc_audio_shutdown(&au);
+
+    /* 3. Important #4: pvp_mode supply truck & medic autonomy ignores u->selected */
+    map_init(mh, 48, 32, TERRAIN_GRASS);
+    astar_ctx_init(ah);
+    path_queue_init(qh);
+    units_init(wh);
+    wh->pvp_mode = true;
+    wh->ai_enabled = false;
+    int sup = units_spawn(wh, mh, UNIT_SUPPLY,  0u, 10.5f, 10.5f);
+    int tk  = units_spawn(wh, mh, UNIT_TANK,    0u, 17.5f, 10.5f);
+    int med = units_spawn(wh, mh, UNIT_MEDIC,   0u, 10.5f, 20.5f);
+    int wnd = units_spawn(wh, mh, UNIT_SOLDIER, 0u, 16.5f, 20.5f);
+    ASSERT_TRUE(sup >= 0 && tk >= 0 && med >= 0 && wnd >= 0);
+    wh->units[sup].selected = true;
+    wh->units[med].selected = true;
+    wh->units[tk].ammo = 0u;
+    wh->units[wnd].hp = 30.0f;
+    wh->units[wnd].retreat_override_cd = 10.0f;
+    for (int t = 0; t < 10; t++) units_tick(wh, mh, ah, qh, UNIT_FIXED_DT);
+    ASSERT_TRUE(wh->units[sup].state == UNIT_STATE_MOVING || wh->units[sup].path_pending);
+    ASSERT_TRUE(wh->units[med].state == UNIT_STATE_MOVING || wh->units[med].path_pending);
+
+    /* 4. Live loopback match for Critical #1 wire NaN, Important #2/#3/#5/#6/#7/#8 */
+    net_init(nh);
+    net_init(nc);
+    net_init(rogue);
+    uint16_t port = 27585u;
+    bool bound = false;
+    for (int tries = 0; tries < 8 && !bound; tries++) {
+        bound = net_host_start(nh, (uint16_t)(port + tries), "HOST_REV", 0, true);
+        if (bound) port = (uint16_t)(port + tries);
+    }
+    ASSERT_TRUE(bound);
+    nh->send_beacons = false;
+    ASSERT_TRUE(net_client_connect(nc, "127.0.0.1", port, "CLI_REV"));
+    for (int i = 0; i < 60 && (nh->state != NET_STATE_LOBBY || nc->state != NET_STATE_LOBBY || !nh->lobby.client_connected); i++) {
+        net_lobby_poll(nh, 0.02f);
+        net_client_step(nc, mc, wc, cc, 0.02f);
+        test_sleep_ms(4);
+    }
+    ASSERT_TRUE(nh->lobby.client_connected && nc->state == NET_STATE_LOBBY);
+
+    /* Byte-by-byte partial TCP frame delivery */
+    uint8_t chat_raw[5 + 2 + 4] = { 6u, 0u, 0u, 0u, (uint8_t)NET_MSG_CHAT, 1u, 4u, 'P', 'I', 'N', 'G' };
+    for (size_t b = 0; b < sizeof(chat_raw); b++) {
+        ASSERT_TRUE(net_send_raw_for_test(nc, &chat_raw[b], 1u));
+        net_lobby_poll(nh, 0.01f);
+        test_sleep_ms(2);
+    }
+    for (int i = 0; i < 20 && nh->chat_count == 0; i++) {
+        net_lobby_poll(nh, 0.01f);
+        test_sleep_ms(2);
+    }
+    ASSERT_EQ_INT(nh->chat_count, 1);
+    ASSERT_EQ_INT(strcmp(nh->chat_log[0].text, "PING"), 0);
+
+    campaign_new(ch);
+    campaign_start_pvp_mission(ch, 0, 7777u, true, mh, wh, ah, qh);
+    ASSERT_TRUE(net_host_start_match(nh, mh, ch, wh));
+    net_reset_match_baselines(nh, mh, wh);
+    uint32_t tick = 0u;
+    for (int i = 0; i < 80 && nc->state != NET_STATE_IN_MATCH; i++) {
+        net_host_step(nh, mh, wh, ch, ah, qh, 0.05f, tick);
+        net_client_step(nc, mc, wc, cc, 0.05f);
+        test_sleep_ms(4);
+    }
+    ASSERT_EQ_INT(nc->state, NET_STATE_IN_MATCH);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 3);
+
+    /* Wire NaN airstrike + malformed NET_MSG_CMD payloads */
+    float req_before = ch->econ[1].req;
+    net_cmd_t bad_air;
+    memset(&bad_air, 0, sizeof(bad_air));
+    bad_air.kind = NET_CMD_AIRSTRIKE;
+    bad_air.faction = 1u;
+    bad_air.fx = (float)NAN;
+    bad_air.fy = 20.0f;
+    ASSERT_TRUE(net_send_command(nc, &bad_air));
+
+    /* Raw malformed CMD with unit_count = 300 (> NET_MAX_CMD_UNITS) */
+    uint8_t bad_cmd_payload[16];
+    memset(bad_cmd_payload, 0, sizeof(bad_cmd_payload));
+    bad_cmd_payload[0] = (uint8_t)NET_CMD_MOVE;
+    bad_cmd_payload[1] = 1u;
+    bad_cmd_payload[14] = 0x2Cu; bad_cmd_payload[15] = 0x01u; /* 300 */
+    ASSERT_TRUE(net_send_frame(nc, NET_MSG_CMD, bad_cmd_payload, 16u));
+
+    /* Out-of-range unit ID and invalid bldg/kind */
+    net_cmd_t bad_ids;
+    memset(&bad_ids, 0, sizeof(bad_ids));
+    bad_ids.kind = NET_CMD_BLDG_INTERACT;
+    bad_ids.faction = 1u;
+    bad_ids.arg0 = 999;
+    bad_ids.unit_count = 1u;
+    bad_ids.unit_ids[0] = MAX_UNITS + 50;
+    ASSERT_TRUE(net_send_command(nc, &bad_ids));
+
+    net_cmd_t bad_prod;
+    memset(&bad_prod, 0, sizeof(bad_prod));
+    bad_prod.kind = NET_CMD_PRODUCE;
+    bad_prod.faction = 1u;
+    bad_prod.arg0 = 99;
+    ASSERT_TRUE(net_send_command(nc, &bad_prod));
+
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 3);
+    ASSERT_NEAR(ch->econ[1].req, req_before, 5.0);
+    ASSERT_NEAR(wh->air_cd[1], 0.0f, 0.01);
+    for (int i = 0; i < MAX_AIRSTRIKES; i++) ASSERT_TRUE(!wh->airstrikes[i].active);
+
+    /* Important #5: Remote NET_CMD_BLDG_INTERACT must NOT overwrite Host move marker */
+    int c_sol = -1;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (wh->units[i].active && wh->units[i].faction == 1u && wh->units[i].kind == UNIT_SOLDIER) {
+            c_sol = i;
+            break;
+        }
+    }
+    ASSERT_TRUE(c_sol >= 0);
+    wh->move_marker_timer = 0.0f;
+    net_cmd_t bcmd;
+    memset(&bcmd, 0, sizeof(bcmd));
+    bcmd.kind = NET_CMD_BLDG_INTERACT;
+    bcmd.faction = 1u;
+    bcmd.arg0 = ch->econ[1].barracks_bldg_id;
+    bcmd.unit_count = 1u;
+    bcmd.unit_ids[0] = (uint16_t)c_sol;
+    ASSERT_TRUE(net_send_command(nc, &bcmd));
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 3);
+    ASSERT_NEAR(wh->move_marker_timer, 0.0f, 0.001);
+
+    /* Important #6: Visible crater + unexplored crater & scrap sync via visual_gen */
+    int vtx = (int)floorf(wh->units[c_sol].x);
+    int vty = (int)floorf(wh->units[c_sol].y);
+    /* Find an open grass/road tile visible to client */
+    int cr_x = -1, cr_y = -1;
+    for (int dy = -3; dy <= 3 && cr_x < 0; dy++) {
+        for (int dx = -3; dx <= 3 && cr_x < 0; dx++) {
+            int tx = vtx + dx, ty = vty + dy;
+            if (!map_in_bounds(mh, tx, ty)) continue;
+            int idx = ty * mh->w + tx;
+            if (mh->bldg_at[idx] < 0 && mh->prop_kind[idx] == PROP_NONE &&
+                (mh->terrain[idx] == TERRAIN_GRASS || mh->terrain[idx] == TERRAIN_ROAD) &&
+                units_tile_fog(wh, 1u, tx, ty) == FOG_VISIBLE) {
+                cr_x = tx; cr_y = ty;
+            }
+        }
+    }
+    ASSERT_TRUE(cr_x >= 0);
+    map_create_crater(mh, cr_x, cr_y);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 3);
+    ASSERT_EQ_INT(mc->prop_kind[cr_y * mc->w + cr_x], PROP_CRATER);
+
+    /* Unexplored crater + scrap stays hidden until explored, then syncs cleanly */
+    int ux = -1, uy = -1;
+    for (int ty = 10; ty < mh->h - 10 && ux < 0; ty++) {
+        for (int tx = 10; tx < mh->w / 2 && ux < 0; tx++) {
+            int idx = ty * mh->w + tx;
+            if (mh->bldg_at[idx] < 0 && mh->prop_kind[idx] == PROP_NONE &&
+                mh->terrain[idx] == TERRAIN_GRASS &&
+                units_tile_fog(wh, 1u, tx, ty) == FOG_UNEXPLORED &&
+                units_tile_fog(wh, 1u, tx + 1, ty) == FOG_UNEXPLORED &&
+                mh->bldg_at[idx + 1] < 0 && mh->prop_kind[idx + 1] == PROP_NONE &&
+                mh->terrain[idx + 1] == TERRAIN_GRASS) {
+                ux = tx; uy = ty;
+            }
+        }
+    }
+    ASSERT_TRUE(ux >= 0);
+    map_create_crater(mh, ux, uy);
+    map_add_scrap(mh, ux + 1, uy, 40);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 3);
+    ASSERT_TRUE(mc->prop_kind[uy * mc->w + ux] != PROP_CRATER);
+    ASSERT_EQ_INT(mc->scrap[uy * mc->w + (ux + 1)], 0);
+
+    /* Move scout to explore (ux, uy) -> client immediately learns crater & scrap */
+    wh->units[c_sol].hp = wh->units[c_sol].hp_max = 5000.0f;
+    wh->units[c_sol].x = (float)ux + 0.5f;
+    wh->units[c_sol].y = (float)uy + 0.5f;
+    units_update_fog(wh, mh);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 3);
+    ASSERT_EQ_INT(mc->prop_kind[uy * mc->w + ux], PROP_CRATER);
+    ASSERT_EQ_INT(mc->scrap[uy * mc->w + (ux + 1)], 40);
+
+    /* Important #8: E-TFAC frozen HP & zero occ_count outside FOG_VISIBLE */
+    int h_tfac = ch->econ[0].tank_factory_bldg_id;
+    ASSERT_TRUE(h_tfac >= 0);
+    wh->units[c_sol].x = (float)mh->buildings[h_tfac].tx + 3.0f;
+    wh->units[c_sol].y = (float)mh->buildings[h_tfac].ty + 1.0f;
+    units_update_fog(wh, mh);
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 3);
+    float tfac_hp_seen = mc->buildings[h_tfac].hp;
+    ASSERT_NEAR(tfac_hp_seen, mh->buildings[h_tfac].hp, 1.5);
+
+    /* Retreat scout so E-TFAC drops to FOG_EXPLORED, damage E-TFAC & fake garrison */
+    wh->units[c_sol].x = (float)mh->buildings[ch->econ[1].hq_bldg_id].tx;
+    wh->units[c_sol].y = (float)mh->buildings[ch->econ[1].hq_bldg_id].ty;
+    units_update_fog(wh, mh);
+    ASSERT_EQ_INT(units_bldg_fog(wh, 1u, &mh->buildings[h_tfac]), FOG_EXPLORED);
+    (void)map_damage_building(mh, h_tfac, 180.0f);
+    mh->buildings[h_tfac].occupant_count = 2u;
+    mh->buildings[h_tfac].occupant_faction = 0u;
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 3);
+    ASSERT_NEAR(mc->buildings[h_tfac].hp, tfac_hp_seen, 1.5);
+    ASSERT_EQ_INT(mc->buildings[h_tfac].occupant_count, 0);
+
+    /* Important #7: >128 unit path previews all transmit across frames + backpressure gate */
+    int extra_ids[140];
+    int extra_n = 0;
+    for (int i = 0; i < MAX_UNITS && extra_n < 140; i++) {
+        if (wh->units[i].active && wh->units[i].faction == 1u) {
+            extra_ids[extra_n++] = i;
+        }
+    }
+    while (extra_n < 140) {
+        int id = units_spawn(wh, mh, UNIT_SOLDIER, 1u,
+                             (float)mh->buildings[ch->econ[1].hq_bldg_id].tx - 2.0f,
+                             (float)mh->buildings[ch->econ[1].hq_bldg_id].ty + (float)(extra_n % 8));
+        ASSERT_TRUE(id >= 0);
+        extra_ids[extra_n++] = id;
+    }
+    for (int k = 0; k < 140; k++) {
+        unit_t* u = &wh->units[extra_ids[k]];
+        u->state = UNIT_STATE_MOVING;
+        u->goal_tx = 50; u->goal_ty = 50;
+        u->wp_count = 2u; u->wp_idx = 0u;
+        u->wps[0] = (astar_wp_t){ u->x, u->y };
+        u->wps[1] = (astar_wp_t){ 50.5f, 50.5f };
+    }
+    /* First pump sends batch 1 (<=128); second pump MUST send remaining >=12 paths */
+    mp_pump_pair(nh, mh, wh, ch, ah, qh, nc, mc, wc, cc, &tick, 4);
+    int paths_on_client = 0;
+    for (int k = 0; k < 140; k++) {
+        if (wc->units[extra_ids[k]].wp_count > 0u) paths_on_client++;
+    }
+    ASSERT_EQ_INT(paths_on_client, 140);
+
+    /* Backpressure check: fill real OS TCP buffer with valid no-op PONG frames until send_len > NET_BACKPRESSURE_LIMIT */
+    uint8_t pad_pong[16384];
+    memset(pad_pong, 0, sizeof(pad_pong));
+    for (int f = 0; f < 64 && nh->send_len <= NET_BACKPRESSURE_LIMIT; f++) {
+        (void)net_send_frame(nh, NET_MSG_PONG, pad_pong, (uint32_t)sizeof(pad_pong));
+    }
+    if (nh->send_len > NET_BACKPRESSURE_LIMIT) {
+        uint32_t slen_bp = nh->send_len;
+        wh->units[extra_ids[0]].goal_tx = 52;
+        nh->snap_accum = 0.05f;
+        net_host_step(nh, mh, wh, ch, ah, qh, 0.05f, ++tick);
+        /* Neither unit paths nor snapshots may grow send_buf while backpressured */
+        ASSERT_TRUE(nh->send_len <= slen_bp);
+    }
+    /* Drain buffered PONG frames cleanly on client */
+    for (int i = 0; i < 120 && (nh->send_len > 0u || nc->recv_len > 0u); i++) {
+        net_flush(nh);
+        net_client_step(nc, mc, wc, cc, 0.005f);
+        test_sleep_ms(1);
+    }
+    ASSERT_EQ_INT((int)nh->send_len, 0);
+
+    /* Important #2: Host sends MATCH_END(winner=1) then disconnects (BYE + EOF) -> Client preserves WIN! */
+    ASSERT_TRUE(net_host_send_match_end(nh, 1u, NET_END_HQ_DESTROYED, ch));
+    for (int i = 0; i < 40 && nc->state != NET_STATE_RESULT; i++) {
+        net_flush(nh);
+        net_client_step(nc, mc, wc, cc, 0.05f);
+        test_sleep_ms(4);
+    }
+    ASSERT_EQ_INT(nc->state, NET_STATE_RESULT);
+    ASSERT_EQ_INT(nc->winner_faction, 1);
+
+    /* Important #3: While Host is in RESULT, Client leaves -> Host STAYS in RESULT & rejects rogue joiner */
+    net_disconnect(nc, "CLIENT LEFT RESULT");
+    for (int i = 0; i < 30 && nh->lobby.client_connected; i++) {
+        net_lobby_poll(nh, 0.02f);
+        test_sleep_ms(4);
+    }
+    ASSERT_TRUE(!nh->lobby.client_connected);
+    ASSERT_EQ_INT(nh->state, NET_STATE_RESULT);
+    ASSERT_TRUE(net_client_connect(rogue, "127.0.0.1", port, "ROGUE"));
+    for (int i = 0; i < 40 && rogue->state != NET_STATE_DISCONNECTED; i++) {
+        net_lobby_poll(nh, 0.02f);
+        net_client_step(rogue, mc, wc, cc, 0.02f);
+        test_sleep_ms(4);
+    }
+    ASSERT_EQ_INT(rogue->state, NET_STATE_DISCONNECTED);
+    ASSERT_EQ_INT(nh->state, NET_STATE_RESULT);
+    ASSERT_TRUE(!nh->lobby.client_connected);
+
+    /* Important #2b: Host sends MATCH_END(winner=1) + BYE -> Client stays RESULT with winner==1 */
+    ASSERT_TRUE(net_host_return_to_lobby(nh));
+    ASSERT_TRUE(net_client_connect(nc, "127.0.0.1", port, "CLI_REV2"));
+    for (int i = 0; i < 60 && (nc->state != NET_STATE_LOBBY || !nh->lobby.client_connected); i++) {
+        net_lobby_poll(nh, 0.02f);
+        net_client_step(nc, mc, wc, cc, 0.02f);
+        test_sleep_ms(4);
+    }
+    ASSERT_TRUE(nh->lobby.client_connected);
+    ASSERT_TRUE(net_host_send_match_end(nh, 1u, NET_END_HOST_QUIT, ch));
+    net_disconnect(nh, "HOST LEFT");
+    for (int i = 0; i < 40 && nc->peer_sock >= 0; i++) {
+        net_client_step(nc, mc, wc, cc, 0.02f);
+        test_sleep_ms(4);
+    }
+    ASSERT_EQ_INT(nc->state, NET_STATE_RESULT);
+    ASSERT_EQ_INT(nc->winner_faction, 1);
+    ASSERT_EQ_INT(nc->end_reason, NET_END_HOST_QUIT);
+
+    net_shutdown(rogue);
+    net_shutdown(nc);
+    net_shutdown(nh);
+    free(rogue); free(nc); free(nh); free(cc); free(ch); free(wc); free(wh); free(qh); free(ah); free(mc); free(mh);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -6674,6 +7047,7 @@ int main(void) {
     RUN_TEST(test_mp_faction_scoped_orders_and_pvp_symmetry);
     RUN_TEST(test_mp_framing_and_map_rle_roundtrip);
     RUN_TEST(test_mp_loopback_lobby_snapshots_and_fow_honesty);
+    RUN_TEST(test_fix_mp_review_findings);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

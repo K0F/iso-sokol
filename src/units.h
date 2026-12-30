@@ -169,6 +169,8 @@ typedef struct {
     float cover_seek_cd;
     float recoil;
     float stray_shot_cd;
+    float retreat_override_cd;
+    float retreat_repath_cd;
     float post_x, post_y;
     float hp, hp_max;
     float supply, supply_max;
@@ -193,6 +195,10 @@ typedef struct {
     uint8_t facing;
     uint8_t state;
     uint8_t psych_state;
+    uint8_t retreat_fail_count;
+    bool retreating;
+    bool retreat_manual;
+    bool survival_saved;
     bool selected;
     bool active;
     bool path_pending;

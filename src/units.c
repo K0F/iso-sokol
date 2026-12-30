@@ -1758,6 +1758,73 @@ static void kill_unit(
     }
 }
 
+static void spawn_defensive_smoke(unit_world_t* w, float x, float y) {
+    for (int k = 0; k < 8; k++) {
+        float ang = ((float)k / 8.0f) * TWO_PI_F + rng_float(&w->fx_rng) * 0.45f;
+        float spd = 0.35f + rng_float(&w->fx_rng) * 0.55f;
+        uint8_t g = (uint8_t)(128 + (k & 3) * 14);
+        push_particle(w, (particle_t){
+            .x = x + cosf(ang) * 0.15f,
+            .y = y + sinf(ang) * 0.15f,
+            .z = 0.32f,
+            .vx = cosf(ang) * spd,
+            .vy = sinf(ang) * spd,
+            .vz = 0.45f + rng_float(&w->fx_rng) * 0.35f,
+            .life = 1.25f,
+            .max_life = 1.25f,
+            .kind = PARTICLE_SMOKE,
+            .color = abgr_u(g, g, g, 190u)
+        });
+    }
+}
+
+static void apply_direct_unit_damage(
+    unit_world_t* w, map_t* m, path_queue_t* q,
+    int tgt_id, int atk_id, float eff_dmg, float hit_dx, float hit_dy,
+    bool allow_cushion, bool armor_bounce, bool emit_fx)
+{
+    unit_t* tgt = &w->units[tgt_id];
+    if (!tgt->active || eff_dmg <= 0.0f) return;
+    bool tgt_veh = unit_is_vehicle((unit_kind_t)tgt->kind);
+    bool tgt_air = unit_is_air((unit_kind_t)tgt->kind);
+    float prev_hp = tgt->hp;
+    tgt->hp -= eff_dmg;
+
+    if (allow_cushion && tgt->hp <= 0.0f &&
+        prev_hp > tgt->hp_max * 0.25f && !tgt->survival_saved && !tgt_air) {
+        tgt->hp = tgt->hp_max * 0.15f;
+        tgt->survival_saved = true;
+        tgt->suppression += 22.0f;
+        if (tgt->suppression > 100.0f) tgt->suppression = 100.0f;
+        tgt->morale -= 15.0f;
+        if (tgt->morale < 0.0f) tgt->morale = 0.0f;
+        if (unit_is_armored((unit_kind_t)tgt->kind)) {
+            spawn_defensive_smoke(w, tgt->x, tgt->y);
+            spawn_armor_burst(w, tgt->x, tgt->y, 5, 2);
+            push_audio_event_ex(w, tgt->x, tgt->y, AUDIO_EVT_HIT, 1u, armor_bounce ? 2u : 0u, dmg_to_intensity(eff_dmg));
+        } else if (!tgt_veh) {
+            spawn_blood_burst(w, tgt->x, tgt->y, hit_dx, hit_dy, 5, 0.9f);
+            push_audio_event_ex(w, tgt->x, tgt->y, AUDIO_EVT_HIT, 0u, 0u, dmg_to_intensity(eff_dmg));
+        } else {
+            spawn_armor_burst(w, tgt->x, tgt->y, 4, 1);
+            push_audio_event_ex(w, tgt->x, tgt->y, AUDIO_EVT_HIT, 1u, armor_bounce ? 2u : 0u, dmg_to_intensity(eff_dmg));
+        }
+        return;
+    }
+
+    if (tgt->hp <= 0.0f) {
+        kill_unit(w, m, q, tgt_id, atk_id, hit_dx, hit_dy);
+    } else if (emit_fx) {
+        if (!tgt_veh && !tgt_air) {
+            spawn_blood_burst(w, tgt->x, tgt->y, hit_dx, hit_dy, 5, 0.9f);
+            push_audio_event_ex(w, tgt->x, tgt->y, AUDIO_EVT_HIT, 0u, 0u, dmg_to_intensity(eff_dmg));
+        } else {
+            spawn_armor_burst(w, tgt->x, tgt->y, 5, 2);
+            push_audio_event_ex(w, tgt->x, tgt->y, AUDIO_EVT_HIT, 1u, armor_bounce ? 2u : 0u, dmg_to_intensity(eff_dmg));
+        }
+    }
+}
+
 // Unified structural + garrisoned-occupant damage handler (direct unit hit, direct target_bldg, or splash)
 static void apply_building_hit(
     unit_world_t* w, map_t* m, path_queue_t* q,
@@ -2551,20 +2618,25 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 if (d2 < min_r2 || d2 > max_r2) continue;
 
                 float score = d2;
-                if (uk == UNIT_AT) {
-                    if (unit_is_armored((unit_kind_t)e->kind)) score -= 220.0f;
-                    else if (unit_is_vehicle((unit_kind_t)e->kind)) score -= 110.0f;
+                bool e_fleeing = (e->retreating || e->state == UNIT_STATE_ROUTED);
+                if (e_fleeing) {
+                    score += 1000.0f;
+                } else {
+                    if (uk == UNIT_AT) {
+                        if (unit_is_armored((unit_kind_t)e->kind)) score -= 220.0f;
+                        else if (unit_is_vehicle((unit_kind_t)e->kind)) score -= 110.0f;
+                    }
+                    if (e->target_id >= 0 && e->target_id < MAX_UNITS) {
+                        const unit_t* ally = &w->units[e->target_id];
+                        if (ally->active && ally->faction == u->faction &&
+                            (ally->suppression >= 25.0f || ally->hp < ally->hp_max * 0.65f)) {
+                            score -= 45.0f; /* autonomous mutual-aid covering fire */
+                        }
+                    }
                 }
                 if (unit_is_air((unit_kind_t)e->kind)) {
                     if (uk == UNIT_MG || uk == UNIT_SNIPER) score -= 120.0f;
                     else if (uk == UNIT_SOLDIER || uk == UNIT_SCOUT || uk == UNIT_LIGHT_TANK) score -= 55.0f;
-                }
-                if (e->target_id >= 0 && e->target_id < MAX_UNITS) {
-                    const unit_t* ally = &w->units[e->target_id];
-                    if (ally->active && ally->faction == u->faction &&
-                        (ally->suppression >= 25.0f || ally->hp < ally->hp_max * 0.65f)) {
-                        score -= 45.0f; /* autonomous mutual-aid covering fire */
-                    }
                 }
                 if (score >= best_score) continue;
 
@@ -2726,6 +2798,10 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             if (etgt->rank > trk) trk = etgt->rank;
             if (trk > 3u) trk = 3u;
             tgt_evasion = 0.04f * (float)trk;
+            if ((etgt->retreating || etgt->state == UNIT_STATE_ROUTED) &&
+                hypotf(etgt->vx, etgt->vy) > 0.35f) {
+                tgt_evasion += 0.10f;
+            }
         }
         float hit_prob = prec - range_pen - stance_pen - tgt_evasion + cov_aim + anti_air_bonus;
         if (hit_prob < 0.06f) hit_prob = 0.06f;
@@ -2769,15 +2845,24 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
 
         float r_bonus = unit_damage_mult(u);
         float elev_mult = 1.0f;
+        float dist_mult = 1.0f;
         if (!is_indirect) {
             int target_h = (int)map_get_height(m, (int)floorf(imp_x), (int)floorf(imp_y));
             int dh_fire = shooter_h - target_h;
             if (dh_fire < -2) dh_fire = -2;
             if (dh_fire >  2) dh_fire =  2;
             elev_mult = 1.0f + 0.15f * (float)dh_fire;
+            if (uk != UNIT_SNIPER) {
+                float d_frac = dist / (eff_range > 0.1f ? eff_range : 1.0f);
+                if (d_frac > 0.65f) {
+                    float ft = (d_frac - 0.65f) / 0.35f;
+                    if (ft > 1.0f) ft = 1.0f;
+                    dist_mult = 1.0f - 0.20f * ft;
+                }
+            }
         }
-        float dmg_inf = unit_dmg_inf(uk) * r_bonus * elev_mult;
-        float dmg_veh = unit_dmg_veh(uk) * r_bonus * elev_mult;
+        float dmg_inf = unit_dmg_inf(uk) * r_bonus * elev_mult * dist_mult;
+        float dmg_veh = unit_dmg_veh(uk) * r_bonus * elev_mult * dist_mult;
         float supp_hit = unit_supp_hit(uk) * elev_mult;
         float mor_hit = unit_morale_hit(uk);
 
@@ -2833,20 +2918,11 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                         if (!nv && !unit_is_air((unit_kind_t)near_e->kind) && near_e->psych_state == PSYCH_PINNED) {
                             sd *= (cdmg > 0.65f) ? 0.72f : 0.88f;
                         }
-                        near_e->hp -= sd;
                         near_e->suppression += supp_hit * 0.75f * cs * unit_supp_taken_mult(near_e);
                         near_e->morale -= mor_hit * 0.75f * cs;
                         if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
                         if (near_e->morale < 0.0f) near_e->morale = 0.0f;
-                        if (near_e->hp <= 0.0f) {
-                            kill_unit(w, m, q, k, i, dx, dy);
-                        } else if (!nv && !unit_is_air((unit_kind_t)near_e->kind)) {
-                            spawn_blood_burst(w, near_e->x, near_e->y, dx, dy, 4, 0.8f);
-                            push_audio_event_ex(w, near_e->x, near_e->y, AUDIO_EVT_HIT, 0u, 0u, dmg_to_intensity(sd));
-                        } else {
-                            spawn_armor_burst(w, near_e->x, near_e->y, 4, 1);
-                            push_audio_event_ex(w, near_e->x, near_e->y, AUDIO_EVT_HIT, 1u, bounce ? 2u : 0u, dmg_to_intensity(sd));
-                        }
+                        apply_direct_unit_damage(w, m, q, k, i, sd, dx, dy, !is_indirect, bounce, true);
                     } else if (sd2 <= 1.65f * 1.65f) {
                         bool nv = unit_is_vehicle((unit_kind_t)near_e->kind);
                         int ntx = (int)floorf(near_e->x), nty = (int)floorf(near_e->y);
@@ -2880,25 +2956,20 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 if (!tgt_veh && !tgt_air && tgt->psych_state == PSYCH_PINNED) {
                     eff_dmg *= (cov_d > 0.65f) ? 0.72f : 0.88f; /* hitting the dirt / prone cover */
                 }
+                if (!is_indirect && (tgt->retreating || tgt->state == UNIT_STATE_ROUTED) &&
+                    hypotf(tgt->vx, tgt->vy) > 0.35f) {
+                    eff_dmg *= 0.85f;
+                }
                 bool armor_bounce = (amult < 0.5f);
                 float eff_mor = mor_hit * (1.0f - 0.12f * (float)tgt->rank) * cov_s;
                 float eff_supp = supp_hit * cov_s * unit_supp_taken_mult(tgt);
 
-                tgt->hp -= eff_dmg;
                 tgt->morale -= eff_mor;
                 tgt->suppression += eff_supp;
                 if (tgt->morale < 0.0f) tgt->morale = 0.0f;
                 if (tgt->suppression > 100.0f) tgt->suppression = 100.0f;
 
-                if (tgt->hp <= 0.0f) {
-                    kill_unit(w, m, q, best_e, i, dx, dy);
-                } else if (!tgt_veh && !tgt_air) {
-                    spawn_blood_burst(w, tgt->x, tgt->y, dx, dy, 5, 0.9f);
-                    push_audio_event_ex(w, tgt->x, tgt->y, AUDIO_EVT_HIT, 0u, 0u, dmg_to_intensity(eff_dmg));
-                } else {
-                    spawn_armor_burst(w, tgt->x, tgt->y, 5, 2);
-                    push_audio_event_ex(w, tgt->x, tgt->y, AUDIO_EVT_HIT, 1u, armor_bounce ? 2u : 0u, dmg_to_intensity(eff_dmg));
-                }
+                apply_direct_unit_damage(w, m, q, best_e, i, eff_dmg, dx, dy, !is_indirect, armor_bounce, true);
             }
         }
 
@@ -2936,15 +3007,12 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     if (fall < 0.35f) fall = 0.35f;
                     near_e->suppression += sp_supp * cs * fall * unit_supp_taken_mult(near_e);
                     near_e->morale -= sp_mor * cs * fall;
+                    if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
+                    if (near_e->morale < 0.0f) near_e->morale = 0.0f;
                     if (sp_dmg > 0.0f) {
                         float sd = sp_dmg * r_bonus * cdmg * fall * armor_dmg_mult((unit_kind_t)near_e->kind, uk) * unit_damage_taken_mult(near_e);
                         if (!nv && near_e->psych_state == PSYCH_PINNED) sd *= (cdmg > 0.65f) ? 0.72f : 0.88f;
-                        near_e->hp -= sd;
-                    }
-                    if (near_e->suppression > 100.0f) near_e->suppression = 100.0f;
-                    if (near_e->morale < 0.0f) near_e->morale = 0.0f;
-                    if (near_e->hp <= 0.0f) {
-                        kill_unit(w, m, q, k, i, sdx, sdy);
+                        apply_direct_unit_damage(w, m, q, k, i, sd, sdx, sdy, !is_indirect, false, false);
                     }
                 }
             }
@@ -3426,6 +3494,9 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                          tile_cov_s <= 0.60f;
 
         // Psychology: unmanned air drones stay permanently STEADY and never route into ground A*
+        if (u->survival_saved && u->hp >= u->hp_max * 0.65f) {
+            u->survival_saved = false;
+        }
         injury_level_t inj = unit_injury_level(u);
         if (is_air) {
             u->morale = 100.0f;

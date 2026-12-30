@@ -4749,6 +4749,195 @@ static void test_ui_hit_test_bounds_and_disabled(void) {
     ASSERT_EQ_INT(strcmp(campaign_kind_label(UNIT_ARTILLERY), "ART"), 0);
     ASSERT_EQ_INT(strcmp(campaign_kind_label(UNIT_DRONE), "DRN"), 0);
 }
+
+static void test_damage_survival_cushion_falloff_and_deprioritization(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. One-shot survival cushion on lethal direct hit (> 25% HP -> clamped 15% HP + armor smoke), second shot kills
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int at = units_spawn(w, m, UNIT_AT, 0u, 8.5f, 10.5f);
+    int lt = units_spawn(w, m, UNIT_LIGHT_TANK, 1u, 11.5f, 10.5f);
+    ASSERT_TRUE(at >= 0 && lt >= 0);
+    w->units[at].xp = 800u; w->units[at].frags = 10u; w->units[at].rank = 3u;
+    w->units[lt].ammo = 0u;
+    w->units[lt].hp = 80.0f; /* 45.7% > 25% */
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[lt].active);
+    ASSERT_NEAR(w->units[lt].hp, w->units[lt].hp_max * 0.15f, 0.5);
+    ASSERT_TRUE(w->units[lt].survival_saved);
+    int smoke_n = 0;
+    for (int i = 0; i < w->particle_count; i++) {
+        if (w->particles[i].kind == PARTICLE_SMOKE) smoke_n++;
+    }
+    ASSERT_TRUE(smoke_n >= 6);
+
+    // Second direct shot finishes off already-saved target
+    w->units[at].fire_cd = 0.0f;
+    w->units[at].shots_fired = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[lt].active);
+
+    // 2. survival_saved resets once healed >= 65% HP
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int rs = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 10.5f);
+    ASSERT_TRUE(rs >= 0);
+    w->units[rs].survival_saved = true;
+    w->units[rs].hp = w->units[rs].hp_max * 0.70f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[rs].survival_saved);
+
+    // 3. Direct-fire HE splash (UNIT_HEAVY_TANK, !is_indirect) honors cushion on bystander at 40% HP
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int htk = units_spawn(w, m, UNIT_HEAVY_TANK, 0u, 8.5f, 10.5f);
+    int p0  = units_spawn(w, m, UNIT_SOLDIER,    1u, 14.5f, 10.5f);
+    int b0  = units_spawn(w, m, UNIT_SOLDIER,    1u, 15.2f, 10.5f);
+    ASSERT_TRUE(htk >= 0 && p0 >= 0 && b0 >= 0);
+    w->units[htk].xp = 800u; w->units[htk].frags = 10u; w->units[htk].rank = 3u;
+    w->units[p0].ammo = 0u;
+    w->units[b0].ammo = 0u;
+    w->units[b0].hp = 40.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[b0].active);
+    ASSERT_NEAR(w->units[b0].hp, w->units[b0].hp_max * 0.15f, 0.5);
+    ASSERT_TRUE(w->units[b0].survival_saved);
+
+    // 4. Indirect artillery (UNIT_HEAVY_ARTY) and debug wound BYPASS cushion
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int har = units_spawn(w, m, UNIT_HEAVY_ARTY, 0u,  4.5f, 10.5f);
+    int as0 = units_spawn(w, m, UNIT_SOLDIER,    1u, 14.5f, 10.5f);
+    ASSERT_TRUE(har >= 0 && as0 >= 0);
+    w->units[har].xp = 800u; w->units[har].frags = 10u; w->units[har].rank = 3u;
+    w->units[as0].ammo = 0u;
+    w->units[as0].hp = 40.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(!w->units[as0].active);
+
+    int dw = units_spawn(w, m, UNIT_SOLDIER, 0u, 20.5f, 20.5f);
+    ASSERT_TRUE(dw >= 0);
+    w->units[dw].selected = true;
+    units_debug_wound_selected(w, q, 500.0f);
+    ASSERT_TRUE(!w->units[dw].active);
+
+    // 5. Direct-fire long-range falloff (> 65% range) vs preserved short-range damage; sniper has no falloff
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int sc = units_spawn(w, m, UNIT_SOLDIER, 0u, 4.5f,  6.5f);
+    int tc = units_spawn(w, m, UNIT_SOLDIER, 1u, 7.0f,  6.5f); /* d=2.5 (45% range) */
+    int sf = units_spawn(w, m, UNIT_SOLDIER, 0u, 4.5f, 16.5f);
+    int tf = units_spawn(w, m, UNIT_SOLDIER, 1u, 9.8f, 16.5f); /* d=5.3 (96% range) */
+    int snc = units_spawn(w, m, UNIT_SNIPER, 0u, 4.5f,  2.5f);
+    int tnc = units_spawn(w, m, UNIT_SOLDIER, 1u, 7.5f,  2.5f); /* d=3.0 */
+    ASSERT_TRUE(sc >= 0 && tc >= 0 && sf >= 0 && tf >= 0 && snc >= 0 && tnc >= 0);
+    w->units[tc].ammo = 0u; w->units[tf].ammo = 0u; w->units[tnc].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    float loss_close = w->units[tc].hp_max - w->units[tc].hp;
+    float loss_far   = w->units[tf].hp_max - w->units[tf].hp;
+    float loss_sn_c  = w->units[tnc].hp_max - w->units[tnc].hp;
+    ASSERT_NEAR(loss_close, 14.0f, 0.05);
+    ASSERT_TRUE(loss_far <= loss_close * 0.85f && loss_far >= 10.5f);
+
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int snf = units_spawn(w, m, UNIT_SNIPER,  0u,  4.5f, 16.5f);
+    int tnf = units_spawn(w, m, UNIT_SOLDIER, 1u, 14.0f, 16.5f); /* d=9.5 */
+    ASSERT_TRUE(snf >= 0 && tnf >= 0);
+    w->units[tnf].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    float loss_sn_f = w->units[tnf].hp_max - w->units[tnf].hp;
+    ASSERT_NEAR(loss_sn_f, loss_sn_c, 0.05);
+
+    // 6. Strict two-tier target deprioritization (AT & Artillery prefer active threat over retreating unit)
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int at2 = units_spawn(w, m, UNIT_AT,      0u, 10.5f, 10.5f);
+    int rtk = units_spawn(w, m, UNIT_TANK,    1u, 14.5f, 10.5f); /* d=4, retreating */
+    int as1 = units_spawn(w, m, UNIT_SOLDIER, 1u, 16.5f, 10.5f); /* d=6, active */
+    ASSERT_TRUE(at2 >= 0 && rtk >= 0 && as1 >= 0);
+    w->units[rtk].retreating = true; w->units[rtk].ammo = 0u;
+    w->units[as1].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[as1].hp < w->units[as1].hp_max);
+    ASSERT_NEAR(w->units[rtk].hp, w->units[rtk].hp_max, 0.01);
+
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int art = units_spawn(w, m, UNIT_ARTILLERY, 0u,  4.5f, 10.5f);
+    int rsl = units_spawn(w, m, UNIT_SOLDIER,   1u, 10.5f, 10.5f); /* d=6, retreating */
+    int asl = units_spawn(w, m, UNIT_SOLDIER,   1u, 17.5f, 10.5f); /* d=13, active */
+    ASSERT_TRUE(art >= 0 && rsl >= 0 && asl >= 0);
+    w->units[rsl].retreating = true; w->units[rsl].ammo = 0u;
+    w->units[asl].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[asl].hp < w->units[asl].hp_max);
+    ASSERT_NEAR(w->units[rsl].hp, w->units[rsl].hp_max, 0.01);
+
+    // 7. Moving retreating target alone in range: engaged, takes 0.85x opening hit and fewer hits over 50 shots
+    int hits_normal = 0, hits_retreat = 0;
+    float open_dmg_retreat = 0.0f;
+    for (int trial = 0; trial < 2; trial++) {
+        map_init(m, 32, 32, TERRAIN_GRASS);
+        astar_ctx_init(astar);
+        path_queue_init(q);
+        units_init(w);
+        int sh = units_spawn(w, m, UNIT_SOLDIER, 0u,  8.5f, 16.5f);
+        int tg = units_spawn(w, m, UNIT_SOLDIER, 1u, 11.0f, 16.5f);
+        ASSERT_TRUE(sh >= 0 && tg >= 0);
+        w->units[sh].ammo = 200u; w->units[sh].ammo_max = 200u;
+        w->units[sh].xp = 200u; w->units[sh].frags = 2u; w->units[sh].rank = 1u;
+        w->units[tg].ammo = 0u;
+        w->units[tg].hp_max = 10000.0f; w->units[tg].hp = 10000.0f;
+        if (trial == 1) {
+            w->units[tg].retreating = true;
+            w->units[tg].vx = 1.5f;
+        }
+        // Opening shot check
+        float hp0 = w->units[tg].hp;
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        if (trial == 1) open_dmg_retreat = hp0 - w->units[tg].hp;
+
+        int hits = 0;
+        for (int s = 0; s < 50; s++) {
+            w->units[sh].fire_cd = 0.0f;
+            w->units[sh].recoil = 0.10f;
+            w->units[sh].xp = 200u; w->units[sh].rank = 1u;
+            w->units[tg].x = 11.0f; w->units[tg].y = 16.5f;
+            w->units[tg].morale = 100.0f; w->units[tg].suppression = 0.0f;
+            if (trial == 1) { w->units[tg].retreating = true; w->units[tg].vx = 1.5f; }
+            float before = w->units[tg].hp;
+            units_tick(w, m, astar, q, UNIT_FIXED_DT);
+            if (before - w->units[tg].hp > 5.0f) hits++;
+        }
+        if (trial == 0) hits_normal = hits;
+        else            hits_retreat = hits;
+    }
+    ASSERT_TRUE(open_dmg_retreat > 0.0f && open_dmg_retreat < 14.0f * 1.40f * 0.90f);
+    ASSERT_TRUE(hits_retreat < hits_normal);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -4900,6 +5089,7 @@ int main(void) {
     RUN_TEST(test_campaign_5_missions_victory_defeat_and_veteran_carryover);
     RUN_TEST(test_campaign_save_load_reserve_and_replay_protection);
     RUN_TEST(test_ui_hit_test_bounds_and_disabled);
+    RUN_TEST(test_damage_survival_cushion_falloff_and_deprioritization);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

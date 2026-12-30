@@ -40,7 +40,6 @@ This spec covers **Phase A (LAN discovery + direct `IP:port`)** while isolating 
 - **Public internet lobby/matchmaking server and NAT relay (Phase B):** explicitly deferred to follow-up project; Phase A preserves a clean framed connection interface (`net_conn_t`) for future relay plug-in.
 - **3–4 player FFA / 2v2 / 2-player Co-op vs AI:** out of scope for this first multiplayer milestone (starts strictly at 2 players 1v1 PvP).
 - **Mid-match hot-reconnect / spectator slots / replay recording:** out of scope; disconnect terminates the match cleanly to `SCREEN_MP_RESULT`.
-- **In-game text chat:** out of scope; lobby callsigns and ping are sufficient for Phase A.
 - **External networking libraries (ENet, SDL_net, libuv, OpenSSL):** forbidden; pure C11 POSIX sockets + Windows Winsock2 (`-lws2_32`, already linked).
 
 ### Anti-Goals (Failure Conditions Even If It Compiles)
@@ -98,6 +97,7 @@ Every TCP message uses a little-endian framed header (explicit manual LE encode/
 | `NET_MSG_MATCH_END` (12) | H → C | `winner_faction (u8)`, `reason (0=HQ_DESTROYED, 1=HOST_QUIT, 2=CLIENT_QUIT)`, `mission_time`, `kia[2]`. |
 | `NET_MSG_RETURN_LOBBY` (13) | H → C | After `HQ_DESTROYED`, Host returns both peers to `SCREEN_MP_LOBBY` over the existing TCP connection (resets `ready`, `prev_*` snapshot baselines, and `last_sent_map_gen` for instant rematch / map change / `SWAP SIDES`). |
 | `NET_MSG_BYE` (14) | H ↔ C | Clean graceful leave/shutdown notice (closes TCP connection). |
+| `NET_MSG_CHAT` (15) | H ↔ C | `[uint8_t sender_faction][uint8_t text_len][char text[<=79]]` — printable ASCII (`32..126`) chat message between Host and Client in both `SCREEN_MP_LOBBY` and live `SCREEN_PLAYING`. |
 
 ### 4.2. Snapshot Encoding, Wire-Level FOW Filtering & Client Interpolation
 
@@ -214,6 +214,10 @@ Every TCP message uses a little-endian framed header (explicit manual LE encode/
 +--------------------------------------------------------------+
 ```
 - Clicking `CALLSIGN` or `JOIN IP` focuses that field (indicated by bright green border + `_` cursor); `SAPP_EVENTTYPE_CHAR` appends printable ASCII (`32..126`), `BACKSPACE` deletes, `TAB` toggles field focus, `ENTER` triggers `JOIN DIRECT` when IP field is focused.
+- **Opponent Chat (`ENTER` to open, `ENTER` to send, `ESC` to cancel — User Amendment):**
+  - Works in both `SCREEN_MP_LOBBY` and live `SCREEN_PLAYING` (`GAME_MODE_MULTIPLAYER`).
+  - Pressing `ENTER` opens the chat input bar (`CHAT: <text>_`) and suppresses gameplay hotkeys while typing (`SAPP_EVENTTYPE_CHAR` appends ASCII `32..126`, max 79 chars; `BACKSPACE` deletes).
+  - Pressing `ENTER` again sends `NET_MSG_CHAT` (if non-empty), appends to the 6-line chat log (`[CALLSIGN]: msg`, auto-fading after `12 s` in live match, always visible while chat is open or in lobby), and closes the input bar. Pressing `ESC` cancels and closes chat without triggering pause/leave.
 - Status banner line displays exact connection state (`CONNECTING...`, `WAITING FOR OPPONENT...`, `CONNECTION REFUSED`, `VERSION MISMATCH`, `OPPONENT DISCONNECTED`).
 - **Post-Match Rematch Flow on `SCREEN_MP_RESULT` (Architect call):**
   - After normal `HQ_DESTROYED` victory/defeat, the TCP connection stays open: Host gets `[RETURN TO LOBBY]` (sends `NET_MSG_RETURN_LOBBY`, resets `ready` and snapshot baselines for instant rematch / map change / `SWAP SIDES`) and `[MAIN MENU]` (`NET_MSG_BYE` + disconnect); Client shows `WAITING FOR HOST TO RETURN TO LOBBY...` + `[LEAVE TO MENU]` (`NET_MSG_BYE`).

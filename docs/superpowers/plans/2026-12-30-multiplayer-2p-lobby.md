@@ -192,6 +192,7 @@ git commit -m "feat: add non-blocking POSIX/Winsock2 TCP framing, LAN discovery,
     - `void net_client_tick_visuals(net_session_t* n, map_t* m, unit_world_t* w, float real_dt);`
     - `bool net_host_send_match_end(net_session_t* n, uint8_t winner_faction, uint8_t reason, const campaign_t* c);`
     - `bool net_host_return_to_lobby(net_session_t* n);`
+    - `bool net_send_chat(net_session_t* n, uint8_t sender_faction, const char* text);`
 
 - [ ] **Step 1: Write the failing test**
 
@@ -208,6 +209,7 @@ Add `test_mp_loopback_lobby_snapshots_and_fow_honesty` to `tests/test_engine.c` 
   - Collapse Host's `HQ` -> assert Host sends `NET_MSG_MATCH_END` (`winner = 1`, `reason = HQ_DESTROYED`) and Client transitions to `NET_STATE_RESULT` with `winner == 1`.
   - Test rematch: call `net_host_return_to_lobby(net_h)` → poll both peers → assert both return to `NET_STATE_LOBBY` over the SAME TCP socket with `ready == false` and clean baselines; start match #2 on `OP.02` (`144×144`), verify Client receives clean `144×144` map & fresh units with zero ghosts from `OP.01`.
   - Send `net_disconnect` (`NET_MSG_BYE`) -> poll -> assert clean disconnect state and 0 ASan/UBSan leaks on `net_shutdown`.
+  - Also test bidirectional `NET_MSG_CHAT` (`net_send_chat` Client → Host and Host → Client, sanitizing non-ASCII control chars, verifying chat log delivery on both sides in lobby and in-match).
 
 - [ ] **Step 2: Run test to verify RED**
 
@@ -279,7 +281,7 @@ git commit -m "feat: add host command handler, 20Hz FOW-filtered delta snapshots
 
 - Allocate `net_session_t* net` cleanly in `init()` and free/shutdown in `cleanup()`.
 - Parameterize `local_faction` everywhere in `src/main.c` (`pick_friendly_unit`, `select_same_visible_kind`, `select_box`, `Ctrl+A`, `handle_lmb_click`, camera framing on `econ[lf].hq_bldg_id`, production/cancel/rally/airstrike/retreat/eject/move dispatch).
-- Add `SAPP_EVENTTYPE_CHAR` handling for `SCREEN_MP_MENU` focused text fields (`CALLSIGN` max 15 chars, `JOIN IP:PORT` max 47 chars, printable ASCII `32..126`, plus `BACKSPACE`, `TAB`, `ENTER`).
+- Add `SAPP_EVENTTYPE_CHAR` handling for `SCREEN_MP_MENU` focused text fields (`CALLSIGN` max 15 chars, `JOIN IP:PORT` max 47 chars, printable ASCII `32..126`, plus `BACKSPACE`, `TAB`, `ENTER`) AND for opponent chat (`ENTER` opens chat bar in `SCREEN_MP_LOBBY` & live `GAME_MODE_MULTIPLAYER`, suppresses gameplay hotkeys while typing, `ENTER` sends `NET_MSG_CHAT` and closes, `ESC` cancels without pausing/leaving).
 - In `frame()`:
   - In `SCREEN_MP_MENU`: `net_discovery_poll`.
   - In `SCREEN_MP_LOBBY`: Host calls `net_lobby_poll`; Client calls `net_client_step(net, &map, &world, &campaign, frame_sec)` (which handles both lobby updates and `NET_MSG_MAP_INIT` + `NET_MSG_MATCH_START` decoding directly into `map`/`world`/`campaign`); when `net->state == NET_STATE_IN_MATCH`, transition to `SCREEN_PLAYING` (`GAME_MODE_MULTIPLAYER`) framed on `local_faction`'s HQ.

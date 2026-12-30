@@ -1430,6 +1430,10 @@ static inline float elev_direct_range(float base_eff_range, int shooter_h, int t
     return (r < 1.5f) ? 1.5f : r;
 }
 
+static inline bool building_is_military_base(uint8_t kind) {
+    return kind == BLDG_HQ || kind == BLDG_BARRACKS || kind == BLDG_TANK_FACTORY;
+}
+
 void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int bldg_id) {
     if (!m || bldg_id < 0 || bldg_id >= m->building_count) return;
     building_t* b = &m->buildings[bldg_id];
@@ -1444,7 +1448,7 @@ void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar
         if (!unit_is_vehicle((unit_kind_t)u->kind) && !unit_is_air((unit_kind_t)u->kind)) has_inf = true;
     }
 
-    bool can_inf_enter = (b->kind != BLDG_HQ || b->faction == 0u) &&
+    bool can_inf_enter = (!building_is_military_base(b->kind) || b->faction == 0u) &&
                          ((b->occupant_count == 0u) || (b->occupant_faction == 0u && b->occupant_count < b->capacity));
     bool hostile_bldg = (b->occupant_count > 0u && b->occupant_faction != 0u) ||
                         (b->occupant_count == 0u && b->faction == 1u);
@@ -1873,7 +1877,7 @@ static void apply_building_hit(
     float bcy = (float)b->ty + (float)b->h * 0.5f;
 
     // Structural damage uses dmg_veh * weapon multiplier
-    float struct_mult = (b->kind == BLDG_BUNKER) ? 0.10f : ((b->kind == BLDG_HQ) ? 0.14f : 0.20f);
+    float struct_mult = (b->kind == BLDG_BUNKER) ? 0.10f : (building_is_military_base(b->kind) ? 0.14f : 0.20f);
     if (atk_kind == UNIT_LIGHT_TANK) struct_mult = 0.85f;
     else if (atk_kind == UNIT_TANK) struct_mult = 1.25f;
     else if (atk_kind == UNIT_HEAVY_TANK) struct_mult = 1.85f;
@@ -1908,7 +1912,9 @@ static void apply_building_hit(
         if (b->faction < 2u) {
             uint8_t opp_f = (b->faction == 0u) ? 1u : 0u;
             uint32_t bb = (b->kind == BLDG_HQ) ? 120u :
-                          ((b->kind == BLDG_FACTORY || b->kind == BLDG_WAREHOUSE || b->kind == BLDG_BUNKER) ? 60u : 40u);
+                          ((b->kind == BLDG_TANK_FACTORY) ? 95u :
+                          ((b->kind == BLDG_BARRACKS) ? 80u :
+                          ((b->kind == BLDG_FACTORY || b->kind == BLDG_WAREHOUSE || b->kind == BLDG_BUNKER) ? 60u : 40u)));
             w->bounty_earned[opp_f] += bb;
         }
         for (int oi = 0; oi < occ_n; oi++) {
@@ -2460,12 +2466,13 @@ static bool point_under_enemy_threat(
 static void unit_repair_aura_state(
     const unit_world_t* w, const map_t* m, const unit_t* u, int u_idx,
     const uint16_t* mobile_ids, int mobile_cnt,
-    float* out_fixed_rate, bool* out_at_fixed, bool* out_at_hq, bool* out_at_mobile,
-    bool* out_near_depot, bool* out_near_canteen)
+    float* out_fixed_rate, bool* out_at_fixed, bool* out_at_hq, bool* out_at_barracks,
+    bool* out_at_mobile, bool* out_near_depot, bool* out_near_canteen)
 {
     float rate = 0.0f;
     bool at_fixed = false;
     bool at_hq = false;
+    bool at_barracks = false;
     bool at_mobile = false;
     bool near_depot = false;
     bool near_canteen = false;
@@ -2496,6 +2503,18 @@ static void unit_repair_aura_state(
                     at_fixed = true;
                     at_hq = true;
                     if (20.0f > rate) rate = 20.0f;
+                }
+            } else if (bl->kind == BLDG_TANK_FACTORY && is_veh) {
+                if (dist2_point_to_bldg(u->x, u->y, bl) <= 3.5f * 3.5f) {
+                    at_fixed = true;
+                    at_hq = true;
+                    if (24.0f > rate) rate = 24.0f;
+                }
+            } else if (bl->kind == BLDG_BARRACKS && !is_veh) {
+                if (dist2_point_to_bldg(u->x, u->y, bl) <= 3.5f * 3.5f) {
+                    at_fixed = true;
+                    at_barracks = true;
+                    if (16.0f > rate) rate = 16.0f;
                 }
             } else if (bl->kind == BLDG_FACTORY && is_veh) {
                 if (dist2_point_to_bldg(u->x, u->y, bl) <= 3.5f * 3.5f) {
@@ -2536,6 +2555,7 @@ static void unit_repair_aura_state(
     if (out_fixed_rate)   *out_fixed_rate = rate;
     if (out_at_fixed)     *out_at_fixed = at_fixed;
     if (out_at_hq)        *out_at_hq = at_hq;
+    if (out_at_barracks)  *out_at_barracks = at_barracks;
     if (out_at_mobile)    *out_at_mobile = at_mobile;
     if (out_near_depot)   *out_near_depot = near_depot;
     if (out_near_canteen) *out_near_canteen = near_canteen;
@@ -2572,13 +2592,13 @@ static bool find_nearest_repair_ex(
         }
     }
 
-    // 2. Fixed rear buildings: HQ (both), Factory (vehicles), Canteen (infantry)
+    // 2. Fixed rear buildings: HQ (both), Tank Factory / Factory (vehicles), Barracks / Canteen (infantry)
     for (int b = 0; b < m->building_count; b++) {
         const building_t* bl = &m->buildings[b];
         if (!is_friendly_facility_active(bl, uf)) continue;
         bool ok = (bl->kind == BLDG_HQ) ||
-                  (bl->kind == BLDG_FACTORY && is_veh) ||
-                  (bl->kind == BLDG_CANTEEN && !is_veh);
+                  ((bl->kind == BLDG_FACTORY || bl->kind == BLDG_TANK_FACTORY) && is_veh) ||
+                  ((bl->kind == BLDG_CANTEEN || bl->kind == BLDG_BARRACKS) && !is_veh);
         if (!ok) continue;
         if (skip_tx >= 0 &&
             skip_tx >= (int)bl->tx - 1 && skip_tx <= (int)bl->tx + (int)bl->w &&
@@ -2656,7 +2676,7 @@ int units_order_retreat_to_repair(unit_world_t* w, map_t* m, astar_ctx_t* astar,
 
         if (u->garrison_bldg >= 0) {
             const building_t* gb = (u->garrison_bldg < m->building_count) ? &m->buildings[u->garrison_bldg] : NULL;
-            if (!gb || gb->kind != BLDG_HQ || !is_friendly_facility_active(gb, 0u)) {
+            if (!gb || (gb->kind != BLDG_HQ && gb->kind != BLDG_BARRACKS) || !is_friendly_facility_active(gb, 0u)) {
                 eject_unit_from_garrison(w, m, i);
             }
         }
@@ -2670,7 +2690,7 @@ int units_order_retreat_to_repair(unit_world_t* w, map_t* m, astar_ctx_t* astar,
         u->target_id = -1;
 
         bool at_fixed = false, at_hq = false, at_mobile = false;
-        unit_repair_aura_state(w, m, u, i, NULL, -1, NULL, &at_fixed, &at_hq, &at_mobile, NULL, NULL);
+        unit_repair_aura_state(w, m, u, i, NULL, -1, NULL, &at_fixed, &at_hq, NULL, &at_mobile, NULL, NULL);
         bool already_there = has_fixed ? at_fixed : (at_fixed || at_mobile);
         if (!already_there) {
             unit_begin_retreat_path(u, q, i, rtx, rty, unit_is_vehicle((unit_kind_t)u->kind));
@@ -2857,9 +2877,9 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             if (bl->kind == BLDG_HQ) {
                 if (!has_fixed_veh[f] && find_bldg_approach_for_unit(m, bl, (float)bl->tx, (float)bl->ty, true, &ax_d, &ay_d)) has_fixed_veh[f] = true;
                 if (!has_fixed_inf[f] && find_bldg_approach_for_unit(m, bl, (float)bl->tx, (float)bl->ty, false, &ax_d, &ay_d)) has_fixed_inf[f] = true;
-            } else if (bl->kind == BLDG_FACTORY) {
+            } else if (bl->kind == BLDG_FACTORY || bl->kind == BLDG_TANK_FACTORY) {
                 if (!has_fixed_veh[f] && find_bldg_approach_for_unit(m, bl, (float)bl->tx, (float)bl->ty, true, &ax_d, &ay_d)) has_fixed_veh[f] = true;
-            } else if (bl->kind == BLDG_CANTEEN) {
+            } else if (bl->kind == BLDG_CANTEEN || bl->kind == BLDG_BARRACKS) {
                 if (!has_fixed_inf[f] && find_bldg_approach_for_unit(m, bl, (float)bl->tx, (float)bl->ty, false, &ax_d, &ay_d)) has_fixed_inf[f] = true;
             }
         }
@@ -2877,7 +2897,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             unit_repair_aura_state(w, m, u, i,
                                    is_v4 ? supply_trucks : medics[uf4],
                                    is_v4 ? supply_truck_count : medic_cnt[uf4],
-                                   NULL, &at_fix, &at_hq, &at_mob, NULL, NULL);
+                                   NULL, &at_fix, &at_hq, NULL, &at_mob, NULL, NULL);
             if (!(u->state == UNIT_STATE_IDLE && (at_fix || at_mob))) continue;
         }
         if (u->ammo == 0u || u->fire_cd > 0.0f) continue;
@@ -3007,7 +3027,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 const building_t* bl = &m->buildings[b];
                 if (!bl->active) continue;
                 if (bl->faction == u->faction || bl->faction == (uint8_t)DEPOT_FACTION_NEUTRAL) continue;
-                if (!can_demolish_any && bl->kind != BLDG_HQ) continue;
+                if (!can_demolish_any && !building_is_military_base(bl->kind)) continue;
                 if (w->fog_enabled && units_bldg_fog(w, uf_c, bl) != FOG_VISIBLE) continue;
                 float bcx = (float)bl->tx + (float)bl->w * 0.5f;
                 float bcy = (float)bl->ty + (float)bl->h * 0.5f;
@@ -3215,12 +3235,14 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                     if ((pk >= PROP_BIRCH && pk <= PROP_WALL) ||
                         pk == PROP_BUSH || pk == PROP_SANDBAGS || pk == PROP_REEDS || pk == PROP_POLE ||
                         pk == PROP_LOG || pk == PROP_TALL_GRASS || pk == PROP_HAYSTACK ||
-                        pk == PROP_STONE_WALL || pk == PROP_BRIDGE_POST) {
+                        pk == PROP_STONE_WALL || pk == PROP_BRIDGE_POST ||
+                        pk == PROP_STREETLAMP || pk == PROP_BARRICADE || pk == PROP_KIOSK || pk == PROP_FOUNTAIN) {
                         if (map_damage_prop(m, itx, ity, stray_heavy ? 50 : 20)) {
                             spawn_debris_burst(w, imp_x, imp_y, 5,
                                                pk <= PROP_FENCE || pk == PROP_BUSH || pk == PROP_REEDS ||
                                                pk == PROP_POLE || pk == PROP_LOG || pk == PROP_TALL_GRASS ||
-                                               pk == PROP_HAYSTACK || pk == PROP_BRIDGE_POST);
+                                               pk == PROP_HAYSTACK || pk == PROP_BRIDGE_POST ||
+                                               pk == PROP_BARRICADE || pk == PROP_KIOSK);
                             push_audio_event(w, imp_x, imp_y, AUDIO_EVT_IMPACT, 1u, 0u);
                         }
                     } else {
@@ -3429,19 +3451,20 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             if (u->retreat_repath_cd < 0.0f) u->retreat_repath_cd = 0.0f;
         }
 
-        // Friendly / neutral depot proximity (radius 3.0) + unified rear repair facilities (HQ/Factory/Canteen)
+        // Friendly / neutral depot proximity (radius 3.0) + unified rear repair facilities (HQ/Tank Factory/Factory/Barracks/Canteen)
         uint8_t uf5 = (u->faction < 2u) ? u->faction : 0u;
         float fixed_repair_rate = 0.0f;
         bool at_fixed_repair = false;
         bool near_friendly_hq = false;
+        bool near_barracks = false;
         bool at_mobile_repair = false;
         bool near_friendly_depot = false;
         bool near_canteen = false;
         unit_repair_aura_state(w, m, u, i,
                                is_veh ? supply_trucks : medics[uf5],
                                is_veh ? supply_truck_count : medic_cnt[uf5],
-                               &fixed_repair_rate, &at_fixed_repair, &near_friendly_hq, &at_mobile_repair,
-                               &near_friendly_depot, &near_canteen);
+                               &fixed_repair_rate, &at_fixed_repair, &near_friendly_hq, &near_barracks,
+                               &at_mobile_repair, &near_friendly_depot, &near_canteen);
 
         if (near_friendly_depot || near_friendly_hq) {
             u->supply += 25.0f * dt;
@@ -3466,6 +3489,21 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                             ? u->cargo_ammo_max : (uint16_t)(u->cargo_ammo + add);
                     }
                 }
+            }
+        } else if (near_barracks) {
+            u->supply += 18.0f * dt;
+            if (u->supply > u->supply_max) u->supply = u->supply_max;
+            if (u->ammo < u->ammo_max) {
+                u->ammo_accum += 10.0f * dt;
+                if (u->ammo_accum >= 1.0f) {
+                    uint16_t add = (uint16_t)u->ammo_accum;
+                    u->ammo_accum -= (float)add;
+                    u->ammo = (u->ammo + add > u->ammo_max) ? u->ammo_max : (uint16_t)(u->ammo + add);
+                }
+            }
+            if (uk == UNIT_MEDIC) {
+                u->cargo_supply += 35.0f * dt;
+                if (u->cargo_supply > u->cargo_supply_max) u->cargo_supply = u->cargo_supply_max;
             }
         }
 
@@ -3872,7 +3910,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             if (ally_bonus > 3.0f) ally_bonus = 3.0f;
             float morale_rate = 1.2f + 0.4f * (float)u->rank;
             if (in_cover) morale_rate += 0.9f;
-            if (near_friendly_depot || near_friendly_hq) morale_rate += 6.0f;
+            if (near_friendly_depot || near_friendly_hq || near_barracks) morale_rate += 6.0f;
             if (near_canteen) morale_rate += 8.0f;
             if (being_healed) morale_rate += 1.5f;
             if (u->supply > 0.0f) {
@@ -4001,7 +4039,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 if (find_nearest_repair_ex(w, m, u, i, false, -1, -1, &rtx, &rty)) {
                     if (u->garrison_bldg >= 0) {
                         const building_t* gb = (u->garrison_bldg < m->building_count) ? &m->buildings[u->garrison_bldg] : NULL;
-                        if (!gb || gb->kind != BLDG_HQ || !is_friendly_facility_active(gb, uf)) {
+                        if (!gb || (gb->kind != BLDG_HQ && gb->kind != BLDG_BARRACKS) || !is_friendly_facility_active(gb, uf)) {
                             eject_unit_from_garrison(w, m, i);
                         }
                     }
@@ -4062,7 +4100,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 } else {
                     if (u->garrison_bldg >= 0) {
                         const building_t* gb = (u->garrison_bldg < m->building_count) ? &m->buildings[u->garrison_bldg] : NULL;
-                        if (!gb || gb->kind != BLDG_HQ || !is_friendly_facility_active(gb, uf)) {
+                        if (!gb || (gb->kind != BLDG_HQ && gb->kind != BLDG_BARRACKS) || !is_friendly_facility_active(gb, uf)) {
                             eject_unit_from_garrison(w, m, i);
                         }
                     }
@@ -4438,14 +4476,16 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 if ((pk >= PROP_BIRCH && pk <= PROP_WALL) ||
                     pk == PROP_BUSH || pk == PROP_SANDBAGS || pk == PROP_REEDS || pk == PROP_POLE ||
                     pk == PROP_LOG || pk == PROP_TALL_GRASS || pk == PROP_HAYSTACK ||
-                    pk == PROP_STONE_WALL || pk == PROP_BRIDGE_POST) {
+                    pk == PROP_STONE_WALL || pk == PROP_BRIDGE_POST ||
+                    pk == PROP_STREETLAMP || pk == PROP_BARRICADE || pk == PROP_KIOSK) {
                     int crush = (int)ceilf(moved * 180.0f);
                     if (crush < 4) crush = 4;
                     if (map_damage_prop(m, ntx, nty, crush)) {
                         spawn_debris_burst(w, (float)ntx + 0.5f, (float)nty + 0.5f, 7,
                                            pk <= PROP_FENCE || pk == PROP_BUSH || pk == PROP_REEDS ||
                                            pk == PROP_POLE || pk == PROP_LOG || pk == PROP_TALL_GRASS ||
-                                           pk == PROP_HAYSTACK || pk == PROP_BRIDGE_POST);
+                                           pk == PROP_HAYSTACK || pk == PROP_BRIDGE_POST ||
+                                           pk == PROP_BARRICADE || pk == PROP_KIOSK);
                     }
                 }
             }

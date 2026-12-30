@@ -5469,6 +5469,171 @@ static void test_fix_retreat_review_findings(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_barracks_tank_factory_buildings_props_and_repair(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. MAP_MAX_BUILDINGS == 120 and placing 100 buildings yields valid int8_t bldg_at indices
+    ASSERT_EQ_INT(MAP_MAX_BUILDINGS, 120);
+    map_init(m, 48, 48, TERRAIN_GRASS);
+    int placed = 0;
+    for (int gy = 2; gy < 42 && placed < 100; gy += 4) {
+        for (int gx = 2; gx < 42 && placed < 100; gx += 4) {
+            int bid = map_add_building(m, gx, gy, BLDG_HOUSE, 0u, (uint8_t)(placed & 3));
+            ASSERT_TRUE(bid >= 0 && bid < MAP_MAX_BUILDINGS);
+            ASSERT_EQ_INT((int)m->bldg_at[gy * m->w + gx], bid);
+            placed++;
+        }
+    }
+    ASSERT_EQ_INT(placed, 100);
+
+    // 2. map_place_facility: BLDG_BARRACKS (550 HP, 2x2, cap 8) & BLDG_TANK_FACTORY (750 HP, 2x2, cap 6)
+    map_init(m, 48, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_set_terrain(m, 2, 2, TERRAIN_WATER);
+    map_add_depot(m, 40, 2, 0u);
+    ASSERT_EQ_INT(map_place_facility(m, 2, 2, BLDG_BARRACKS, 0u, 0.0f), -1);
+    ASSERT_EQ_INT(map_place_facility(m, 39, 2, BLDG_TANK_FACTORY, 0u, 0.0f), -1);
+
+    int brk  = map_place_facility(m,  6,  6, BLDG_BARRACKS,     0u, 0.0f);
+    int tfac = map_place_facility(m, 20,  6, BLDG_TANK_FACTORY, 0u, 0.0f);
+    int hq   = map_place_hq(m,       20, 10, 0u, 900.0f); /* overlaps tfac aura to test 24 > 20 non-stacking */
+    int sbrk = map_place_facility(m,  6, 20, BLDG_BARRACKS,     0u, 0.0f); /* will be SHELL */
+    ASSERT_TRUE(brk >= 0 && tfac >= 0 && hq >= 0 && sbrk >= 0);
+    ASSERT_EQ_INT(m->buildings[brk].w, 2);
+    ASSERT_EQ_INT(m->buildings[brk].h, 2);
+    ASSERT_NEAR(m->buildings[brk].hp_max, 550.0f, 0.01);
+    ASSERT_EQ_INT(m->buildings[brk].capacity, 8);
+    ASSERT_NEAR(m->buildings[tfac].hp_max, 750.0f, 0.01);
+    ASSERT_EQ_INT(m->buildings[tfac].capacity, 6);
+    m->buildings[sbrk].hp = 100.0f; /* SHELL stage 2 */
+    ASSERT_EQ_INT(building_damage_stage(&m->buildings[sbrk]), 2);
+
+    // 3. Repair & resupply auras: Barracks 16 HP/s inf only, Tank Factory 24 HP/s veh only (non-stacking over HQ 20)
+    int b_inf = units_spawn(w, m, UNIT_SOLDIER, 0u,  9.0f,  7.0f);
+    int b_tk  = units_spawn(w, m, UNIT_TANK,    0u,  9.0f,  8.5f);
+    int t_tk  = units_spawn(w, m, UNIT_TANK,    0u, 22.5f,  8.5f); /* inside BOTH tfac (24) & hq (20) */
+    int t_inf = units_spawn(w, m, UNIT_SOLDIER, 0u, 23.0f,  6.5f); /* only inside tfac (no hq: dist to (20..22,10..12) > 3.5) */
+    int s_inf = units_spawn(w, m, UNIT_SOLDIER, 0u,  9.0f, 21.0f); /* SHELL barracks */
+    ASSERT_TRUE(b_inf >= 0 && b_tk >= 0 && t_tk >= 0 && t_inf >= 0 && s_inf >= 0);
+    w->units[b_inf].hp = 40.0f;  w->units[b_inf].ammo = 1u;  w->units[b_inf].supply = 20.0f;
+    w->units[b_tk].hp  = 150.0f; w->units[b_tk].retreat_override_cd = 10.0f;
+    w->units[t_tk].hp  = 120.0f; w->units[t_tk].ammo = 1u;   w->units[t_tk].supply = 20.0f;
+    w->units[t_inf].hp = 50.0f;  w->units[t_inf].retreat_override_cd = 10.0f;
+    w->units[s_inf].hp = 50.0f;  w->units[s_inf].retreat_override_cd = 10.0f;
+    for (int t = 0; t < 120; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT); /* 2.0 s */
+    ASSERT_TRUE(w->units[b_inf].hp >= 70.0f && w->units[b_inf].hp <= 74.0f);   /* ~16 HP/s (+32) */
+    ASSERT_TRUE(w->units[b_inf].ammo > 5u && w->units[b_inf].supply > 45.0f);
+    ASSERT_NEAR(w->units[b_tk].hp, 150.0f, 0.05);                               /* Barracks: inf only */
+    ASSERT_TRUE(w->units[t_tk].hp >= 166.0f && w->units[t_tk].hp <= 170.0f);   /* ~24 HP/s (+48, NOT 44 stacked) */
+    ASSERT_TRUE(w->units[t_tk].ammo > 5u && w->units[t_tk].supply > 50.0f);
+    ASSERT_NEAR(w->units[t_inf].hp, 50.0f, 0.05);                               /* Tank Factory: veh only */
+    ASSERT_NEAR(w->units[s_inf].hp, 50.0f, 0.05);                               /* SHELL Barracks: disabled */
+
+    // 4. units_find_nearest_repair routes infantry to Barracks and tanks to Tank Factory
+    int rx = -1, ry = -1;
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int fbrk  = map_place_facility(m,  4, 15, BLDG_BARRACKS,     0u, 0.0f);
+    int ftfac = map_place_facility(m, 24, 15, BLDG_TANK_FACTORY, 0u, 0.0f);
+    int ri = units_spawn(w, m, UNIT_SOLDIER, 0u, 14.5f, 15.5f);
+    int rt = units_spawn(w, m, UNIT_TANK,    0u, 14.5f, 17.5f);
+    ASSERT_TRUE(fbrk >= 0 && ftfac >= 0 && ri >= 0 && rt >= 0);
+    ASSERT_TRUE(units_find_nearest_repair(w, m, &w->units[ri], &rx, &ry));
+    ASSERT_TRUE(rx <= 7);  /* routed to Barracks at x=4 */
+    ASSERT_TRUE(units_find_nearest_repair(w, m, &w->units[rt], &rx, &ry));
+    ASSERT_TRUE(rx >= 22); /* routed to Tank Factory at x=24 */
+
+    // 5. Enemy RMB on empty enemy Barracks/Tank Factory ALWAYS attacks (never garrisons), friendly allows garrison;
+    //    standing infantry auto-targets visible enemy Barracks & Tank Factory
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int ebrk  = map_place_facility(m, 14, 10, BLDG_BARRACKS,     1u, 0.0f);
+    int etfac = map_place_facility(m, 14, 20, BLDG_TANK_FACTORY, 1u, 0.0f);
+    int pbrk  = map_place_facility(m,  4, 10, BLDG_BARRACKS,     0u, 0.0f);
+    int s1 = units_spawn(w, m, UNIT_SOLDIER, 0u, 10.5f, 10.5f);
+    ASSERT_TRUE(ebrk >= 0 && etfac >= 0 && pbrk >= 0 && s1 >= 0);
+    w->units[s1].selected = true;
+    units_order_building_interact(w, m, astar, q, ebrk);
+    ASSERT_EQ_INT(w->units[s1].target_bldg, ebrk);
+    ASSERT_EQ_INT(w->units[s1].enter_bldg, -1);
+    units_order_building_interact(w, m, astar, q, etfac);
+    ASSERT_EQ_INT(w->units[s1].target_bldg, etfac);
+    ASSERT_EQ_INT(w->units[s1].enter_bldg, -1);
+    units_order_building_interact(w, m, astar, q, pbrk);
+    ASSERT_EQ_INT(w->units[s1].enter_bldg, pbrk);
+    ASSERT_EQ_INT(w->units[s1].target_bldg, -1);
+
+    // Clear explicit target_bldg -> standing soldier auto-targets visible enemy Barracks
+    w->units[s1].enter_bldg = -1;
+    w->units[s1].target_bldg = -1;
+    w->units[s1].state = UNIT_STATE_IDLE;
+    w->units[s1].wp_count = 0;
+    float ebrk_hp0 = m->buildings[ebrk].hp;
+    for (int t = 0; t < 20; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(m->buildings[ebrk].hp < ebrk_hp0);
+
+    // 6. Urban street props cover, non-terrain-mutating destruction, and armored vehicle crushing
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    for (int x = 6; x <= 20; x++) map_set_terrain(m, x, 10, TERRAIN_ROAD);
+    m->prop_kind[10 * m->w + 10] = (uint8_t)PROP_BARRICADE;  m->prop_hp[10 * m->w + 10] = 65u;
+    m->prop_kind[10 * m->w + 12] = (uint8_t)PROP_KIOSK;      m->prop_hp[10 * m->w + 12] = 55u;
+    m->prop_kind[10 * m->w + 14] = (uint8_t)PROP_STREETLAMP; m->prop_hp[10 * m->w + 14] = 20u;
+    m->prop_kind[10 * m->w + 16] = (uint8_t)PROP_FOUNTAIN;   m->prop_hp[10 * m->w + 16] = 90u;
+    ASSERT_NEAR(map_tile_cover_dmg(m, 10, 10, false, false), 0.45f, 0.01);
+    ASSERT_NEAR(map_tile_cover_dmg(m, 12, 10, false, false), 0.58f, 0.01);
+    ASSERT_NEAR(map_tile_cover_dmg(m, 14, 10, false, false), 0.95f, 0.01);
+    ASSERT_NEAR(map_tile_cover_dmg(m, 16, 10, false, false), 0.56f, 0.01);
+
+    ASSERT_TRUE(map_damage_prop(m, 10, 10, 999));
+    ASSERT_EQ_INT(map_get_terrain(m, 10, 10), TERRAIN_ROAD); /* NEVER turns road into rubble */
+    ASSERT_EQ_INT(m->prop_kind[10 * m->w + 10], PROP_SCRAP);
+    ASSERT_TRUE(m->scrap[10 * m->w + 10] >= 25u);
+
+    ASSERT_TRUE(map_damage_prop(m, 12, 10, 999));
+    ASSERT_EQ_INT(m->prop_kind[10 * m->w + 12], PROP_SCRAP);
+    ASSERT_TRUE(m->scrap[10 * m->w + 12] >= 15u);
+
+    ASSERT_TRUE(map_damage_prop(m, 14, 10, 999));
+    ASSERT_EQ_INT(m->prop_kind[10 * m->w + 14], PROP_NONE);
+    ASSERT_TRUE(map_damage_prop(m, 16, 10, 999));
+    ASSERT_EQ_INT(m->prop_kind[10 * m->w + 16], PROP_NONE);
+
+    // Armored tank crushes BARRICADE, STREETLAMP & KIOSK while preserving TERRAIN_ROAD; FOUNTAIN resists crushing
+    for (int x = 6; x <= 20; x++) {
+        map_set_terrain(m, x, 14, TERRAIN_ROAD);
+        m->prop_kind[14 * m->w + x] = (uint8_t)PROP_NONE;
+        m->scrap[14 * m->w + x] = 0u;
+    }
+    m->prop_kind[14 * m->w + 10] = (uint8_t)PROP_BARRICADE;  m->prop_hp[14 * m->w + 10] = 65u;
+    m->prop_kind[14 * m->w + 12] = (uint8_t)PROP_STREETLAMP; m->prop_hp[14 * m->w + 12] = 20u;
+    m->prop_kind[14 * m->w + 14] = (uint8_t)PROP_KIOSK;      m->prop_hp[14 * m->w + 14] = 55u;
+    m->prop_kind[14 * m->w + 16] = (uint8_t)PROP_FOUNTAIN;   m->prop_hp[14 * m->w + 16] = 90u;
+    int cr_tk = units_spawn(w, m, UNIT_TANK, 0u, 8.5f, 14.5f);
+    ASSERT_TRUE(cr_tk >= 0);
+    w->units[cr_tk].selected = true;
+    units_order_move(w, m, astar, q, 19, 14);
+    for (int t = 0; t < 360; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(map_get_terrain(m, 10, 14), TERRAIN_ROAD);
+    ASSERT_EQ_INT(m->prop_kind[14 * m->w + 10], PROP_SCRAP);
+    ASSERT_EQ_INT(m->prop_kind[14 * m->w + 12], PROP_NONE);
+    ASSERT_EQ_INT(m->prop_kind[14 * m->w + 14], PROP_SCRAP);
+    ASSERT_EQ_INT(m->prop_kind[14 * m->w + 16], PROP_FOUNTAIN); /* stone fountain resists vehicle crush */
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -5624,6 +5789,7 @@ int main(void) {
     RUN_TEST(test_repair_facilities_auto_retreat_and_manual_override);
     RUN_TEST(test_retreat_unreachable_fallback_and_frontline_safety);
     RUN_TEST(test_fix_retreat_review_findings);
+    RUN_TEST(test_barracks_tank_factory_buildings_props_and_repair);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

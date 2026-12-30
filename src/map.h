@@ -10,7 +10,7 @@
 #define MAP_MAX_H 256
 #define MAP_MAX_CELLS (MAP_MAX_W * MAP_MAX_H)
 #define MAP_MAX_DEPOTS 16
-#define MAP_MAX_BUILDINGS 64
+#define MAP_MAX_BUILDINGS 120
 #define MAP_MAX_HEIGHT 8u
 #define MAP_MAX_VERTS ((MAP_MAX_W + 1) * (MAP_MAX_H + 1))
 #define DEPOT_FACTION_NEUTRAL 255u
@@ -51,7 +51,11 @@ typedef enum {
     PROP_TALL_GRASS = 18,
     PROP_HAYSTACK = 19,
     PROP_STONE_WALL = 20,
-    PROP_BRIDGE_POST = 21
+    PROP_BRIDGE_POST = 21,
+    PROP_STREETLAMP = 22,
+    PROP_BARRICADE = 23,
+    PROP_KIOSK = 24,
+    PROP_FOUNTAIN = 25
 } map_prop_t;
 
 typedef enum {
@@ -64,7 +68,9 @@ typedef enum {
     BLDG_FACTORY = 6,
     BLDG_BARN = 7,
     BLDG_CORNER_BLOCK = 8,
-    BLDG_HQ = 9
+    BLDG_HQ = 9,
+    BLDG_BARRACKS = 10,
+    BLDG_TANK_FACTORY = 11
 } building_kind_t;
 
 typedef struct {
@@ -130,6 +136,7 @@ void map_add_scrap(map_t* m, int tx, int ty, int amount);
 void map_create_crater(map_t* m, int tx, int ty);
 
 int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t faction, uint8_t variant);
+int map_place_facility(map_t* m, int tx, int ty, building_kind_t kind, uint8_t faction, float hp);
 int map_place_hq(map_t* m, int tx, int ty, uint8_t faction, float hp);
 int building_damage_stage(const building_t* b);
 float building_cover_dmg(building_kind_t kind);

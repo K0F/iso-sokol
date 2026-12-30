@@ -179,7 +179,8 @@ bool map_damage_prop(map_t* m, int tx, int ty, int dmg) {
     bool destructible = (p >= PROP_BIRCH && p <= PROP_WALL) ||
                         p == PROP_BUSH || p == PROP_SANDBAGS || p == PROP_POLE || p == PROP_REEDS ||
                         p == PROP_LOG || p == PROP_TALL_GRASS || p == PROP_HAYSTACK ||
-                        p == PROP_STONE_WALL || p == PROP_BRIDGE_POST;
+                        p == PROP_STONE_WALL || p == PROP_BRIDGE_POST ||
+                        p == PROP_STREETLAMP || p == PROP_BARRICADE || p == PROP_KIOSK || p == PROP_FOUNTAIN;
     if (!destructible) return false;
     if (dmg >= (int)m->prop_hp[idx]) {
         m->prop_hp[idx] = 0u;
@@ -187,6 +188,9 @@ bool map_damage_prop(map_t* m, int tx, int ty, int dmg) {
             m->prop_kind[idx] = (uint8_t)PROP_STUMP;
         } else if (p == PROP_FENCE || p == PROP_WALL || p == PROP_STONE_WALL) {
             m->prop_kind[idx] = (uint8_t)PROP_RUINED_WALL;
+        } else if (p == PROP_BARRICADE || p == PROP_KIOSK) {
+            m->prop_kind[idx] = (uint8_t)PROP_NONE;
+            map_add_scrap(m, tx, ty, (p == PROP_BARRICADE) ? 25 : 15);
         } else {
             m->prop_kind[idx] = (uint8_t)PROP_NONE;
         }
@@ -327,6 +331,8 @@ float building_cover_dmg(building_kind_t kind) {
         case BLDG_BARN:         return 0.34f;
         case BLDG_CORNER_BLOCK: return 0.25f;
         case BLDG_HQ:           return 0.20f;
+        case BLDG_BARRACKS:     return 0.24f;
+        case BLDG_TANK_FACTORY: return 0.22f;
     }
     return 0.30f;
 }
@@ -343,14 +349,17 @@ float building_cover_supp(building_kind_t kind) {
         case BLDG_BARN:         return 0.38f;
         case BLDG_CORNER_BLOCK: return 0.30f;
         case BLDG_HQ:           return 0.25f;
+        case BLDG_BARRACKS:     return 0.28f;
+        case BLDG_TANK_FACTORY: return 0.26f;
     }
     return 0.35f;
 }
 
 int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t faction, uint8_t variant) {
     if (!m || m->building_count >= MAP_MAX_BUILDINGS) return -1;
-    uint8_t bw = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY || kind == BLDG_HQ) ? 2u : 1u;
-    uint8_t bh = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY || kind == BLDG_HQ) ? 2u : 1u;
+    uint8_t bw = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY || kind == BLDG_HQ ||
+                  kind == BLDG_BARRACKS || kind == BLDG_TANK_FACTORY) ? 2u : 1u;
+    uint8_t bh = bw;
 
     for (int dy = 0; dy < (int)bh; dy++) {
         for (int dx = 0; dx < (int)bw; dx++) {
@@ -376,6 +385,8 @@ int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t fac
         case BLDG_BARN:         hp = 160.0f; cap = 5u; break;
         case BLDG_CORNER_BLOCK: hp = 240.0f; cap = 6u; break;
         case BLDG_HQ:           hp = 900.0f; cap = 6u; break;
+        case BLDG_BARRACKS:     hp = 550.0f; cap = 8u; break;
+        case BLDG_TANK_FACTORY: hp = 750.0f; cap = 6u; break;
     }
 
     int id = m->building_count++;
@@ -418,10 +429,13 @@ int map_add_building(map_t* m, int tx, int ty, building_kind_t kind, uint8_t fac
     return id;
 }
 
-int map_place_hq(map_t* m, int tx, int ty, uint8_t faction, float hp) {
+int map_place_facility(map_t* m, int tx, int ty, building_kind_t kind, uint8_t faction, float hp) {
     if (!m || m->building_count >= MAP_MAX_BUILDINGS) return -1;
-    for (int dy = 0; dy < 2; dy++) {
-        for (int dx = 0; dx < 2; dx++) {
+    int bw = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY || kind == BLDG_HQ ||
+              kind == BLDG_BARRACKS || kind == BLDG_TANK_FACTORY) ? 2 : 1;
+    int bh = bw;
+    for (int dy = 0; dy < bh; dy++) {
+        for (int dx = 0; dx < bw; dx++) {
             int nx = tx + dx, ny = ty + dy;
             if (!map_in_bounds(m, nx, ny)) return -1;
             int idx = ny * m->w + nx;
@@ -430,20 +444,24 @@ int map_place_hq(map_t* m, int tx, int ty, uint8_t faction, float hp) {
             if (t == TERRAIN_WATER || t == TERRAIN_DEPOT) return -1;
         }
     }
-    for (int dy = 0; dy < 2; dy++) {
-        for (int dx = 0; dx < 2; dx++) {
+    for (int dy = 0; dy < bh; dy++) {
+        for (int dx = 0; dx < bw; dx++) {
             int idx = (ty + dy) * m->w + (tx + dx);
             m->terrain[idx] = (uint8_t)TERRAIN_ROAD;
             m->prop_kind[idx] = (uint8_t)PROP_NONE;
             m->prop_hp[idx] = 0u;
         }
     }
-    int bid = map_add_building(m, tx, ty, BLDG_HQ, faction, 0u);
+    int bid = map_add_building(m, tx, ty, kind, faction, 0u);
     if (bid >= 0 && hp > 0.0f) {
         m->buildings[bid].hp = hp;
         m->buildings[bid].hp_max = hp;
     }
     return bid;
+}
+
+int map_place_hq(map_t* m, int tx, int ty, uint8_t faction, float hp) {
+    return map_place_facility(m, tx, ty, BLDG_HQ, faction, hp);
 }
 
 bool map_damage_building(map_t* m, int bldg_id, float dmg) {
@@ -457,9 +475,11 @@ bool map_damage_building(map_t* m, int bldg_id, float dmg) {
         b->active = false;
         b->occupant_count = 0u;
         b->occupant_faction = (uint8_t)DEPOT_FACTION_NEUTRAL;
-        int scrap_amt = (b->kind == BLDG_HQ) ? 70 :
+        int scrap_amt = (b->kind == BLDG_TANK_FACTORY) ? 75 :
+                        ((b->kind == BLDG_HQ) ? 70 :
+                        ((b->kind == BLDG_BARRACKS) ? 60 :
                         ((b->kind == BLDG_WAREHOUSE || b->kind == BLDG_BUNKER ||
-                          b->kind == BLDG_FACTORY || b->kind == BLDG_CHURCH) ? 55 : 35);
+                          b->kind == BLDG_FACTORY || b->kind == BLDG_CHURCH) ? 55 : 35)));
         for (int dy = 0; dy < (int)b->h; dy++) {
             for (int dx = 0; dx < (int)b->w; dx++) {
                 int nx = b->tx + dx;
@@ -572,11 +592,14 @@ float map_tile_cover_dmg(const map_t* m, int tx, int ty, bool is_vehicle, bool i
     float pc = 9.0f;
     switch ((map_prop_t)p) {
         case PROP_SANDBAGS:    pc = is_indirect ? 0.80f : 0.42f; break;
+        case PROP_BARRICADE:   pc = is_indirect ? 0.82f : 0.45f; break;
         case PROP_SCRAP:       pc = 0.52f; break;
         case PROP_RUINED_WALL: pc = 0.52f; break;
         case PROP_CRATER:      pc = is_indirect ? 0.72f : 0.55f; break;
         case PROP_STONE_WALL:  pc = 0.55f; break;
+        case PROP_FOUNTAIN:    pc = 0.56f; break;
         case PROP_WALL:        pc = 0.58f; break;
+        case PROP_KIOSK:       pc = 0.58f; break;
         case PROP_HAYSTACK:    pc = 0.60f; break;
         case PROP_LOG:         pc = 0.65f; break;
         case PROP_BOULDER:     pc = 0.68f; break;
@@ -585,6 +608,7 @@ float map_tile_cover_dmg(const map_t* m, int tx, int ty, bool is_vehicle, bool i
         case PROP_ALLEY_LINDEN:
         case PROP_FENCE:       pc = 0.75f; break;
         case PROP_TALL_GRASS:  pc = 0.85f; break;
+        case PROP_STREETLAMP:  pc = 0.95f; break;
         default: break;
     }
     if (pc < c) c = pc;
@@ -624,10 +648,13 @@ float map_tile_cover_supp(const map_t* m, int tx, int ty, bool is_vehicle) {
     float pc = 9.0f;
     switch ((map_prop_t)p) {
         case PROP_SANDBAGS:    pc = 0.48f; break;
+        case PROP_BARRICADE:   pc = 0.48f; break;
         case PROP_SCRAP:       pc = 0.55f; break;
         case PROP_RUINED_WALL: pc = 0.55f; break;
         case PROP_CRATER:      pc = 0.55f; break;
         case PROP_STONE_WALL:  pc = 0.58f; break;
+        case PROP_FOUNTAIN:    pc = 0.58f; break;
+        case PROP_KIOSK:       pc = 0.60f; break;
         case PROP_WALL:        pc = 0.62f; break;
         case PROP_HAYSTACK:    pc = 0.62f; break;
         case PROP_LOG:         pc = 0.68f; break;
@@ -637,6 +664,7 @@ float map_tile_cover_supp(const map_t* m, int tx, int ty, bool is_vehicle) {
         case PROP_ALLEY_LINDEN:
         case PROP_FENCE:       pc = 0.78f; break;
         case PROP_TALL_GRASS:  pc = 0.85f; break;
+        case PROP_STREETLAMP:  pc = 0.95f; break;
         default: break;
     }
     if (pc < c) c = pc;

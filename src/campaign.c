@@ -484,7 +484,7 @@ static void tick_ai_hq_spot_and_wave(campaign_t* c, map_t* m, unit_world_t* w, p
     for (int i = 0; i < MAX_UNITS && ordered < 12; i++) {
         unit_t* u = &w->units[i];
         if (!u->active || u->faction != 1u || u->garrison_bldg >= 0) continue;
-        if (u->state == UNIT_STATE_ROUTED || u->psych_state == PSYCH_PINNED) continue;
+        if (u->state == UNIT_STATE_ROUTED || u->psych_state == PSYCH_PINNED || u->retreating) continue;
         if (u->kind == UNIT_DRONE || u->kind == UNIT_SUPPLY || u->kind == UNIT_MEDIC) continue;
         u->goal_tx = (int16_t)gx;
         u->goal_ty = (int16_t)gy;

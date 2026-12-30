@@ -196,6 +196,7 @@ typedef struct {
     uint8_t state;
     uint8_t psych_state;
     uint8_t retreat_fail_count;
+    uint8_t retreat_leg_state; /* 0=none, 1=active leg, 2=failed in A* */
     bool retreating;
     bool retreat_manual;
     bool survival_saved;

@@ -4896,7 +4896,7 @@ static void test_damage_survival_cushion_falloff_and_deprioritization(void) {
 
     // 7. Moving retreating target alone in range: engaged, takes 0.85x opening hit and fewer hits over 50 shots
     int hits_normal = 0, hits_retreat = 0;
-    float open_dmg_retreat = 0.0f;
+    float open_dmg_normal = 0.0f, open_dmg_retreat = 0.0f;
     for (int trial = 0; trial < 2; trial++) {
         map_init(m, 32, 32, TERRAIN_GRASS);
         astar_ctx_init(astar);
@@ -4916,7 +4916,8 @@ static void test_damage_survival_cushion_falloff_and_deprioritization(void) {
         // Opening shot check
         float hp0 = w->units[tg].hp;
         units_tick(w, m, astar, q, UNIT_FIXED_DT);
-        if (trial == 1) open_dmg_retreat = hp0 - w->units[tg].hp;
+        if (trial == 0) open_dmg_normal  = hp0 - w->units[tg].hp;
+        else            open_dmg_retreat = hp0 - w->units[tg].hp;
 
         int hits = 0;
         for (int s = 0; s < 50; s++) {
@@ -4933,7 +4934,8 @@ static void test_damage_survival_cushion_falloff_and_deprioritization(void) {
         if (trial == 0) hits_normal = hits;
         else            hits_retreat = hits;
     }
-    ASSERT_TRUE(open_dmg_retreat > 0.0f && open_dmg_retreat < 14.0f * 1.40f * 0.90f);
+    ASSERT_TRUE(open_dmg_normal > 14.0f);
+    ASSERT_NEAR(open_dmg_retreat, open_dmg_normal * 0.85f, 0.10);
     ASSERT_TRUE(hits_retreat < hits_normal);
 
     free(w); free(q); free(astar); free(m);
@@ -5174,6 +5176,299 @@ static void test_retreat_unreachable_fallback_and_frontline_safety(void) {
 
     free(w); free(q); free(astar); free(m);
 }
+
+static void test_fix_retreat_review_findings(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+
+    // 1. Critical #1: ASTAR_NO_PATH directly against water bank must NOT double-increment fail_count;
+    //    must retry and fall back to reachable west-bank HQ.
+    map_init(m, 32, 24, TERRAIN_GRASS);
+    for (int y = 0; y < 24; y++) map_set_terrain(m, 16, y, TERRAIN_WATER);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int whq  = map_place_hq(m, 4, 11, 0u, 900.0f);
+    int esup = units_spawn(w, m, UNIT_SUPPLY, 0u, 19.5f, 12.5f); /* across water, outside 2.5 aura */
+    int wtk  = units_spawn(w, m, UNIT_TANK,   0u, 15.5f, 12.5f); /* directly against x=16 water wall */
+    ASSERT_TRUE(whq >= 0 && esup >= 0 && wtk >= 0);
+    w->units[wtk].hp = 70.0f;
+    w->units[esup].selected = true;
+    for (int t = 0; t < 240; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT); /* 4.0 s */
+    ASSERT_TRUE(w->units[wtk].retreating);
+    ASSERT_TRUE(w->units[wtk].goal_tx <= 8);
+    ASSERT_TRUE(w->units[wtk].x < 12.5f);
+    ASSERT_TRUE(w->total_astar_queries <= 8u);
+
+    // 2. Important #8: unreachable 2x2 HQ across water must be skipped in full (all approach corners)
+    //    so retry falls back to reachable west-bank depot.
+    map_init(m, 32, 24, TERRAIN_GRASS);
+    for (int y = 0; y < 24; y++) map_set_terrain(m, 16, y, TERRAIN_WATER);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_add_depot(m, 4, 12, 0u);
+    int ehq2 = map_place_hq(m, 20, 11, 0u, 900.0f); /* closer across water, outside 3.5 HQ aura */
+    int wtk2 = units_spawn(w, m, UNIT_TANK, 0u, 15.5f, 12.5f);
+    ASSERT_TRUE(ehq2 >= 0 && wtk2 >= 0);
+    w->units[wtk2].hp = 70.0f;
+    for (int t = 0; t < 240; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[wtk2].retreating);
+    ASSERT_TRUE(w->units[wtk2].goal_tx <= 6);
+    ASSERT_TRUE(w->units[wtk2].x < 13.0f);
+
+    // 3. Important #2: AI dispatchers (ai_attack_timer, ai_recon_timer, campaign HQ wave) never grab retreating units
+    map_init(m, 48, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    w->ai_enabled = true;
+    w->fog_enabled = false;
+    int rhq = map_place_hq(m, 36, 14, 1u, 900.0f);
+    int et  = units_spawn(w, m, UNIT_TANK,    1u, 34.5f, 15.5f); /* repairing at enemy HQ */
+    int esc = units_spawn(w, m, UNIT_SCOUT,   1u, 34.5f, 13.5f); /* retreating scout */
+    int bt  = units_spawn(w, m, UNIT_SOLDIER, 0u,  8.5f, 15.5f);
+    ASSERT_TRUE(rhq >= 0 && et >= 0 && esc >= 0 && bt >= 0);
+    w->units[et].hp = 100.0f; w->units[et].retreating = true; w->units[et].state = UNIT_STATE_IDLE;
+    w->units[esc].hp = 20.0f; w->units[esc].retreating = true; w->units[esc].state = UNIT_STATE_IDLE;
+    w->ai_attack_timer = 0.01f;
+    for (int t = 0; t < 10; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[et].retreating);
+    ASSERT_EQ_INT(w->units[et].state, UNIT_STATE_IDLE);
+    ASSERT_EQ_INT(w->units[esc].state, UNIT_STATE_IDLE);
+
+    // AI recon timer with FOW & no contact must also skip retreating scout
+    w->fog_enabled = true;
+    w->ai_has_contact = false;
+    w->units[bt].active = false;
+    w->ai_recon_timer = 0.01f;
+    for (int t = 0; t < 10; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[esc].state, UNIT_STATE_IDLE);
+
+    // Campaign HQ-spot assault wave must skip retreating enemy units
+    campaign_t* camp = calloc(1, sizeof(campaign_t));
+    campaign_init(camp);
+    campaign_start_mission(camp, 0, m, w, astar, q);
+    int c_et = -1;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        if (w->units[i].active && w->units[i].faction == 1u && w->units[i].kind == UNIT_TANK) {
+            c_et = i;
+            break;
+        }
+    }
+    ASSERT_TRUE(c_et >= 0);
+    w->units[c_et].hp = 90.0f;
+    w->units[c_et].retreating = true;
+    w->units[c_et].state = UNIT_STATE_IDLE;
+    w->units[c_et].goal_tx = (int16_t)floorf(w->units[c_et].x);
+    w->units[c_et].goal_ty = (int16_t)floorf(w->units[c_et].y);
+    int16_t orig_gx = w->units[c_et].goal_tx;
+    camp->econ[1].ai_hq_spotted = true;
+    camp->ai_hq_wave_sent = false;
+    w->ai_attack_timer = 10.5f;
+    campaign_tick(camp, m, w, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(camp->ai_hq_wave_sent);
+    ASSERT_EQ_INT(w->units[c_et].goal_tx, orig_gx);
+    free(camp);
+
+    // 4. Important #3: retreating unit garrisoned inside HQ damaged to SHELL (stage >= 2) must eject & relocate
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int ghq  = map_place_hq(m, 4, 15, 0u, 900.0f);
+    int gcnt = map_add_building(m, 14, 15, BLDG_CANTEEN, 0u, 0u);
+    int gsol = units_spawn(w, m, UNIT_SOLDIER, 0u, 5.0f, 16.0f);
+    ASSERT_TRUE(ghq >= 0 && gcnt >= 0 && gsol >= 0);
+    w->units[gsol].garrison_bldg = (int8_t)ghq;
+    m->buildings[ghq].occupant_count = 1u;
+    m->buildings[ghq].occupant_faction = 0u;
+    w->units[gsol].hp = 25.0f;
+    w->units[gsol].retreating = true;
+    m->buildings[ghq].hp = 100.0f; /* SHELL stage 2 */
+    for (int t = 0; t < 5; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[gsol].garrison_bldg, -1);
+    ASSERT_EQ_INT(w->units[gsol].state, UNIT_STATE_MOVING);
+    ASSERT_TRUE(w->units[gsol].goal_tx >= 11);
+
+    // 5. Important #5: departing/threatened mobile aura & routed-handoff under threat do NOT falsely increment fail_count
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int mhq5 = map_place_hq(m, 4, 15, 0u, 900.0f);
+    int msup = units_spawn(w, m, UNIT_SUPPLY, 0u, 18.0f, 15.5f);
+    int mtk  = units_spawn(w, m, UNIT_TANK,   0u, 17.5f, 15.5f);
+    ASSERT_TRUE(mhq5 >= 0 && msup >= 0 && mtk >= 0);
+    w->units[mtk].hp = 60.0f;
+    w->units[mtk].retreating = true;
+    w->units[mtk].state = UNIT_STATE_IDLE;
+    w->units[mtk].retreat_repath_cd = 0.0f;
+    w->units[mtk].goal_tx = 5; w->units[mtk].goal_ty = 15; /* stale goal matching rear HQ! */
+    /* Hold safely for 0.1 s at mobile truck, then threaten truck with enemy within 6.5 tiles */
+    for (int t = 0; t < 6; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[mtk].retreat_fail_count, 0);
+    int men5 = units_spawn(w, m, UNIT_SOLDIER, 1u, 21.0f, 15.5f);
+    ASSERT_TRUE(men5 >= 0);
+    w->units[men5].ammo = 0u;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[mtk].retreat_fail_count, 0);
+    ASSERT_EQ_INT(w->units[mtk].state, UNIT_STATE_MOVING);
+    ASSERT_TRUE(w->units[mtk].goal_tx <= 8);
+
+    // Routed-handoff next to threatened mobile medic must NOT falsely increment fail_count
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int rhq5 = map_place_hq(m, 4, 15, 0u, 900.0f);
+    int rmed = units_spawn(w, m, UNIT_MEDIC,   0u, 18.0f, 15.5f);
+    int rsol = units_spawn(w, m, UNIT_SOLDIER, 0u, 17.5f, 15.5f);
+    int ren5 = units_spawn(w, m, UNIT_SOLDIER, 1u, 21.0f, 15.5f);
+    ASSERT_TRUE(rhq5 >= 0 && rmed >= 0 && rsol >= 0 && ren5 >= 0);
+    w->units[ren5].ammo = 0u;
+    w->units[rsol].state = UNIT_STATE_ROUTED;
+    w->units[rsol].psych_state = PSYCH_ROUTED;
+    w->units[rsol].morale = 42.0f;
+    w->units[rsol].hp = 35.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[rsol].retreating);
+    ASSERT_EQ_INT(w->units[rsol].retreat_fail_count, 0);
+    ASSERT_EQ_INT(w->units[rsol].state, UNIT_STATE_MOVING);
+    ASSERT_TRUE(w->units[rsol].goal_tx <= 8);
+
+    // 6. Important #7: entering UNIT_STATE_ROUTED clears retreating & retreat_manual
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_add_depot(m, 4, 15, 0u);
+    int psol = units_spawn(w, m, UNIT_SOLDIER, 0u, 15.5f, 15.5f);
+    ASSERT_TRUE(psol >= 0);
+    w->units[psol].retreating = true;
+    w->units[psol].retreat_manual = true;
+    w->units[psol].morale = 5.0f;
+    w->units[psol].hp = 85.0f;
+    units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_EQ_INT(w->units[psol].state, UNIT_STATE_ROUTED);
+    ASSERT_TRUE(!w->units[psol].retreating);
+    ASSERT_TRUE(!w->units[psol].retreat_manual);
+
+    // 7. Important #10: standalone TERRAIN_DEPOT sets heal_fx_timer while repairing
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    map_add_depot(m, 10, 10, 0u);
+    int dtk = units_spawn(w, m, UNIT_TANK, 0u, 11.0f, 10.5f);
+    ASSERT_TRUE(dtk >= 0);
+    w->units[dtk].hp = 150.0f;
+    w->units[dtk].heal_fx_timer = 0.0f;
+    for (int t = 0; t < 6; t++) units_tick(w, m, astar, q, UNIT_FIXED_DT);
+    ASSERT_TRUE(w->units[dtk].hp > 150.5f);
+    ASSERT_TRUE(w->units[dtk].heal_fx_timer > 0.0f);
+
+    // 8. Important #6: actual missed stray direct-fire HE shot & non-splash stray hit honor cushion;
+    //    building_interact & all_cross_map also set 8.0 s retreat override grace.
+    bool saw_stray_he_cushion = false;
+    for (int attempt = 0; attempt < 40 && !saw_stray_he_cushion; attempt++) {
+        map_init(m, 32, 32, TERRAIN_GRASS);
+        astar_ctx_init(astar);
+        path_queue_init(q);
+        units_init(w);
+        w->fx_rng = 1000u + (uint32_t)attempt * 7919u;
+        int sht = units_spawn(w, m, UNIT_HEAVY_TANK, 0u, 8.5f, 10.5f);
+        int stg = units_spawn(w, m, UNIT_SOLDIER,    1u, 16.5f, 10.5f);
+        ASSERT_TRUE(sht >= 0 && stg >= 0);
+        w->units[sht].xp = 800u; w->units[sht].frags = 10u; w->units[sht].rank = 3u;
+        w->units[sht].shots_fired = 1u; /* !first_aimed */
+        w->units[sht].psych_state = PSYCH_PINNED;
+        w->units[sht].recoil = 1.0f;
+        w->units[sht].vx = 1.0f;
+        w->units[stg].ammo = 0u;
+        w->units[stg].hp = 40.0f;
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        if (w->tracer_count > 0) {
+            float tx1 = w->tracers[w->tracer_count - 1].x1;
+            float ty1 = w->tracers[w->tracer_count - 1].y1;
+            if (hypotf(tx1 - 16.5f, ty1 - 10.5f) > 0.10f) {
+                /* Confirmed missed stray HE shot (stray_shot == true) splashed stg */
+                ASSERT_TRUE(w->units[stg].active);
+                ASSERT_NEAR(w->units[stg].hp, w->units[stg].hp_max * 0.15f, 0.5);
+                ASSERT_TRUE(w->units[stg].survival_saved);
+                saw_stray_he_cushion = true;
+            }
+        }
+    }
+    ASSERT_TRUE(saw_stray_he_cushion);
+
+    bool saw_stray_nonsplash_cushion = false;
+    for (int attempt = 0; attempt < 80 && !saw_stray_nonsplash_cushion; attempt++) {
+        map_init(m, 32, 32, TERRAIN_GRASS);
+        astar_ctx_init(astar);
+        path_queue_init(q);
+        units_init(w);
+        w->fx_rng = 5000u + (uint32_t)attempt * 104729u;
+        int snp = units_spawn(w, m, UNIT_SNIPER,  0u,  6.5f, 10.5f);
+        int pri = units_spawn(w, m, UNIT_SOLDIER, 1u, 15.5f, 10.5f);
+        ASSERT_TRUE(snp >= 0 && pri >= 0);
+        w->units[snp].xp = 800u; w->units[snp].frags = 10u; w->units[snp].rank = 3u;
+        w->units[snp].shots_fired = 1u;
+        w->units[snp].psych_state = PSYCH_PINNED;
+        w->units[snp].recoil = 1.0f;
+        w->units[snp].vx = 1.0f;
+        w->units[pri].ammo = 0u;
+        w->units[pri].hp_max = 500.0f; w->units[pri].hp = 500.0f;
+        int bys[8];
+        for (int k = 0; k < 8; k++) {
+            float a = (float)k * (6.2831853f / 8.0f);
+            bys[k] = units_spawn(w, m, UNIT_SOLDIER, 1u, 15.5f + cosf(a) * 0.65f, 10.5f + sinf(a) * 0.65f);
+            ASSERT_TRUE(bys[k] >= 0);
+            w->units[bys[k]].ammo = 0u;
+            w->units[bys[k]].hp = 40.0f;
+        }
+        units_tick(w, m, astar, q, UNIT_FIXED_DT);
+        if (w->tracer_count > 0 &&
+            hypotf(w->tracers[w->tracer_count - 1].x1 - 15.5f,
+                   w->tracers[w->tracer_count - 1].y1 - 10.5f) > 0.10f) {
+            for (int k = 0; k < 8; k++) {
+                if (w->units[bys[k]].hp < 39.5f || !w->units[bys[k]].active) {
+                    ASSERT_TRUE(w->units[bys[k]].active);
+                    ASSERT_NEAR(w->units[bys[k]].hp, w->units[bys[k]].hp_max * 0.15f, 0.5);
+                    ASSERT_TRUE(w->units[bys[k]].survival_saved);
+                    saw_stray_nonsplash_cushion = true;
+                    break;
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(saw_stray_nonsplash_cushion);
+
+    // Override grace via units_order_building_interact & units_order_all_cross_map
+    map_init(m, 32, 32, TERRAIN_GRASS);
+    astar_ctx_init(astar);
+    path_queue_init(q);
+    units_init(w);
+    int ov_b = map_add_building(m, 20, 15, BLDG_COTTAGE, 0u, 0u);
+    int ov_s = units_spawn(w, m, UNIT_SOLDIER, 0u, 12.5f, 15.5f);
+    ASSERT_TRUE(ov_b >= 0 && ov_s >= 0);
+    w->units[ov_s].selected = true;
+    w->units[ov_s].retreating = true;
+    w->units[ov_s].retreat_override_cd = 0.0f;
+    units_order_building_interact(w, m, astar, q, ov_b);
+    ASSERT_TRUE(!w->units[ov_s].retreating);
+    ASSERT_TRUE(w->units[ov_s].retreat_override_cd >= 7.9f);
+
+    w->units[ov_s].retreating = true;
+    w->units[ov_s].retreat_override_cd = 0.0f;
+    units_order_all_cross_map(w, m, astar, q);
+    ASSERT_TRUE(!w->units[ov_s].retreating);
+    ASSERT_TRUE(w->units[ov_s].retreat_override_cd >= 7.9f);
+
+    free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -5328,6 +5623,7 @@ int main(void) {
     RUN_TEST(test_damage_survival_cushion_falloff_and_deprioritization);
     RUN_TEST(test_repair_facilities_auto_retreat_and_manual_override);
     RUN_TEST(test_retreat_unreachable_fallback_and_frontline_safety);
+    RUN_TEST(test_fix_retreat_review_findings);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

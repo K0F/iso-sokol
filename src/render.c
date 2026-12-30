@@ -1381,7 +1381,7 @@ static hud_sel_t hud_sel_collect(const unit_world_t* w) {
         if (u->psych_state == PSYCH_ROUTED) s.sel_routed++;
         if (unit_injury_level(u) != INJURY_NONE) s.sel_wounded++;
         if (u->garrison_bldg >= 0) s.sel_garrison++;
-        if (u->retreating) s.sel_retreating++;
+        if (u->retreating && u->state != UNIT_STATE_ROUTED) s.sel_retreating++;
         s.sum_hp_pct += (u->hp_max > 0.0f) ? (u->hp / u->hp_max) * 100.0f : 0.0f;
         s.sum_sup += u->supply;
         s.sum_mor += u->morale;

@@ -5796,6 +5796,89 @@ static void test_barracks_tank_factory_parallel_production_and_lockout(void) {
 
     free(c); free(w); free(q); free(astar); free(m);
 }
+
+static void test_massive_mission_scenes_atlas_trees_and_urban_detail(void) {
+    atlas_t* a = calloc(1, sizeof(atlas_t));
+    atlas_generate(a);
+
+    ASSERT_EQ_INT(ATLAS_W, 512);
+    ASSERT_EQ_INT(ATLAS_H, 1024);
+    ASSERT_EQ_INT(a->rects[SPR_TREE_BIRCH].pw, 22);
+    ASSERT_EQ_INT(a->rects[SPR_TREE_BIRCH].ph, 26);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_FACTORY_OK].pw, 56);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_FACTORY_SHELL].ph, 44);
+
+    static const sprite_id_t k_new[] = {
+        SPR_BLDG_BARRACKS_OK, SPR_BLDG_BARRACKS_DMG, SPR_BLDG_BARRACKS_SHELL,
+        SPR_BLDG_TANK_FACTORY_OK, SPR_BLDG_TANK_FACTORY_DMG, SPR_BLDG_TANK_FACTORY_SHELL,
+        SPR_TREE_BIRCH1, SPR_TREE_BIRCH2,
+        SPR_TREE_PINE1, SPR_TREE_PINE2,
+        SPR_TREE_OAK1, SPR_TREE_OAK2,
+        SPR_TREE_LINDEN1, SPR_TREE_LINDEN2,
+        SPR_PROP_STREETLAMP, SPR_PROP_BARRICADE, SPR_PROP_KIOSK, SPR_PROP_FOUNTAIN,
+        SPR_BLDG_HOUSE3_OK, SPR_BLDG_HOUSE3_DMG, SPR_BLDG_HOUSE3_SHELL
+    };
+    const int n_new = (int)(sizeof(k_new) / sizeof(k_new[0]));
+    for (int i = 0; i < n_new; i++) {
+        sprite_id_t sid = k_new[i];
+        const sprite_rect_t* r = &a->rects[sid];
+        ASSERT_TRUE(r->pw > 0 && r->ph > 0);
+        ASSERT_TRUE(r->px >= 0 && r->px + r->pw <= ATLAS_W);
+        ASSERT_TRUE(r->py >= 764 && r->py + r->ph <= ATLAS_H);
+
+        int opaque = 0;
+        for (int y = r->py; y < r->py + r->ph; y++) {
+            for (int x = r->px; x < r->px + r->pw; x++) {
+                if ((a->pixels[y * ATLAS_W + x] >> 24) > 0u) opaque++;
+            }
+        }
+        ASSERT_TRUE(opaque >= 30);
+
+        for (int o = 0; o < SPR_COUNT; o++) {
+            if (o == (int)sid) continue;
+            const sprite_rect_t* q = &a->rects[o];
+            if (q->pw <= 0 || q->ph <= 0) continue;
+            bool overlap = (r->px < q->px + q->pw && r->px + r->pw > q->px &&
+                            r->py < q->py + q->ph && r->py + r->ph > q->py);
+            ASSERT_TRUE(!overlap);
+        }
+    }
+
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_BARRACKS_OK].pw, 56);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_BARRACKS_OK].ph, 44);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_TANK_FACTORY_OK].pw, 56);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_TANK_FACTORY_OK].ph, 46);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_HOUSE3_OK].pw, 32);
+    ASSERT_EQ_INT(a->rects[SPR_BLDG_HOUSE3_OK].ph, 36);
+    ASSERT_EQ_INT(a->rects[SPR_TREE_PINE1].pw, 24);
+    ASSERT_EQ_INT(a->rects[SPR_TREE_PINE1].ph, 28);
+
+    // Distinct silhouette variety between tree variants & building types/stages
+    int diff_pine12 = 0, diff_brk_shell = 0, diff_brk_tfac = 0;
+    const sprite_rect_t* p1 = &a->rects[SPR_TREE_PINE1];
+    const sprite_rect_t* p2 = &a->rects[SPR_TREE_PINE2];
+    for (int y = 0; y < p1->ph; y++) {
+        for (int x = 0; x < p1->pw; x++) {
+            if (a->pixels[(p1->py + y) * ATLAS_W + (p1->px + x)] !=
+                a->pixels[(p2->py + y) * ATLAS_W + (p2->px + x)]) diff_pine12++;
+        }
+    }
+    const sprite_rect_t* b_ok = &a->rects[SPR_BLDG_BARRACKS_OK];
+    const sprite_rect_t* b_sh = &a->rects[SPR_BLDG_BARRACKS_SHELL];
+    const sprite_rect_t* t_ok = &a->rects[SPR_BLDG_TANK_FACTORY_OK];
+    for (int y = 0; y < 44; y++) {
+        for (int x = 0; x < 56; x++) {
+            uint32_t c_ok = a->pixels[(b_ok->py + y) * ATLAS_W + (b_ok->px + x)];
+            if (c_ok != a->pixels[(b_sh->py + y) * ATLAS_W + (b_sh->px + x)]) diff_brk_shell++;
+            if (c_ok != a->pixels[(t_ok->py + y) * ATLAS_W + (t_ok->px + x)]) diff_brk_tfac++;
+        }
+    }
+    ASSERT_TRUE(diff_pine12 >= 40);
+    ASSERT_TRUE(diff_brk_shell >= 150);
+    ASSERT_TRUE(diff_brk_tfac >= 250);
+
+    free(a);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -5953,6 +6036,7 @@ int main(void) {
     RUN_TEST(test_fix_retreat_review_findings);
     RUN_TEST(test_barracks_tank_factory_buildings_props_and_repair);
     RUN_TEST(test_barracks_tank_factory_parallel_production_and_lockout);
+    RUN_TEST(test_massive_mission_scenes_atlas_trees_and_urban_detail);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

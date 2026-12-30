@@ -245,6 +245,33 @@ typedef enum {
     SPR_BLDG_HQ_DMG,
     SPR_BLDG_HQ_SHELL,
 
+    /* Barracks & Tank Factory 2x2 compounds (y=764..810) */
+    SPR_BLDG_BARRACKS_OK,
+    SPR_BLDG_BARRACKS_DMG,
+    SPR_BLDG_BARRACKS_SHELL,
+    SPR_BLDG_TANK_FACTORY_OK,
+    SPR_BLDG_TANK_FACTORY_DMG,
+    SPR_BLDG_TANK_FACTORY_SHELL,
+
+    /* Multi-variant detailed trees (24x28) & urban street props (y=816..844) */
+    SPR_TREE_BIRCH1,
+    SPR_TREE_BIRCH2,
+    SPR_TREE_PINE1,
+    SPR_TREE_PINE2,
+    SPR_TREE_OAK1,
+    SPR_TREE_OAK2,
+    SPR_TREE_LINDEN1,
+    SPR_TREE_LINDEN2,
+    SPR_PROP_STREETLAMP,
+    SPR_PROP_BARRICADE,
+    SPR_PROP_KIOSK,
+    SPR_PROP_FOUNTAIN,
+
+    /* 4th Vinohrady Art Nouveau townhouse variant (y=854..890, 32x36 x 3 stages) */
+    SPR_BLDG_HOUSE3_OK,
+    SPR_BLDG_HOUSE3_DMG,
+    SPR_BLDG_HOUSE3_SHELL,
+
     SPR_COUNT
 } sprite_id_t;
 

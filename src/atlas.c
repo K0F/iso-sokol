@@ -639,88 +639,185 @@ static void draw_m3a_flat_tile(atlas_t* a, sprite_id_t id, int ox, int oy, int m
     }
 }
 
-static void draw_tree_sprite(atlas_t* a, sprite_id_t id, int ox, int oy, int kind) {
-    // 22x26 realistic Central-European somber trees; pivot at trunk base (11, 23)
-    const int sw = 22, sh = 26;
-    register_rect(a, id, ox, oy, sw, sh, 11.0f, 23.0f);
+static void draw_tree_lobe(
+    atlas_t* a, int ox, int oy, int sw, int sh,
+    float lcx, float lcy, float rx, float ry,
+    uint8_t br, uint8_t bg, uint8_t bb,
+    uint8_t alt_r, uint8_t alt_g, uint8_t alt_b,
+    int alt_mod, bool airy, uint32_t seed)
+{
+    int x0 = (int)floorf(lcx - rx - 1.0f);
+    int x1 = (int)ceilf(lcx + rx + 1.0f);
+    int y0 = (int)floorf(lcy - ry - 1.0f);
+    int y1 = (int)ceilf(lcy + ry + 1.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= sw) x1 = sw - 1;
+    if (y1 >= sh) y1 = sh - 1;
 
-    if (kind == 0) {
-        // BIRCH (Briza): unmistakable pale silvery-white trunk with black horizontal bark flecks + airy olive-ochre canopy
-        for (int y = 10; y <= 23; y++) {
-            uint32_t col = ((y % 3) == 0) ? rgba(36, 38, 38, 255) : rgba(212, 212, 204, 255);
-            put_px(a, ox, oy, 10, y, sw, sh, col);
-            put_px(a, ox, oy, 11, y, sw, sh, ((y % 4) == 1) ? rgba(44, 46, 46, 255) : rgba(182, 184, 176, 255));
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            float dx = ((float)x - lcx) / (rx > 0.5f ? rx : 1.0f);
+            float dy = ((float)y - lcy) / (ry > 0.5f ? ry : 1.0f);
+            float d2 = dx * dx + dy * dy;
+            uint32_t h = hash2d(x + (int)(seed & 31u), y + (int)((seed >> 5) & 31u), seed);
+            float edge = 0.88f + ((float)(h & 7u) * 0.035f);
+            if (d2 > edge) continue;
+            if (airy && d2 > 0.50f && (h % 3u) == 0u) continue;
+            // Directional WNW sun highlight on top-left of each lobe, deep undercanopy shadow on SE bottom-right
+            float lit = (-dx * 0.65f - dy * 0.75f);
+            int shade = (int)lroundf(lit * 22.0f) + ((int)(h % 11u) - 5);
+            if (dy > 0.45f) shade -= 12; /* undercanopy occlusion */
+            bool use_alt = (alt_mod > 0) && ((h % (uint32_t)alt_mod) == 0u);
+            uint32_t col = use_alt ? shade_rgb(alt_r, alt_g, alt_b, shade)
+                                   : shade_rgb(br, bg, bb, shade);
+            put_px(a, ox, oy, x, y, sw, sh, col);
         }
-        put_px(a, ox, oy, 9, 23, sw, sh, rgba(64, 60, 52, 255));
-        put_px(a, ox, oy, 12, 23, sw, sh, rgba(64, 60, 52, 255));
-        // Wispy delicate foliage clusters (muted birch olive-gold)
-        for (int y = 2; y <= 15; y++) {
-            for (int x = 3; x <= 18; x++) {
-                float dx = ((float)x - 10.5f) / 7.2f;
-                float dy = ((float)y - 8.2f) / 6.6f;
-                uint32_t h = hash2d(x, y, 401u);
-                float d2 = dx * dx + dy * dy;
-                if (d2 > 0.92f + ((float)(h & 7u) * 0.04f)) continue;
-                if (d2 > 0.55f && (h % 3u) == 0u) continue; /* airy birch gaps! */
-                int shade = (x < 11 ? 10 : -10) + ((int)(h % 13u) - 6);
-                uint32_t leaf = ((h % 5u) == 0u) ? shade_rgb(122, 114, 68, shade) : shade_rgb(84, 96, 60, shade);
-                put_px(a, ox, oy, x, y, sw, sh, leaf);
-            }
-        }
-        // White trunk peeking through lower foliage
-        put_px(a, ox, oy, 10, 11, sw, sh, rgba(210, 210, 202, 255));
-        put_px(a, ox, oy, 10, 13, sw, sh, rgba(38, 40, 40, 255));
-    } else if (kind == 1) {
-        // PINE / SPRUCE (Smrk): dark cold layered coniferous silhouette
-        for (int y = 18; y <= 23; y++) {
-            put_px(a, ox, oy, 10, y, sw, sh, rgba(68, 52, 40, 255));
-            put_px(a, ox, oy, 11, y, sw, sh, rgba(48, 36, 28, 255));
-        }
-        for (int y = 1; y <= 19; y++) {
-            int tier_w = (y * 9) / 18 + ((y % 4 == 0) ? 2 : 0);
-            if (tier_w > 9) tier_w = 9;
-            for (int x = 11 - tier_w; x <= 10 + tier_w; x++) {
-                uint32_t h = hash2d(x, y, 419u);
-                if (abs(x - 10) == tier_w && (h & 1u)) continue;
-                int shade = (x < 11 ? 8 : -10) + ((int)(h % 11u) - 5);
-                put_px(a, ox, oy, x, y, sw, sh, shade_rgb(42, 60, 48, shade));
-            }
-        }
-    } else if (kind == 2) {
-        // OAK (Dub): gnarled dark trunk + broad somber russet-olive mixed canopy
-        for (int y = 14; y <= 23; y++) {
-            put_px(a, ox, oy, 9, y, sw, sh, rgba(64, 52, 42, 255));
-            put_px(a, ox, oy, 10, y, sw, sh, rgba(78, 64, 50, 255));
-            put_px(a, ox, oy, 11, y, sw, sh, rgba(50, 40, 32, 255));
-        }
-        for (int y = 3; y <= 17; y++) {
-            for (int x = 1; x <= 20; x++) {
-                float dx = ((float)x - 10.5f) / 9.2f;
-                float dy = ((float)y - 9.8f) / 6.8f;
-                uint32_t h = hash2d(x, y, 433u);
-                if (dx * dx + dy * dy > 0.96f + ((float)(h & 7u) * 0.03f)) continue;
-                int shade = (y < 9 ? 10 : -8) + (x < 11 ? 6 : -8) + ((int)(h % 11u) - 5);
-                uint32_t c = ((h % 4u) == 0u) ? shade_rgb(92, 72, 46, shade) : shade_rgb(60, 74, 48, shade);
-                put_px(a, ox, oy, x, y, sw, sh, c);
-            }
-        }
-    } else {
-        // LINDEN (Lipa — roadside avenue tree): neat straight dark trunk + rounded somber green-sage crown
-        for (int y = 13; y <= 23; y++) {
-            put_px(a, ox, oy, 10, y, sw, sh, rgba(74, 66, 56, 255));
-            put_px(a, ox, oy, 11, y, sw, sh, rgba(52, 46, 40, 255));
-        }
-        for (int y = 2; y <= 15; y++) {
-            for (int x = 3; x <= 18; x++) {
-                float dx = ((float)x - 10.5f) / 7.0f;
-                float dy = ((float)y - 8.5f) / 6.5f;
-                uint32_t h = hash2d(x, y, 449u);
-                if (dx * dx + dy * dy > 0.95f) continue;
-                int shade = (y < 8 ? 10 : -8) + (x < 11 ? 8 : -8) + ((int)(h % 9u) - 4);
-                put_px(a, ox, oy, x, y, sw, sh, shade_rgb(68, 86, 62, shade));
+    }
+}
+
+static void draw_tree_detailed(
+    atlas_t* a, sprite_id_t id, int ox, int oy, int sw, int sh,
+    int kind, int variant)
+{
+    int cx = sw / 2;
+    int base_y = sh - 3;
+    register_rect(a, id, ox, oy, sw, sh, (float)cx, (float)base_y);
+
+    // 1. Subtle ground-contact root shadow / leaf litter ellipse at base
+    for (int dy = -1; dy <= 2; dy++) {
+        for (int dx = -5; dx <= 5; dx++) {
+            float nx = (float)dx / 5.2f;
+            float ny = (float)(dy - 0.5f) / 1.9f;
+            if (nx * nx + ny * ny <= 1.0f) {
+                put_px(a, ox, oy, cx + dx, base_y + dy, sw, sh, rgba(22, 26, 22, 118));
             }
         }
     }
+
+    int lean = (variant == 2) ? ((kind & 1) ? 1 : -1) : 0;
+    uint32_t sd = (uint32_t)(401u + kind * 53u + variant * 131u);
+
+    if (kind == 0) {
+        // BIRCH (Briza): silvery-white bark with black lenticels, twin-fork twigs, airy olive-gold clusters
+        int trunk_top = (variant == 1) ? 8 : 10;
+        for (int y = trunk_top; y <= base_y; y++) {
+            int tx = cx - 1 + ((base_y - y > 6) ? lean : 0);
+            uint32_t colL = ((y % 3) == 0) ? rgba(38, 40, 42, 255) : rgba(222, 222, 214, 255);
+            uint32_t colR = ((y % 4) == 1) ? rgba(48, 50, 50, 255) : rgba(182, 184, 176, 255);
+            put_px(a, ox, oy, tx,     y, sw, sh, colL);
+            put_px(a, ox, oy, tx + 1, y, sw, sh, colR);
+            if (variant == 2 && y <= base_y - 3 && y >= trunk_top + 2) {
+                // Twin-stem birch second slender trunk
+                int bx = cx + 2 - ((y - trunk_top) / 4);
+                put_px(a, ox, oy, bx, y, sw, sh, ((y % 3) == 1) ? rgba(44, 46, 46, 255) : rgba(206, 206, 198, 255));
+            }
+        }
+        // Root flare
+        put_px(a, ox, oy, cx - 2, base_y, sw, sh, rgba(84, 80, 72, 255));
+        put_px(a, ox, oy, cx + 1, base_y, sw, sh, rgba(64, 62, 56, 255));
+
+        float sc = (variant == 0) ? 1.0f : 1.12f;
+        draw_tree_lobe(a, ox, oy, sw, sh, (float)cx - 3.2f * sc + lean, (float)base_y - 12.5f * sc, 4.4f * sc, 4.0f * sc, 82, 98, 58, 134, 126, 72, 4, true, sd + 1u);
+        draw_tree_lobe(a, ox, oy, sw, sh, (float)cx + 3.0f * sc + lean, (float)base_y - 11.5f * sc, 4.2f * sc, 4.2f * sc, 72, 88, 52, 122, 114, 64, 4, true, sd + 7u);
+        draw_tree_lobe(a, ox, oy, sw, sh, (float)cx + lean * 0.5f,      (float)base_y - 16.0f * sc, 4.8f * sc, 4.5f * sc, 94, 110, 64, 148, 138, 80, 3, true, sd + 13u);
+        if (variant == 2) {
+            draw_tree_lobe(a, ox, oy, sw, sh, (float)cx + 4.5f, (float)base_y - 15.0f, 3.8f, 4.0f, 86, 102, 60, 142, 132, 76, 4, true, sd + 19u);
+        }
+        // White bark & slender branches peeking through airy lower crown
+        put_px(a, ox, oy, cx - 1 + lean, base_y - 11, sw, sh, rgba(218, 218, 210, 255));
+        put_px(a, ox, oy, cx - 1 + lean, base_y - 13, sw, sh, rgba(42, 44, 44, 255));
+        put_px(a, ox, oy, cx - 3 + lean, base_y - 12, sw, sh, rgba(196, 196, 188, 255));
+        put_px(a, ox, oy, cx + 2 + lean, base_y - 12, sw, sh, rgba(180, 182, 174, 255));
+    } else if (kind == 1) {
+        // PINE / SPRUCE (Smrk): reddish-brown trunk + 5 jagged swept coniferous bough tiers + sunlit tips
+        int trunk_h = (variant == 2) ? 7 : 5;
+        for (int y = base_y - trunk_h; y <= base_y; y++) {
+            put_px(a, ox, oy, cx - 1, y, sw, sh, rgba(84, 58, 42, 255));
+            put_px(a, ox, oy, cx,     y, sw, sh, rgba(64, 44, 32, 255));
+            put_px(a, ox, oy, cx + 1, y, sw, sh, rgba(42, 30, 22, 255));
+        }
+        put_px(a, ox, oy, cx - 2, base_y, sw, sh, rgba(62, 44, 32, 255));
+        int top_y = (variant == 0) ? 1 : ((variant == 1) ? 0 : 2);
+        int bot_canopy = base_y - (variant == 2 ? 6 : 4);
+        int span_h = bot_canopy - top_y;
+        int max_w = (sw / 2) - 1;
+        for (int y = top_y; y <= bot_canopy; y++) {
+            int rel = y - top_y;
+            int tier = rel / 4;
+            int in_tier = rel % 4;
+            int tier_w = (rel * max_w) / (span_h > 0 ? span_h : 1) + ((in_tier == 3) ? 2 : (in_tier == 2 ? 1 : 0));
+            if (variant == 2 && tier >= 2) tier_w += 1;
+            if (tier_w > max_w) tier_w = max_w;
+            int x_shift = (variant == 2 && rel < span_h / 2) ? lean : 0;
+            for (int dx = -tier_w; dx <= tier_w; dx++) {
+                int px = cx + dx + x_shift;
+                uint32_t h = hash2d(px, y, sd + 23u);
+                if (abs(dx) == tier_w && (h & 1u) && in_tier < 2) continue;
+                int shade = (dx < 0 ? 12 : -14) + ((in_tier == 0) ? -10 : (in_tier == 2 ? 8 : 0)) + ((int)(h % 9u) - 4);
+                // Sunlit sage-spruce needles on upper-left outer bough tips, deep blue-green interior shadows
+                uint32_t col = (dx < -tier_w / 2 && in_tier >= 1 && (h % 3u) == 0u)
+                             ? shade_rgb(66, 90, 68, shade)
+                             : shade_rgb(38, 58, 46, shade);
+                put_px(a, ox, oy, px, y, sw, sh, col);
+            }
+        }
+        // Dark brown branch underside hints between lower tiers
+        if (variant == 2) {
+            put_px(a, ox, oy, cx - 2, bot_canopy + 1, sw, sh, rgba(64, 46, 34, 255));
+            put_px(a, ox, oy, cx + 2, bot_canopy + 1, sw, sh, rgba(46, 34, 26, 255));
+        }
+    } else if (kind == 2) {
+        // OAK (Dub): thick gnarled buttressed trunk + spreading crooked limbs + 5-6 irregular russet-olive crown lobes
+        for (int y = base_y - 10; y <= base_y; y++) {
+            int tx = cx - 1 + ((y < base_y - 5) ? lean : 0);
+            put_px(a, ox, oy, tx - 1, y, sw, sh, rgba(72, 58, 46, 255));
+            put_px(a, ox, oy, tx,     y, sw, sh, rgba(90, 72, 56, 255));
+            put_px(a, ox, oy, tx + 1, y, sw, sh, rgba(56, 44, 34, 255));
+        }
+        // Buttressed gnarled roots
+        put_px(a, ox, oy, cx - 3, base_y, sw, sh, rgba(62, 50, 40, 255));
+        put_px(a, ox, oy, cx + 2, base_y, sw, sh, rgba(44, 36, 28, 255));
+        // Forking dark limbs under canopy
+        put_px(a, ox, oy, cx - 3, base_y - 9, sw, sh, rgba(68, 54, 42, 255));
+        put_px(a, ox, oy, cx - 4, base_y - 10, sw, sh, rgba(58, 46, 36, 255));
+        put_px(a, ox, oy, cx + 2, base_y - 9, sw, sh, rgba(52, 42, 32, 255));
+        put_px(a, ox, oy, cx + 3, base_y - 10, sw, sh, rgba(44, 34, 26, 255));
+
+        float sc = (variant == 0) ? 1.0f : 1.12f;
+        draw_tree_lobe(a, ox, oy, sw, sh, (float)cx - 4.4f * sc, (float)base_y - 12.0f * sc, 4.8f * sc, 3.8f * sc, 62, 76, 46, 102, 78, 48, 3, false, sd + 3u);
+        draw_tree_lobe(a, ox, oy, sw, sh, (float)cx + 4.4f * sc, (float)base_y - 11.5f * sc, 4.8f * sc, 3.8f * sc, 52, 66, 42, 88, 68, 42, 3, false, sd + 9u);
+        draw_tree_lobe(a, ox, oy, sw, sh, (float)cx + lean,      (float)base_y - 14.5f * sc, 5.4f * sc, 4.2f * sc, 68, 84, 50, 114, 88, 52, 4, false, sd + 17u);
+        draw_tree_lobe(a, ox, oy, sw, sh, (float)cx - 2.2f * sc + lean, (float)base_y - 16.5f * sc, 4.2f * sc, 3.4f * sc, 78, 94, 56, 126, 98, 58, 4, false, sd + 29u);
+        if (variant >= 1) {
+            draw_tree_lobe(a, ox, oy, sw, sh, (float)cx + 2.8f + lean, (float)base_y - 16.8f, 3.8f, 3.2f, 64, 80, 48, 106, 82, 48, 4, false, sd + 37u);
+        }
+        // Dark interior branch shadow peeking under main fork
+        put_px(a, ox, oy, cx - 1, base_y - 10, sw, sh, rgba(64, 50, 38, 255));
+        put_px(a, ox, oy, cx,     base_y - 10, sw, sh, rgba(46, 36, 28, 255));
+    } else {
+        // LINDEN (Lipa — urban avenue & park tree): iron base grate + neat straight dark trunk + layered sage-emerald dome
+        for (int dx = -2; dx <= 2; dx++) {
+            put_px(a, ox, oy, cx + dx, base_y + 1, sw, sh, rgba(58, 62, 66, 255)); /* wrought-iron tree grate */
+        }
+        for (int y = base_y - 11; y <= base_y; y++) {
+            put_px(a, ox, oy, cx - 1, y, sw, sh, rgba(84, 74, 62, 255));
+            put_px(a, ox, oy, cx,     y, sw, sh, rgba(62, 54, 46, 255));
+            put_px(a, ox, oy, cx + 1, y, sw, sh, rgba(46, 40, 34, 255));
+        }
+        float sc = (variant == 0) ? 1.0f : 1.12f;
+        draw_tree_lobe(a, ox, oy, sw, sh, (float)cx - 3.2f * sc, (float)base_y - 13.0f * sc, 4.4f * sc, 4.2f * sc, 66, 88, 60, 86, 108, 72, 4, false, sd + 5u);
+        draw_tree_lobe(a, ox, oy, sw, sh, (float)cx + 3.2f * sc, (float)base_y - 12.6f * sc, 4.2f * sc, 4.0f * sc, 56, 76, 52, 74, 94, 64, 4, false, sd + 11u);
+        draw_tree_lobe(a, ox, oy, sw, sh, (float)cx + lean * 0.5f, (float)base_y - 16.2f * sc, 4.8f * sc, 4.4f * sc, 74, 98, 66, 98, 120, 78, 3, false, sd + 21u);
+        if (variant == 1) {
+            draw_tree_lobe(a, ox, oy, sw, sh, (float)cx, (float)base_y - 19.5f, 3.6f, 3.2f, 84, 108, 72, 110, 130, 84, 3, false, sd + 31u);
+        }
+    }
+}
+
+static void draw_tree_sprite(atlas_t* a, sprite_id_t id, int ox, int oy, int kind) {
+    // Preserve exact 22x26 rects at y=178 while applying detailed multi-lobe tree overhaul
+    draw_tree_detailed(a, id, ox, oy, 22, 26, kind, 0);
 }
 
 static void draw_stump_and_props(atlas_t* a, int ox_stump, int oy) {
@@ -952,6 +1049,7 @@ static void draw_iso_building(
     if (bkind == 0) {
         if (variant == 1) { wr = 138; wg = 98; wb = 86; rr = 58; rg = 70; rb = 68; }      /* dusty terracotta + oxidized roof */
         else if (variant == 2) { wr = 132; wg = 136; wb = 132; rr = 54; rg = 56; rb = 60; } /* cold Prague stone-grey */
+        else if (variant == 3) { wr = 146; wg = 152; wb = 134; rr = 58; rg = 82; rb = 76; } /* Art Nouveau sage-cream + verdigris */
     } else if (bkind == 1) {
         wr = 134; wg = 128; wb = 114; rr = 96; rg = 66; rb = 54; /* weathered suburban cottage */
     } else if (bkind == 2) {
@@ -995,27 +1093,62 @@ static void draw_iso_building(
                 col = rgba(36, 34, 34, 255); /* blast crack */
             }
 
-            // Stone horizontal stringcourse cornices on Vinohrady houses (between floors!)
+            // Stone horizontal stringcourse cornices, rusticated plinth & rainwater downspout
             int h_from_bot = bot_y - py;
-            if (bkind == 0 && (h_from_bot == 5 || h_from_bot == 11 || h_from_bot == wall_h - 1)) {
-                col = shade_rgb(wr, wg, wb, shade_base + 18);
+            if (bkind == 0) {
+                if (h_from_bot <= 4) {
+                    /* Rusticated stone ground floor plinth with horizontal ashlar grooves */
+                    col = shade_rgb(wr, wg, wb, shade_base - 14 + ((h_from_bot & 1) ? 6 : -6) + n);
+                }
+                if (h_from_bot == 5 || h_from_bot == 11 || h_from_bot == wall_h - 1) {
+                    col = shade_rgb(wr, wg, wb, shade_base + 20);
+                } else if (h_from_bot == wall_h - 2) {
+                    col = shade_rgb(wr, wg, wb, shade_base - 16); /* under-eave shadow */
+                }
+                if (adx == half_w - 1) {
+                    col = shade_rgb(76, 80, 84, shade_base / 2); /* vertical metal downspout */
+                }
             }
 
-            // Windows / firing slits
+            // Windows, stone sills/lintels, shopfront awnings, wrought-iron balconies & battle soot
             if (bkind == 0) {
-                // 3-story multi-window Vinohrady facade!
+                bool win_col = (adx >= 2 && adx <= half_w - 2) && (((adx - 2) % 4) < 2);
                 bool win_row = (h_from_bot == 2 || h_from_bot == 3 ||
                                 h_from_bot == 7 || h_from_bot == 8 ||
                                 h_from_bot == 13 || h_from_bot == 14);
-                bool win_col = (adx >= 2 && adx <= half_w - 2) && (((adx - 2) % 4) < 2);
-                if (win_row && win_col && py > top_y + 1) {
+                bool sill_row = (h_from_bot == 6 || h_from_bot == 12);
+                bool lintel_row = (h_from_bot == 9 || h_from_bot == 15);
+                // Ground-floor arched entry / striped shopfront awning on left-front facade
+                if (is_left && adx >= 5 && adx <= 9 && h_from_bot <= 4 && py > top_y + 1) {
+                    if (h_from_bot == 4) {
+                        /* Striped shopfront awning (crimson/cream or olive/cream) */
+                        bool stripe = ((adx & 1) == 0);
+                        col = (variant == 1 || variant == 3)
+                            ? (stripe ? rgba(132, 62, 56, 255) : rgba(204, 194, 174, 255))
+                            : (stripe ? rgba(62, 88, 72, 255) : rgba(196, 190, 172, 255));
+                    } else if (adx == 7 && h_from_bot <= 3) {
+                        col = rgba(30, 28, 26, 255); /* arched doorway recess */
+                    } else {
+                        col = (stage >= 1) ? rgba(24, 24, 26, 255) : rgba(54, 62, 68, 255);
+                    }
+                } else if (win_row && win_col && py > top_y + 1) {
                     if (stage == 2 && h_from_bot <= 3 && (h & 3u) == 0u) {
-                        col = rgba(224, 102, 34, 255); /* Stalingrad glowing embers in ground floor */
+                        col = rgba(224, 102, 34, 255); /* Stalingrad glowing embers */
                     } else if (stage >= 1) {
                         col = rgba(22, 22, 24, 255); /* blown-out black window cavity */
+                    } else if (h_from_bot == 7 && ((adx - 2) % 4) == 0 && (variant == 0 || variant == 3) && is_left) {
+                        col = rgba(206, 166, 94, 255); /* occasional dim warm curtained window */
                     } else {
-                        col = is_left ? rgba(44, 52, 58, 255) : rgba(30, 36, 42, 255);
+                        bool pane_hi = (((adx - 2) % 4) == 0 && (h_from_bot == 3 || h_from_bot == 8 || h_from_bot == 14));
+                        col = is_left ? (pane_hi ? rgba(64, 76, 86, 255) : rgba(40, 48, 56, 255))
+                                      : rgba(28, 34, 40, 255);
                     }
+                } else if (sill_row && win_col && py > top_y + 1) {
+                    col = shade_rgb(wr, wg, wb, shade_base + 24); /* pale stone windowsill */
+                } else if (lintel_row && win_col && py > top_y + 1) {
+                    col = (stage >= 1) ? rgba(32, 30, 30, 255) : shade_rgb(wr, wg, wb, shade_base - 18); /* lintel / soot plume */
+                } else if (stage == 0 && h_from_bot == 6 && adx >= 4 && adx <= 8 && (variant == 2 || variant == 3)) {
+                    col = rgba(40, 44, 48, 255); /* wrought-iron 2nd floor balcony rail */
                 }
             } else if (bkind == 2) {
                 // Concrete bunker horizontal dark firing embrasure + sandbag apron at base
@@ -1063,12 +1196,24 @@ static void draw_iso_building(
                     continue;
                 }
                 int rsh = (dx < 0 ? 8 : -10) + n;
-                // Corrugated seams on warehouse roof
+                // Tile-course / slate ribbing on roofs + corrugated warehouse seams
+                if (bkind == 0 && ((dy & 1) == 0)) rsh -= 6;
                 if (bkind == 4 && ((dx + dy) & 3) == 0) rsh -= 12;
                 put_px(a, ox, oy, px, py, sw, sh, shade_rgb(rr, rg, rb, rsh));
             }
         }
-        // Brick chimney on Vinohrady house & Canteen
+        // Mansard roof dormer windows on Vinohrady townhouses
+        if (bkind == 0 && stage == 0) {
+            int dy_d = roof_base - half_h - 1;
+            for (int side = -1; side <= 1; side += 2) {
+                int dx_d = cx + side * 5;
+                put_px(a, ox, oy, dx_d,     dy_d - 1, sw, sh, shade_rgb(wr, wg, wb, side < 0 ? 10 : -14));
+                put_px(a, ox, oy, dx_d + 1, dy_d - 1, sw, sh, shade_rgb(wr, wg, wb, side < 0 ? 6 : -18));
+                put_px(a, ox, oy, dx_d,     dy_d,     sw, sh, rgba(38, 46, 54, 255));
+                put_px(a, ox, oy, dx_d + 1, dy_d,     sw, sh, rgba(28, 34, 42, 255));
+            }
+        }
+        // Brick chimney + terracotta chimney pot on Vinohrady house & Canteen
         if (bkind == 0 || bkind == 3) {
             int chx = cx + (variant == 1 ? -4 : 3);
             int chy = roof_base - half_h - 6;
@@ -1076,6 +1221,7 @@ static void draw_iso_building(
                 put_px(a, ox, oy, chx, y, sw, sh, rgba(112, 68, 56, 255));
                 put_px(a, ox, oy, chx + 1, y, sw, sh, rgba(84, 52, 44, 255));
             }
+            put_px(a, ox, oy, chx, chy - 1, sw, sh, rgba(148, 92, 72, 255)); /* terracotta pot */
         }
     } else {
         // Stage 2 SHELL: dark burnt interior floor + glowing ember pit visible inside jagged walls!
@@ -1515,18 +1661,30 @@ static void draw_m3app_building(
                     col = (adx == 5 || h_from_bot == 6) ? rgba(42, 32, 24, 255) : rgba(64, 48, 34, 255);
                 }
             } else if (btype == 2) {
-                // 4-story ornate Vinohrady corner block: protruding central bay pillar + floor cornices + 4 rows of windows
-                if (adx <= 2) col = shade_rgb(wr, wg, wb, shade_base + 12); /* central corner bay turret */
+                // 4-story ornate Vinohrady corner block: rusticated shopfront plinth, corner bay turret, cornices, sills, balconies & 4 window rows
+                if (h_from_bot <= 4) col = shade_rgb(wr, wg, wb, shade_base - 14 + ((h_from_bot & 1) ? 5 : -5) + n);
+                if (adx <= 2) col = shade_rgb(wr, wg, wb, shade_base + 14); /* central corner bay turret */
                 if (h_from_bot == 5 || h_from_bot == 10 || h_from_bot == 15 || h_from_bot == wall_h - 1) {
-                    col = shade_rgb(wr, wg, wb, shade_base + 18);
+                    col = shade_rgb(wr, wg, wb, shade_base + 20);
                 }
                 bool win_row = (h_from_bot == 2 || h_from_bot == 3 || h_from_bot == 7 || h_from_bot == 8 ||
                                 h_from_bot == 12 || h_from_bot == 13 || h_from_bot == 17 || h_from_bot == 18);
                 bool win_col = (adx >= 3 && adx <= half_w - 2) && (((adx - 3) % 4) < 2);
-                if (win_row && win_col && py > top_y + 1) {
+                bool sill_row = (h_from_bot == 6 || h_from_bot == 11 || h_from_bot == 16);
+                bool lintel_row = (h_from_bot == 9 || h_from_bot == 14 || h_from_bot == 19);
+                if (is_left && adx >= 4 && adx <= 8 && h_from_bot == 4 && py > top_y + 1) {
+                    col = ((adx & 1) == 0) ? rgba(132, 62, 54, 255) : rgba(206, 198, 178, 255); /* shopfront awning */
+                } else if (win_row && win_col && py > top_y + 1) {
                     if (stage == 2 && h_from_bot <= 3 && (h & 3u) == 0u) col = rgba(224, 102, 34, 255);
                     else if (stage >= 1) col = rgba(22, 22, 24, 255);
-                    else col = is_left ? rgba(44, 52, 58, 255) : rgba(30, 36, 42, 255);
+                    else if (h_from_bot == 12 && ((adx - 3) % 4) == 0 && is_left && variant == 0) col = rgba(212, 172, 98, 255);
+                    else col = is_left ? rgba(48, 58, 66, 255) : rgba(28, 34, 40, 255);
+                } else if (sill_row && win_col && py > top_y + 1) {
+                    col = shade_rgb(wr, wg, wb, shade_base + 24);
+                } else if (lintel_row && win_col && py > top_y + 1) {
+                    col = (stage >= 1) ? rgba(30, 28, 28, 255) : shade_rgb(wr, wg, wb, shade_base - 18);
+                } else if (stage == 0 && (h_from_bot == 11 || h_from_bot == 16) && adx <= 3) {
+                    col = rgba(38, 42, 46, 255); /* corner wrought-iron balcony */
                 }
             } else {
                 // 2x2 Brick Factory: tall multi-pane industrial factory windows & brick pilasters
@@ -2469,6 +2627,390 @@ static void draw_hq_building(atlas_t* a, sprite_id_t id, int ox, int oy, int sta
     }
 }
 
+// 2x2 Military Barracks (56x44 x 3 stages): drill-hall, arched portico, sandbag guardhouse, pitched slate roof & flag mast
+static void draw_barracks_building(atlas_t* a, sprite_id_t id, int ox, int oy, int stage) {
+    const int sw = 56, sh = 44;
+    const int cx = 28;
+    const int base_y = 40;
+    const int half_w = 24;
+    const int half_h = 12;
+    const int wall_h = 14;
+    register_rect(a, id, ox, oy, sw, sh, (float)cx, (float)(base_y - half_h));
+
+    // 1. Stone/khaki military barracks walls with two rows of tall regimental windows & arched portico
+    for (int dx = -half_w; dx <= half_w; dx++) {
+        int px = cx + dx;
+        int adx = abs(dx);
+        int bot_y = base_y - (adx / 2);
+        int lh = wall_h;
+        if (stage == 2) {
+            uint32_t jh = hash2d(dx + 53, 31, 5107u);
+            lh = wall_h - (4 + (int)(jh % 7u));
+            if (lh < 4) lh = 4;
+        }
+        bool right_face = (dx > 0);
+        for (int dy = 0; dy < lh; dy++) {
+            int py = bot_y - dy;
+            if (py < 2 || py >= sh) continue;
+            uint32_t nh = hash2d(px, py, 5171u);
+            int shade = (right_face ? -26 : 10) + ((int)(nh % 7u) - 3);
+            if (dy <= 2) shade -= 12; /* heavy stone foundation */
+            if (dy == 6 || dy == lh - 1) shade += 16; /* floor belt & cornice */
+            if (stage >= 1 && (hash2d(px / 2, py / 2, 5233u) % 7u) == 0u) shade -= 28;
+
+            uint8_t cr = hq_clamp_u8(146 + shade);
+            uint8_t cg = hq_clamp_u8(140 + shade);
+            uint8_t cb = hq_clamp_u8(116 + shade);
+
+            // Sandbagged guard post at front corner (|dx| <= 4, dy <= 4)
+            if (adx <= 4 && dy >= 1 && dy <= 4) {
+                int sbs = (right_face ? -16 : 8) + (((px + dy * 2) % 3 == 0) ? -10 : 0);
+                cr = hq_clamp_u8(142 + sbs);
+                cg = hq_clamp_u8(128 + sbs);
+                cb = hq_clamp_u8(98 + sbs);
+            }
+            // Arched regimental main doorway portico on left-front wall (dx in -15..-10)
+            if (dx >= -15 && dx <= -10 && dy >= 1 && dy <= 8) {
+                if (dx == -15 || dx == -10 || dy == 8) {
+                    cr = 176; cg = 170; cb = 152; /* stone arch surround */
+                } else {
+                    cr = 32; cg = 34; cb = 36;    /* shadowed drill-hall entry */
+                }
+            } else if ((dy == 3 || dy == 4 || dy == 9 || dy == 10) && adx >= 5 && adx <= 21 && ((adx % 4) < 2)) {
+                if (stage == 2 && dy <= 4 && (nh & 3u) == 0u) { cr = 222; cg = 98; cb = 32; }
+                else if (stage >= 1) { cr = 24; cg = 24; cb = 26; }
+                else { cr = right_face ? 30 : 46; cg = right_face ? 38 : 56; cb = right_face ? 44 : 64; }
+            }
+            put_px(a, ox, oy, px, py, sw, sh, rgba(cr, cg, cb, 255));
+        }
+    }
+
+    // 2. Pitched olive-slate military roof with ridge cupola vent & regimental flag mast
+    if (stage < 2) {
+        int roof_base = base_y - wall_h;
+        for (int dy = -half_h; dy <= half_h; dy++) {
+            int max_x = half_w - abs(dy) * 2;
+            for (int dx = -max_x; dx <= max_x; dx++) {
+                int px = cx + dx;
+                int dist_edge = max_x - abs(dx);
+                int lift = (dist_edge * 7) / half_w;
+                if (lift > 5) lift = 5;
+                int py = roof_base - half_h + dy - lift;
+                if (py < 2 || py >= sh - 1) continue;
+                uint32_t h = hash2d(px, py, 5309u);
+                if (stage == 1 && dx >= -6 && dx <= 4 && dy >= -2 && dy <= 2 && (h % 3u) != 0u) {
+                    put_px(a, ox, oy, px, py, sw, sh, ((dx + dy) & 1) ? rgba(28, 24, 22, 255) : rgba(78, 56, 38, 255));
+                    continue;
+                }
+                int rsh = (dx < 0 ? 10 : -12) + ((dy & 1) ? -5 : 4) + ((int)(h % 7u) - 3);
+                put_px(a, ox, oy, px, py, sw, sh, shade_rgb(76, 84, 72, rsh));
+            }
+        }
+        // Central roof chevron emblem & ventilation ridge
+        int rcy = roof_base - half_h - 4;
+        for (int dx = -5; dx <= 5; dx++) {
+            put_px(a, ox, oy, cx + dx, rcy,     sw, sh, rgba(164, 168, 158, 255));
+            put_px(a, ox, oy, cx + dx, rcy + 1, sw, sh, rgba(108, 114, 106, 255));
+        }
+        // White infantry chevron stripe on roof
+        for (int k = 0; k <= 3; k++) {
+            put_px(a, ox, oy, cx - k, rcy + 2 + k / 2, sw, sh, rgba(238, 236, 218, 255));
+            put_px(a, ox, oy, cx + k, rcy + 2 + k / 2, sw, sh, rgba(238, 236, 218, 255));
+        }
+        // Regimental flag mast on front-right roof corner
+        int mx = cx + 8;
+        int m_top = (stage == 0) ? 3 : 8;
+        for (int y = m_top; y <= rcy + 4; y++) put_px(a, ox, oy, mx, y, sw, sh, rgba(202, 206, 208, 255));
+        for (int fy = 0; fy < 3; fy++) {
+            for (int fx = 1; fx <= 7 - fy; fx++) {
+                put_px(a, ox, oy, mx + fx, m_top + fy, sw, sh, rgba(234, 232, 216, 255));
+            }
+        }
+    } else {
+        int floor_y = base_y - half_h + 1;
+        for (int dy = -6; dy <= 6; dy++) {
+            for (int dx = -15; dx <= 15; dx++) {
+                if (abs(dx) + abs(dy) * 2 > 17) continue;
+                uint32_t h = hash2d(cx + dx, floor_y + dy, 5413u);
+                uint32_t c = ((h % 11u) == 0u) ? rgba(216, 94, 30, 255) : rgba(38, 34, 32, 255);
+                put_px(a, ox, oy, cx + dx, floor_y + dy, sw, sh, c);
+            }
+        }
+    }
+    for (int y = 1; y < sh - 1; y++) {
+        for (int x = 1; x < sw - 1; x++) {
+            if ((get_px(a, ox, oy, x, y, sw, sh) >> 24) == 0u) continue;
+            bool edge = (get_px(a, ox, oy, x - 1, y, sw, sh) >> 24) == 0u ||
+                        (get_px(a, ox, oy, x + 1, y, sw, sh) >> 24) == 0u ||
+                        (get_px(a, ox, oy, x, y - 1, sw, sh) >> 24) == 0u;
+            if (edge) put_px(a, ox, oy, x, y, sw, sh, rgba(26, 28, 30, 255));
+        }
+    }
+}
+
+// 2x2 Heavy Tank Factory (56x46 x 3 stages): armored concrete/brick hall, twin vehicle bay doors, gantry crane, sawtooth roof & twin stacks
+static void draw_tank_factory_building(atlas_t* a, sprite_id_t id, int ox, int oy, int stage) {
+    const int sw = 56, sh = 46;
+    const int cx = 28;
+    const int base_y = 42;
+    const int half_w = 24;
+    const int half_h = 12;
+    const int wall_h = 17;
+    register_rect(a, id, ox, oy, sw, sh, (float)cx, (float)(base_y - half_h));
+
+    // 1. Heavy steel-ribbed concrete & brick assembly walls + twin wide armored tank bay doors
+    for (int dx = -half_w; dx <= half_w; dx++) {
+        int px = cx + dx;
+        int adx = abs(dx);
+        int bot_y = base_y - (adx / 2);
+        int lh = wall_h;
+        if (stage == 2) {
+            uint32_t jh = hash2d(dx + 83, 47, 6101u);
+            lh = wall_h - (5 + (int)(jh % 8u));
+            if (lh < 5) lh = 5;
+        }
+        bool right_face = (dx > 0);
+        for (int dy = 0; dy < lh; dy++) {
+            int py = bot_y - dy;
+            if (py < 2 || py >= sh) continue;
+            uint32_t nh = hash2d(px, py, 6197u);
+            int shade = (right_face ? -28 : 10) + ((int)(nh % 9u) - 4);
+            if (dy <= 3) shade -= 14;
+            if (dy == lh - 1) shade += 14;
+            if ((adx % 8) == 0) shade += 12; /* reinforced concrete structural buttress */
+            if (stage >= 1 && (hash2d(px / 2, py / 2, 6229u) % 7u) == 0u) shade -= 30;
+
+            uint8_t cr = hq_clamp_u8(126 + shade);
+            uint8_t cg = hq_clamp_u8(124 + shade);
+            uint8_t cb = hq_clamp_u8(118 + shade);
+            // Red-brick industrial upper wall course
+            if (dy >= 9 && dy <= 14) {
+                cr = hq_clamp_u8(128 + shade);
+                cg = hq_clamp_u8(84 + shade);
+                cb = hq_clamp_u8(68 + shade);
+            }
+
+            // Twin tall heavy armored tank bay doors on left-front wall (-20..-13 and -10..-3)
+            bool bay1 = (dx >= -20 && dx <= -13 && dy >= 1 && dy <= 10);
+            bool bay2 = (dx >= -10 && dx <= -3  && dy >= 1 && dy <= 10);
+            if (bay1 || bay2) {
+                if (dy == 10) {
+                    /* Yellow/black industrial caution lintel stripe! */
+                    bool yel = ((px & 1) == 0);
+                    cr = yel ? 216 : 36; cg = yel ? 172 : 36; cb = yel ? 54 : 38;
+                } else if (dy == 9) {
+                    cr = 62; cg = 66; cb = 72; /* steel roller shutter lip */
+                } else {
+                    /* Deep shadowed tank assembly bay interior with armored silhouette glint */
+                    bool glint = (dy >= 3 && dy <= 5 && ((dx == -17 || dx == -16 || dx == -7 || dx == -6)));
+                    cr = glint ? 74 : 24; cg = glint ? 78 : 26; cb = glint ? 74 : 30;
+                }
+            } else if (right_face && dy >= 5 && dy <= 12 && (adx % 6) >= 2 && (adx % 6) <= 4) {
+                // Tall industrial factory windows on right wall
+                if (stage == 2 && dy <= 7 && (nh & 3u) == 0u) { cr = 228; cg = 100; cb = 32; }
+                else if (stage >= 1) { cr = 22; cg = 22; cb = 24; }
+                else { cr = 40; cg = 50; cb = 58; }
+            }
+            put_px(a, ox, oy, px, py, sw, sh, rgba(cr, cg, cb, 255));
+        }
+    }
+
+    // 2. Sawtooth industrial skylight roof + overhead yellow-steel gantry crane beam + twin heavy smokestacks
+    if (stage < 2) {
+        int roof_base = base_y - wall_h;
+        for (int dy = -half_h; dy <= half_h; dy++) {
+            int max_x = half_w - abs(dy) * 2;
+            for (int dx = -max_x; dx <= max_x; dx++) {
+                int px = cx + dx;
+                int tooth = ((dx + 24) % 8);
+                int lift = (tooth < 5) ? tooth : (8 - tooth);
+                int py = roof_base - half_h + dy - lift;
+                if (py < 2 || py >= sh - 1) continue;
+                uint32_t h = hash2d(px, py, 6311u);
+                if (stage == 1 && dx >= -5 && dx <= 5 && dy >= -2 && dy <= 2 && (h % 3u) != 0u) {
+                    put_px(a, ox, oy, px, py, sw, sh, ((dx + dy) & 1) ? rgba(28, 24, 22, 255) : rgba(74, 56, 42, 255));
+                    continue;
+                }
+                if (tooth == 4) {
+                    put_px(a, ox, oy, px, py, sw, sh, rgba(124, 144, 158, 255)); /* bright skylight glass */
+                    continue;
+                }
+                int rsh = (dx < 0 ? 8 : -12) + ((int)(h % 9u) - 4);
+                put_px(a, ox, oy, px, py, sw, sh, shade_rgb(70, 74, 80, rsh));
+            }
+        }
+        // Overhead yellow-ochre steel gantry crane beam projecting over front bay apron
+        int gy = roof_base - 1;
+        for (int gx = cx - 21; gx <= cx - 2; gx++) {
+            put_px(a, ox, oy, gx, gy,     sw, sh, rgba(206, 164, 62, 255));
+            put_px(a, ox, oy, gx, gy + 1, sw, sh, rgba(128, 100, 38, 255));
+        }
+        // Twin industrial smokestacks on rear-right & rear-left corners
+        int stacks[2] = { cx - 10, cx + 10 };
+        for (int si = 0; si < 2; si++) {
+            int stx = stacks[si];
+            int st_top = (stage == 0) ? (si == 0 ? 1 : 3) : 9;
+            for (int y = st_top; y <= roof_base - 4; y++) {
+                int hw = (y < st_top + 6) ? 1 : 2;
+                for (int dx = -hw; dx <= hw; dx++) {
+                    uint32_t c = (y <= st_top + 1) ? rgba(44, 44, 46, 255)
+                               : ((dx <= 0) ? rgba(124, 72, 58, 255) : rgba(84, 48, 40, 255));
+                    put_px(a, ox, oy, stx + dx, y, sw, sh, c);
+                }
+            }
+        }
+    } else {
+        int floor_y = base_y - half_h + 1;
+        for (int dy = -6; dy <= 6; dy++) {
+            for (int dx = -16; dx <= 16; dx++) {
+                if (abs(dx) + abs(dy) * 2 > 18) continue;
+                uint32_t h = hash2d(cx + dx, floor_y + dy, 6421u);
+                uint32_t c = ((h % 10u) == 0u) ? rgba(226, 98, 30, 255) : rgba(36, 32, 32, 255);
+                put_px(a, ox, oy, cx + dx, floor_y + dy, sw, sh, c);
+            }
+        }
+        // Snapped twin smokestack stubs
+        for (int y = 16; y <= base_y - 14; y++) {
+            for (int dx = -2; dx <= 1; dx++) {
+                put_px(a, ox, oy, cx - 10 + dx, y, sw, sh, (dx <= 0) ? rgba(96, 56, 46, 255) : rgba(62, 38, 32, 255));
+            }
+        }
+    }
+    for (int y = 1; y < sh - 1; y++) {
+        for (int x = 1; x < sw - 1; x++) {
+            if ((get_px(a, ox, oy, x, y, sw, sh) >> 24) == 0u) continue;
+            bool edge = (get_px(a, ox, oy, x - 1, y, sw, sh) >> 24) == 0u ||
+                        (get_px(a, ox, oy, x + 1, y, sw, sh) >> 24) == 0u ||
+                        (get_px(a, ox, oy, x, y - 1, sw, sh) >> 24) == 0u;
+            if (edge) put_px(a, ox, oy, x, y, sw, sh, rgba(24, 26, 28, 255));
+        }
+    }
+}
+
+// 4 new urban street detail props (y=816): Streetlamp, Barricade, Kiosk, Town-Square Fountain
+static void draw_urban_detail_props(atlas_t* a, int ox0, int oy) {
+    // 1. SPR_PROP_STREETLAMP (12x22 at ox0, pivot (6, 20)): cast-iron Prague lamp post + warm lantern
+    int ox = ox0;
+    register_rect(a, SPR_PROP_STREETLAMP, ox, oy, 12, 22, 6.0f, 20.0f);
+    for (int dx = -2; dx <= 2; dx++) put_px(a, ox, oy, 6 + dx, 20, 12, 22, rgba(28, 30, 32, 160));
+    for (int y = 16; y <= 19; y++) {
+        put_px(a, ox, oy, 5, y, 12, 22, rgba(64, 68, 72, 255));
+        put_px(a, ox, oy, 6, y, 12, 22, rgba(44, 48, 52, 255));
+    }
+    for (int y = 5; y <= 15; y++) {
+        put_px(a, ox, oy, 5, y, 12, 22, rgba(56, 62, 66, 255));
+        put_px(a, ox, oy, 6, y, 12, 22, rgba(36, 40, 44, 255));
+    }
+    // Ornate curved bracket + lantern cap & glowing amber glass
+    put_px(a, ox, oy, 4, 4, 12, 22, rgba(50, 56, 60, 255));
+    put_px(a, ox, oy, 5, 3, 12, 22, rgba(50, 56, 60, 255));
+    put_px(a, ox, oy, 6, 3, 12, 22, rgba(72, 78, 82, 255));
+    put_px(a, ox, oy, 7, 4, 12, 22, rgba(50, 56, 60, 255));
+    put_px(a, ox, oy, 4, 5, 12, 22, rgba(236, 194, 96, 255));
+    put_px(a, ox, oy, 5, 5, 12, 22, rgba(252, 228, 146, 255));
+    put_px(a, ox, oy, 6, 5, 12, 22, rgba(252, 228, 146, 255));
+    put_px(a, ox, oy, 7, 5, 12, 22, rgba(220, 174, 82, 255));
+    put_px(a, ox, oy, 5, 6, 12, 22, rgba(236, 194, 96, 255));
+    put_px(a, ox, oy, 6, 6, 12, 22, rgba(212, 166, 76, 255));
+    put_px(a, ox, oy, 5, 2, 12, 22, rgba(44, 48, 52, 255));
+
+    // 2. SPR_PROP_BARRICADE (26x16 at ox0+16, pivot (13, 12)): urban sandbags + timber beams + steel spikes
+    ox = ox0 + 16;
+    register_rect(a, SPR_PROP_BARRICADE, ox, oy, 26, 16, 13.0f, 12.0f);
+    for (int x = 3; x <= 22; x++) {
+        int y0 = 11 - (abs(x - 13) / 4);
+        put_px(a, ox, oy, x, y0 + 2, 26, 16, rgba(28, 28, 30, 150));
+        // Lower cobble & sandbag rampart
+        for (int dy = 0; dy <= 3; dy++) {
+            uint32_t h = hash2d(x, y0 - dy, 7103u);
+            uint32_t c = ((x + dy * 2) % 4 == 0) ? rgba(92, 84, 68, 255)
+                       : ((h & 1u) ? rgba(138, 124, 96, 255) : rgba(114, 102, 78, 255));
+            put_px(a, ox, oy, x, y0 - dy, 26, 16, c);
+        }
+    }
+    // Overturned heavy timber planks & dark steel cheval-de-frise spikes
+    for (int x = 5; x <= 20; x++) {
+        int y = 6 + (x - 5) / 5;
+        put_px(a, ox, oy, x, y,     26, 16, rgba(112, 84, 54, 255));
+        put_px(a, ox, oy, x, y + 1, 26, 16, rgba(72, 52, 34, 255));
+    }
+    for (int k = 0; k < 4; k++) {
+        int sx = 6 + k * 4;
+        for (int d = 0; d < 4; d++) {
+            put_px(a, ox, oy, sx + d, 3 + d, 26, 16, rgba(84, 90, 96, 255));
+            put_px(a, ox, oy, sx + 3 - d, 3 + d, 26, 16, rgba(52, 56, 62, 255));
+        }
+    }
+
+    // 3. SPR_PROP_KIOSK (22x22 at ox0+46, pivot (11, 18)): Prague octagonal newsstand with awning & verdigris cupola
+    ox = ox0 + 46;
+    register_rect(a, SPR_PROP_KIOSK, ox, oy, 22, 22, 11.0f, 18.0f);
+    for (int dx = -6; dx <= 6; dx++) {
+        int bot_y = 18 - abs(dx) / 3;
+        bool left = (dx <= 0);
+        for (int dy = 0; dy <= 9; dy++) {
+            int py = bot_y - dy;
+            uint32_t c;
+            if (dy <= 3) {
+                c = left ? rgba(88, 66, 48, 255) : rgba(62, 46, 34, 255); /* dark timber paneling */
+            } else if (dy <= 7 && abs(dx) <= 4) {
+                c = left ? rgba(214, 186, 124, 255) : rgba(142, 124, 92, 255); /* warm display window */
+            } else if (dy == 8) {
+                c = ((dx & 1) == 0) ? rgba(154, 58, 52, 255) : rgba(220, 212, 192, 255); /* striped awning */
+            } else {
+                c = left ? rgba(112, 86, 62, 255) : rgba(76, 58, 42, 255);
+            }
+            put_px(a, ox, oy, 11 + dx, py, 22, 22, c);
+        }
+    }
+    // Verdigris copper dome cap + spire finial
+    for (int dy = 0; dy <= 5; dy++) {
+        int hw = 6 - dy;
+        for (int dx = -hw; dx <= hw; dx++) {
+            uint32_t c = (dx <= 0) ? rgba(78, 124, 108, 255) : rgba(52, 88, 76, 255);
+            put_px(a, ox, oy, 11 + dx, 8 - dy, 22, 22, c);
+        }
+    }
+    put_px(a, ox, oy, 11, 2, 22, 22, rgba(212, 196, 134, 255));
+
+    // 4. SPR_PROP_FOUNTAIN (26x18 at ox0+72, pivot (13, 14)): stone plaza fountain basin with water & pedestal spray
+    ox = ox0 + 72;
+    register_rect(a, SPR_PROP_FOUNTAIN, ox, oy, 26, 18, 13.0f, 14.0f);
+    for (int dy = -5; dy <= 5; dy++) {
+        for (int dx = -10; dx <= 10; dx++) {
+            float nx = (float)dx / 10.0f;
+            float ny = (float)dy / 5.0f;
+            float d2 = nx * nx + ny * ny;
+            if (d2 > 1.0f) continue;
+            int px = 13 + dx, py = 12 + dy;
+            if (d2 > 0.68f) {
+                /* Carved stone basin rim + lower wall */
+                int shd = (dy < 0 ? 14 : -14) + (dx < 0 ? 10 : -10);
+                put_px(a, ox, oy, px, py, 26, 18, shade_rgb(154, 152, 144, shd));
+                if (dy > 1) put_px(a, ox, oy, px, py + 1, 26, 18, shade_rgb(112, 110, 104, shd));
+            } else {
+                /* Shimmering cool fountain water */
+                uint32_t h = hash2d(px, py, 7309u);
+                uint32_t c = ((h % 5u) == 0u) ? rgba(164, 212, 232, 255) : rgba(72, 126, 156, 255);
+                put_px(a, ox, oy, px, py, 26, 18, c);
+            }
+        }
+    }
+    // Central carved stone pedestal + foaming white water spray
+    for (int y = 5; y <= 11; y++) {
+        put_px(a, ox, oy, 12, y, 26, 18, rgba(168, 166, 158, 255));
+        put_px(a, ox, oy, 13, y, 26, 18, rgba(128, 126, 120, 255));
+    }
+    put_px(a, ox, oy, 11, 7, 26, 18, rgba(154, 152, 144, 255));
+    put_px(a, ox, oy, 14, 7, 26, 18, rgba(118, 116, 110, 255));
+    put_px(a, ox, oy, 12, 3, 26, 18, rgba(226, 244, 252, 255));
+    put_px(a, ox, oy, 13, 3, 26, 18, rgba(206, 234, 248, 255));
+    put_px(a, ox, oy, 11, 4, 26, 18, rgba(196, 228, 244, 235));
+    put_px(a, ox, oy, 14, 4, 26, 18, rgba(182, 218, 238, 235));
+    put_px(a, ox, oy, 12, 4, 26, 18, rgba(240, 250, 255, 255));
+    put_px(a, ox, oy, 13, 4, 26, 18, rgba(226, 244, 252, 255));
+}
+
 void atlas_generate(atlas_t* a) {
     memset(a, 0, sizeof(*a));
 
@@ -2674,5 +3216,27 @@ void atlas_generate(atlas_t* a) {
     // Row 27 (y=716..760): Campaign 2x2 Command Headquarters (56x44 x 3 damage stages)
     for (int st = 0; st < 3; st++) {
         draw_hq_building(a, (sprite_id_t)(SPR_BLDG_HQ_OK + st), 2 + st * 60, 716, st);
+    }
+
+    // Row 28 (y=764..810): 2x2 Barracks (56x44 x 3) & 2x2 Heavy Tank Factory (56x46 x 3)
+    for (int st = 0; st < 3; st++) {
+        draw_barracks_building(a, (sprite_id_t)(SPR_BLDG_BARRACKS_OK + st), 2 + st * 60, 764, st);
+        draw_tank_factory_building(a, (sprite_id_t)(SPR_BLDG_TANK_FACTORY_OK + st), 190 + st * 60, 764, st);
+    }
+
+    // Row 29 (y=816..844): 8 detailed tree silhouette variants (24x28, step 26) + 4 urban street detail props
+    draw_tree_detailed(a, SPR_TREE_BIRCH1,    2, 816, 24, 28, 0, 1);
+    draw_tree_detailed(a, SPR_TREE_BIRCH2,   28, 816, 24, 28, 0, 2);
+    draw_tree_detailed(a, SPR_TREE_PINE1,    54, 816, 24, 28, 1, 1);
+    draw_tree_detailed(a, SPR_TREE_PINE2,    80, 816, 24, 28, 1, 2);
+    draw_tree_detailed(a, SPR_TREE_OAK1,    106, 816, 24, 28, 2, 1);
+    draw_tree_detailed(a, SPR_TREE_OAK2,    132, 816, 24, 28, 2, 2);
+    draw_tree_detailed(a, SPR_TREE_LINDEN1, 158, 816, 24, 28, 3, 1);
+    draw_tree_detailed(a, SPR_TREE_LINDEN2, 184, 816, 24, 28, 3, 2);
+    draw_urban_detail_props(a,              220, 816);
+
+    // Row 30 (y=854..890): 4th Vinohrady Art Nouveau Townhouse variant (32x36 x 3 damage stages)
+    for (int st = 0; st < 3; st++) {
+        draw_iso_building(a, (sprite_id_t)(SPR_BLDG_HOUSE3_OK + st), 2 + st * 34, 854, 32, 36, 0, 3, st);
     }
 }

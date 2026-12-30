@@ -1380,11 +1380,19 @@ static void order_group_to_tile(
     }
 }
 
+static void clear_unit_retreat_override(unit_t* u) {
+    u->retreating = false;
+    u->retreat_manual = false;
+    u->retreat_fail_count = 0u;
+    u->retreat_override_cd = 8.0f;
+}
+
 void units_order_move(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int gx, int gy) {
     uint16_t ids[MAX_UNITS];
     int n = 0;
     for (int i = 0; i < MAX_UNITS; i++) {
         if (w->units[i].active && w->units[i].selected && w->units[i].state != UNIT_STATE_ROUTED) {
+            clear_unit_retreat_override(&w->units[i]);
             ids[n++] = (uint16_t)i;
         }
     }
@@ -1424,6 +1432,7 @@ void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar
     for (int i = 0; i < MAX_UNITS; i++) {
         unit_t* u = &w->units[i];
         if (!u->active || !u->selected || u->state == UNIT_STATE_ROUTED) continue;
+        clear_unit_retreat_override(u);
         bool is_veh = unit_is_vehicle((unit_kind_t)u->kind);
         bool is_air = unit_is_air((unit_kind_t)u->kind);
 
@@ -1502,6 +1511,7 @@ void units_order_all_cross_map(unit_world_t* w, map_t* m, astar_ctx_t* astar, pa
     for (int i = 0; i < MAX_UNITS; i++) {
         if (!w->units[i].active || w->units[i].state == UNIT_STATE_ROUTED) continue;
         if (w->units[i].faction == 0u) {
+            clear_unit_retreat_override(&w->units[i]);
             assault_ids[n++] = (uint16_t)i;
         }
     }
@@ -2146,6 +2156,18 @@ static void process_path_queue(unit_world_t* w, const map_t* m, astar_ctx_t* ast
         if (r.status == ASTAR_NO_PATH || r.count == 0) {
             u->wp_count = 0;
             u->wp_idx = 0;
+            if (u->retreating && u->retreat_fail_count < 255u) {
+                u->retreat_fail_count++;
+            }
+            if (u->state != UNIT_STATE_ROUTED) u->state = UNIT_STATE_IDLE;
+            continue;
+        }
+        if (u->retreating && r.status == ASTAR_PARTIAL &&
+            r.resolved_gx == sx && r.resolved_gy == sy &&
+            (abs(req.gx - sx) + abs(req.gy - sy) > 2)) {
+            u->wp_count = 0;
+            u->wp_idx = 0;
+            if (u->retreat_fail_count < 255u) u->retreat_fail_count++;
             if (u->state != UNIT_STATE_ROUTED) u->state = UNIT_STATE_IDLE;
             continue;
         }
@@ -2350,7 +2372,9 @@ static float dist2_point_to_bldg(float px, float py, const building_t* b) {
     return dx * dx + dy * dy;
 }
 
-static bool find_bldg_repair_approach(const map_t* m, const building_t* b, float ux, float uy, int* out_tx, int* out_ty) {
+static bool find_bldg_approach_for_unit(
+    const map_t* m, const building_t* b, float ux, float uy, bool is_veh, int* out_tx, int* out_ty)
+{
     int best_x = -1, best_y = -1;
     float best_d2 = 1e30f;
     for (int ay = (int)b->ty - 1; ay <= (int)b->ty + (int)b->h; ay++) {
@@ -2358,7 +2382,8 @@ static bool find_bldg_repair_approach(const map_t* m, const building_t* b, float
             if (ax >= (int)b->tx && ax < (int)b->tx + (int)b->w &&
                 ay >= (int)b->ty && ay < (int)b->ty + (int)b->h) continue;
             if (!map_in_bounds(m, ax, ay)) continue;
-            if (map_tile_move_cost(m, ax, ay, true) == 0u) continue;
+            if (m->bldg_at[ay * m->w + ax] >= 0) continue;
+            if (is_veh ? (map_tile_move_cost(m, ax, ay, true) == 0u) : !map_is_passable(m, ax, ay)) continue;
             float dx = ((float)ax + 0.5f) - ux;
             float dy = ((float)ay + 0.5f) - uy;
             float d2 = dx * dx + dy * dy;
@@ -2373,6 +2398,256 @@ static bool find_bldg_repair_approach(const map_t* m, const building_t* b, float
     *out_tx = best_x;
     *out_ty = best_y;
     return true;
+}
+
+static bool find_bldg_repair_approach(const map_t* m, const building_t* b, float ux, float uy, int* out_tx, int* out_ty) {
+    return find_bldg_approach_for_unit(m, b, ux, uy, true, out_tx, out_ty);
+}
+
+static bool is_friendly_facility_active(const building_t* bl, uint8_t uf) {
+    if (!bl || !bl->active || bl->hp <= 0.0f || building_damage_stage(bl) >= 2) return false;
+    if (bl->faction == uf && (bl->occupant_count == 0u || bl->occupant_faction == uf)) return true;
+    if (bl->faction == (uint8_t)DEPOT_FACTION_NEUTRAL &&
+        bl->occupant_count > 0u && bl->occupant_faction == uf) return true;
+    return false;
+}
+
+static bool point_under_enemy_threat(
+    const unit_world_t* w, uint8_t uf, float x, float y, float radius)
+{
+    if (!w) return false;
+    float r2 = radius * radius;
+    for (int j = 0; j < MAX_UNITS; j++) {
+        const unit_t* e = &w->units[j];
+        if (!e->active || e->faction == uf) continue;
+        if (e->state == UNIT_STATE_ROUTED || e->retreating) continue;
+        unit_kind_t ek = (unit_kind_t)e->kind;
+        if (unit_attack_range(ek) <= 0.0f) continue;
+        if (w->fog_enabled && units_tile_fog(w, uf, (int)floorf(e->x), (int)floorf(e->y)) != FOG_VISIBLE) {
+            continue;
+        }
+        float dx = e->x - x, dy = e->y - y;
+        if (dx * dx + dy * dy <= r2) return true;
+    }
+    return false;
+}
+
+static void unit_repair_aura_state(
+    const unit_world_t* w, const map_t* m, const unit_t* u, int u_idx,
+    float* out_fixed_rate, bool* out_at_fixed, bool* out_at_hq, bool* out_at_mobile)
+{
+    float rate = 0.0f;
+    bool at_fixed = false;
+    bool at_hq = false;
+    bool at_mobile = false;
+
+    unit_kind_t uk = (unit_kind_t)u->kind;
+    bool is_veh = unit_is_vehicle(uk);
+    bool is_air = unit_is_air(uk);
+    uint8_t uf = (u->faction < 2u) ? u->faction : 0u;
+
+    if (!is_air && m) {
+        for (int d = 0; d < m->depot_count; d++) {
+            uint8_t df = m->depots[d].faction;
+            if (df != u->faction && df != (uint8_t)DEPOT_FACTION_NEUTRAL) continue;
+            float ddx = ((float)m->depots[d].tx + 0.5f) - u->x;
+            float ddy = ((float)m->depots[d].ty + 0.5f) - u->y;
+            if (ddx * ddx + ddy * ddy <= 9.0f) {
+                at_fixed = true;
+                if (15.0f > rate) rate = 15.0f;
+                break;
+            }
+        }
+        for (int b = 0; b < m->building_count; b++) {
+            const building_t* bl = &m->buildings[b];
+            if (!is_friendly_facility_active(bl, uf)) continue;
+            if (bl->kind == BLDG_HQ) {
+                if (dist2_point_to_bldg(u->x, u->y, bl) <= 3.5f * 3.5f) {
+                    at_fixed = true;
+                    at_hq = true;
+                    if (20.0f > rate) rate = 20.0f;
+                }
+            } else if (bl->kind == BLDG_FACTORY && is_veh) {
+                if (dist2_point_to_bldg(u->x, u->y, bl) <= 3.5f * 3.5f) {
+                    at_fixed = true;
+                    if (22.0f > rate) rate = 22.0f;
+                }
+            } else if (bl->kind == BLDG_CANTEEN && !is_veh) {
+                float cx = (float)bl->tx + (float)bl->w * 0.5f;
+                float cy = (float)bl->ty + (float)bl->h * 0.5f;
+                float cdx = cx - u->x, cdy = cy - u->y;
+                if (cdx * cdx + cdy * cdy <= 5.5f * 5.5f) {
+                    at_fixed = true;
+                    if (14.0f > rate) rate = 14.0f;
+                }
+            }
+        }
+        if (w) {
+            for (int j = 0; j < MAX_UNITS; j++) {
+                if (j == u_idx) continue;
+                const unit_t* o = &w->units[j];
+                if (!o->active || o->faction != u->faction || o->garrison_bldg >= 0 ||
+                    o->state == UNIT_STATE_ROUTED || o->retreating || o->cargo_supply <= 0.0f) continue;
+                if (is_veh ? (o->kind != UNIT_SUPPLY) : (o->kind != UNIT_MEDIC)) continue;
+                float dx = u->x - o->x, dy = u->y - o->y;
+                if (dx * dx + dy * dy <= 6.25f) {
+                    at_mobile = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (out_fixed_rate) *out_fixed_rate = rate;
+    if (out_at_fixed)   *out_at_fixed = at_fixed;
+    if (out_at_hq)      *out_at_hq = at_hq;
+    if (out_at_mobile)  *out_at_mobile = at_mobile;
+}
+
+static bool find_nearest_repair_ex(
+    const unit_world_t* w, const map_t* m, const unit_t* u, int u_idx,
+    bool fixed_only, int skip_tx, int skip_ty, int* out_tx, int* out_ty)
+{
+    if (!w || !m || !u) return false;
+    unit_kind_t uk = (unit_kind_t)u->kind;
+    if (unit_is_air(uk)) return false;
+    bool is_veh = unit_is_vehicle(uk);
+    uint8_t uf = (u->faction < 2u) ? u->faction : 0u;
+
+    bool found = false;
+    float best_score = 1e30f;
+    int best_tx = -1, best_ty = -1;
+
+    // 1. Fixed rear depots
+    for (int d = 0; d < m->depot_count; d++) {
+        uint8_t df = m->depots[d].faction;
+        if (df != u->faction && df != (uint8_t)DEPOT_FACTION_NEUTRAL) continue;
+        int tx = (int)m->depots[d].tx, ty = (int)m->depots[d].ty;
+        if (skip_tx >= 0 && abs(tx - skip_tx) <= 1 && abs(ty - skip_ty) <= 1) continue;
+        float fx = (float)tx + 0.5f, fy = (float)ty + 0.5f;
+        float dist = hypotf(fx - u->x, fy - u->y);
+        float score = dist + (point_under_enemy_threat(w, uf, fx, fy, 6.5f) ? 24.0f : 0.0f);
+        if (score < best_score) {
+            best_score = score;
+            best_tx = tx;
+            best_ty = ty;
+            found = true;
+        }
+    }
+
+    // 2. Fixed rear buildings: HQ (both), Factory (vehicles), Canteen (infantry)
+    for (int b = 0; b < m->building_count; b++) {
+        const building_t* bl = &m->buildings[b];
+        if (!is_friendly_facility_active(bl, uf)) continue;
+        bool ok = (bl->kind == BLDG_HQ) ||
+                  (bl->kind == BLDG_FACTORY && is_veh) ||
+                  (bl->kind == BLDG_CANTEEN && !is_veh);
+        if (!ok) continue;
+        int ax = -1, ay = -1;
+        if (!find_bldg_approach_for_unit(m, bl, u->x, u->y, is_veh, &ax, &ay)) continue;
+        if (skip_tx >= 0 && abs(ax - skip_tx) <= 1 && abs(ay - skip_ty) <= 1) continue;
+        float fx = (float)ax + 0.5f, fy = (float)ay + 0.5f;
+        float dist = hypotf(fx - u->x, fy - u->y);
+        float score = dist + (point_under_enemy_threat(w, uf, fx, fy, 6.5f) ? 24.0f : 0.0f);
+        if (score < best_score) {
+            best_score = score;
+            best_tx = ax;
+            best_ty = ay;
+            found = true;
+        }
+    }
+
+    // 3. Mobile field support (supply trucks for vehicles, medics for infantry)
+    if (!fixed_only) {
+        float max_rad = is_veh ? 18.0f : 16.0f;
+        float min_cargo = is_veh ? 15.0f : 10.0f;
+        for (int j = 0; j < MAX_UNITS; j++) {
+            if (j == u_idx) continue;
+            const unit_t* o = &w->units[j];
+            if (!o->active || o->faction != u->faction || o->garrison_bldg >= 0 ||
+                o->state == UNIT_STATE_ROUTED || o->retreating) continue;
+            if (is_veh ? (o->kind != UNIT_SUPPLY) : (o->kind != UNIT_MEDIC)) continue;
+            if (o->cargo_supply <= min_cargo) continue;
+            float dist = hypotf(o->x - u->x, o->y - u->y);
+            if (dist > max_rad) continue;
+            int tx = (int)floorf(o->x), ty = (int)floorf(o->y);
+            if (!map_in_bounds(m, tx, ty)) continue;
+            if (skip_tx >= 0 && abs(tx - skip_tx) <= 1 && abs(ty - skip_ty) <= 1) continue;
+            float score = dist - 3.0f + (point_under_enemy_threat(w, uf, o->x, o->y, 6.5f) ? 24.0f : 0.0f);
+            if (score < best_score) {
+                best_score = score;
+                best_tx = tx;
+                best_ty = ty;
+                found = true;
+            }
+        }
+    }
+
+    if (found) {
+        if (out_tx) *out_tx = best_tx;
+        if (out_ty) *out_ty = best_ty;
+    }
+    return found;
+}
+
+bool units_find_nearest_repair(const unit_world_t* w, const map_t* m, const unit_t* u, int* out_tx, int* out_ty) {
+    int u_idx = -1;
+    if (w && u && u >= &w->units[0] && u < &w->units[MAX_UNITS]) {
+        u_idx = (int)(u - &w->units[0]);
+    }
+    return find_nearest_repair_ex(w, m, u, u_idx, false, -1, -1, out_tx, out_ty);
+}
+
+int units_order_retreat_to_repair(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q) {
+    (void)astar;
+    if (!w || !m || !q) return 0;
+    int ordered = 0;
+    for (int i = 0; i < MAX_UNITS; i++) {
+        unit_t* u = &w->units[i];
+        if (!u->active || u->faction != 0u || !u->selected) continue;
+        if (u->state == UNIT_STATE_ROUTED || unit_is_air((unit_kind_t)u->kind)) continue;
+
+        int rtx = -1, rty = -1;
+        bool has_fixed = find_nearest_repair_ex(w, m, u, i, true, -1, -1, &rtx, &rty);
+        bool found = has_fixed || find_nearest_repair_ex(w, m, u, i, false, -1, -1, &rtx, &rty);
+        if (!found) continue;
+
+        if (u->garrison_bldg >= 0) {
+            const building_t* gb = (u->garrison_bldg < m->building_count) ? &m->buildings[u->garrison_bldg] : NULL;
+            if (!gb || gb->kind != BLDG_HQ || !is_friendly_facility_active(gb, 0u)) {
+                eject_unit_from_garrison(w, m, i);
+            }
+        }
+        u->retreat_override_cd = 0.0f;
+        u->retreating = true;
+        u->retreat_manual = true;
+        u->retreat_fail_count = 0u;
+        u->enter_bldg = -1;
+        u->target_bldg = -1;
+        u->target_id = -1;
+
+        bool at_fixed = false, at_hq = false, at_mobile = false;
+        unit_repair_aura_state(w, m, u, i, NULL, &at_fixed, &at_hq, &at_mobile);
+        bool already_there = has_fixed ? at_fixed : (at_fixed || at_mobile);
+        if (!already_there) {
+            u->goal_tx = (int16_t)rtx;
+            u->goal_ty = (int16_t)rty;
+            u->goal_ox = 0.5f;
+            u->goal_oy = 0.5f;
+            u->wp_count = 0;
+            u->wp_idx = 0;
+            u->path_truncated = false;
+            u->stuck_timer = 0.0f;
+            u->state = UNIT_STATE_MOVING;
+            u->path_pending = true;
+            u->path_fade = 1.0f;
+            u->retreat_repath_cd = 2.0f;
+            path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, true,
+                                  unit_is_vehicle((unit_kind_t)u->kind));
+        }
+        ordered++;
+    }
+    return ordered;
 }
 
 void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, float dt) {
@@ -2550,6 +2825,11 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
     for (int i = 0; i < MAX_UNITS; i++) {
         unit_t* u = &w->units[i];
         if (!u->active || u->state == UNIT_STATE_ROUTED) continue;
+        if (u->retreating) {
+            bool at_fix = false, at_hq = false, at_mob = false;
+            unit_repair_aura_state(w, m, u, i, NULL, &at_fix, &at_hq, &at_mob);
+            if (!(u->state == UNIT_STATE_IDLE && (at_fix || at_mob))) continue;
+        }
         if (u->ammo == 0u || u->fire_cd > 0.0f) continue;
 
         unit_kind_t uk = (unit_kind_t)u->kind;
@@ -3090,7 +3370,22 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         int ty = (int)floorf(u->y);
         terrain_t cur_t = map_get_terrain(m, tx, ty);
 
-        // Friendly / neutral depot proximity (radius 3.0)
+        if (u->retreat_override_cd > 0.0f) {
+            u->retreat_override_cd -= dt;
+            if (u->retreat_override_cd < 0.0f) u->retreat_override_cd = 0.0f;
+        }
+        if (u->retreat_repath_cd > 0.0f) {
+            u->retreat_repath_cd -= dt;
+            if (u->retreat_repath_cd < 0.0f) u->retreat_repath_cd = 0.0f;
+        }
+
+        // Friendly / neutral depot proximity (radius 3.0) + unified rear repair facilities (HQ/Factory/Canteen)
+        float fixed_repair_rate = 0.0f;
+        bool at_fixed_repair = false;
+        bool near_friendly_hq = false;
+        bool at_mobile_repair = false;
+        unit_repair_aura_state(w, m, u, i, &fixed_repair_rate, &at_fixed_repair, &near_friendly_hq, &at_mobile_repair);
+
         bool near_friendly_depot = false;
         for (int d = 0; d < m->depot_count; d++) {
             uint8_t df = m->depots[d].faction;
@@ -3107,7 +3402,8 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         bool near_canteen = false;
         for (int ci = 0; ci < canteen_cnt; ci++) {
             const building_t* cb = &m->buildings[canteen_ids[ci]];
-            if (cb->faction != u->faction) continue;
+            uint8_t uf_c = (u->faction < 2u) ? u->faction : 0u;
+            if (!is_friendly_facility_active(cb, uf_c)) continue;
             float cx = (float)cb->tx + (float)cb->w * 0.5f;
             float cy = (float)cb->ty + (float)cb->h * 0.5f;
             float cdx = cx - u->x, cdy = cy - u->y;
@@ -3117,13 +3413,9 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             }
         }
 
-        if (near_friendly_depot) {
+        if (near_friendly_depot || near_friendly_hq) {
             u->supply += 25.0f * dt;
             if (u->supply > u->supply_max) u->supply = u->supply_max;
-            if (u->hp < u->hp_max) {
-                u->hp += 12.0f * dt;
-                if (u->hp > u->hp_max) u->hp = u->hp_max;
-            }
             if (u->ammo < u->ammo_max) {
                 u->ammo_accum += 12.0f * dt;
                 if (u->ammo_accum >= 1.0f) {
@@ -3143,6 +3435,39 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                         u->cargo_ammo = (u->cargo_ammo + add > u->cargo_ammo_max)
                             ? u->cargo_ammo_max : (uint16_t)(u->cargo_ammo + add);
                     }
+                }
+            }
+        }
+
+        // Non-stacking highest fixed-facility repair/heal rate (Depot 15, HQ 20, Factory 22 veh, Canteen 14 inf)
+        if (fixed_repair_rate > 0.0f && u->hp < u->hp_max) {
+            u->hp += fixed_repair_rate * dt;
+            if (u->hp > u->hp_max) u->hp = u->hp_max;
+            if (u->heal_fx_timer <= 0.0f && (near_friendly_hq || near_canteen || fixed_repair_rate >= 20.0f)) {
+                u->heal_fx_timer = 0.45f;
+                if (is_veh) {
+                    push_audio_event(w, u->x, u->y, AUDIO_EVT_ACTION, 2u, 1u);
+                    for (int s = 0; s < 2; s++) {
+                        float ang = rng_float(&w->fx_rng) * TWO_PI_F;
+                        float spd = 0.6f + rng_float(&w->fx_rng) * 0.9f;
+                        push_particle(w, (particle_t){
+                            .x = u->x, .y = u->y, .z = 0.42f,
+                            .vx = cosf(ang) * spd, .vy = sinf(ang) * spd,
+                            .vz = 1.4f + rng_float(&w->fx_rng) * 0.8f,
+                            .life = 0.35f, .max_life = 0.35f,
+                            .kind = PARTICLE_SPARK,
+                            .color = abgr_u(255, 205, 82, 255)
+                        });
+                    }
+                } else {
+                    push_audio_event(w, u->x, u->y, AUDIO_EVT_ACTION, 1u, 0u);
+                    push_particle(w, (particle_t){
+                        .x = u->x, .y = u->y, .z = 0.35f,
+                        .vx = 0.0f, .vy = 0.0f, .vz = 0.7f,
+                        .life = 0.55f, .max_life = 0.55f,
+                        .kind = PARTICLE_HEAL,
+                        .color = abgr_u(110, 245, 145, 240)
+                    });
                 }
             }
         }
@@ -3517,7 +3842,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             if (ally_bonus > 3.0f) ally_bonus = 3.0f;
             float morale_rate = 1.2f + 0.4f * (float)u->rank;
             if (in_cover) morale_rate += 0.9f;
-            if (near_friendly_depot) morale_rate += 6.0f;
+            if (near_friendly_depot || near_friendly_hq) morale_rate += 6.0f;
             if (near_canteen) morale_rate += 8.0f;
             if (being_healed) morale_rate += 1.5f;
             if (u->supply > 0.0f) {
@@ -3585,7 +3910,24 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
                 u->path_truncated = false;
                 path_queue_cancel_unit(q, (uint16_t)i);
 
-                if (u->has_post && u->faction == 1u) {
+                int rtx_r = -1, rty_r = -1;
+                if (u->hp < u->hp_max * 0.65f &&
+                    find_nearest_repair_ex(w, m, u, i, false, -1, -1, &rtx_r, &rty_r)) {
+                    u->retreating = true;
+                    u->retreat_manual = false;
+                    u->retreat_fail_count = 0u;
+                    if (!at_fixed_repair && !at_mobile_repair) {
+                        u->goal_tx = (int16_t)rtx_r;
+                        u->goal_ty = (int16_t)rty_r;
+                        u->goal_ox = 0.5f;
+                        u->goal_oy = 0.5f;
+                        u->state = UNIT_STATE_MOVING;
+                        u->path_pending = true;
+                        u->path_fade = 1.0f;
+                        u->retreat_repath_cd = 2.0f;
+                        path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, true, is_veh);
+                    }
+                } else if (u->has_post && u->faction == 1u) {
                     int ptx = (int)floorf(u->post_x);
                     int pty = (int)floorf(u->post_y);
                     u->goal_tx = (int16_t)ptx;
@@ -3613,6 +3955,133 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
             }
         }
 
+        // Autonomous retreat-to-repair trigger & state machine (ground units only)
+        if (!is_air && u->state != UNIT_STATE_ROUTED) {
+            float auto_thresh = is_veh ? 0.30f : 0.28f;
+            bool need_auto_retreat = !u->retreating && u->retreat_override_cd <= 0.0f &&
+                                     (u->hp < u->hp_max * auto_thresh ||
+                                      (u->survival_saved && u->hp < u->hp_max * 0.35f));
+            if (need_auto_retreat) {
+                int rtx = -1, rty = -1;
+                if (find_nearest_repair_ex(w, m, u, i, false, -1, -1, &rtx, &rty)) {
+                    if (u->garrison_bldg >= 0) {
+                        const building_t* gb = (u->garrison_bldg < m->building_count) ? &m->buildings[u->garrison_bldg] : NULL;
+                        if (!gb || gb->kind != BLDG_HQ || !is_friendly_facility_active(gb, uf)) {
+                            eject_unit_from_garrison(w, m, i);
+                        }
+                    }
+                    u->retreating = true;
+                    u->retreat_manual = false;
+                    u->retreat_fail_count = 0u;
+                    u->enter_bldg = -1;
+                    u->target_bldg = -1;
+                    u->target_id = -1;
+                    if (unit_is_armored(uk)) {
+                        spawn_defensive_smoke(w, u->x, u->y);
+                    }
+                    bool mobile_only_threatened = at_mobile_repair && !at_fixed_repair &&
+                                                  point_under_enemy_threat(w, uf, u->x, u->y, 6.5f) &&
+                                                  find_nearest_repair_ex(w, m, u, i, true, -1, -1, NULL, NULL);
+                    bool at_safe = (at_fixed_repair || at_mobile_repair) && !mobile_only_threatened;
+                    if (!at_safe && u->garrison_bldg < 0) {
+                        u->goal_tx = (int16_t)rtx;
+                        u->goal_ty = (int16_t)rty;
+                        u->goal_ox = 0.5f;
+                        u->goal_oy = 0.5f;
+                        u->wp_count = 0;
+                        u->wp_idx = 0;
+                        u->path_truncated = false;
+                        u->stuck_timer = 0.0f;
+                        u->state = UNIT_STATE_MOVING;
+                        u->path_pending = true;
+                        u->path_fade = 1.0f;
+                        u->retreat_repath_cd = 2.0f;
+                        path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, true, is_veh);
+                    }
+                }
+            } else if (u->retreating) {
+                bool has_fixed_base = find_nearest_repair_ex(w, m, u, i, true, -1, -1, NULL, NULL);
+                bool mobile_only_threatened = at_mobile_repair && !at_fixed_repair &&
+                                              point_under_enemy_threat(w, uf, u->x, u->y, 6.5f) &&
+                                              has_fixed_base;
+                bool at_safe = u->retreat_manual
+                             ? (has_fixed_base ? at_fixed_repair : (at_fixed_repair || at_mobile_repair))
+                             : ((at_fixed_repair || at_mobile_repair) && !mobile_only_threatened);
+
+                bool done = u->retreat_manual
+                          ? (at_safe && u->hp >= u->hp_max * 0.90f)
+                          : (u->hp >= u->hp_max * 0.80f);
+                if (done) {
+                    u->retreating = false;
+                    u->retreat_manual = false;
+                    u->retreat_fail_count = 0u;
+                    u->survival_saved = false;
+                    if (u->has_post && u->faction == 1u) {
+                        int ptx = (int)floorf(u->post_x);
+                        int pty = (int)floorf(u->post_y);
+                        u->goal_tx = (int16_t)ptx;
+                        u->goal_ty = (int16_t)pty;
+                        u->goal_ox = u->post_x - (float)ptx;
+                        u->goal_oy = u->post_y - (float)pty;
+                        u->state = UNIT_STATE_MOVING;
+                        u->path_pending = true;
+                        path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, u->goal_ox, u->goal_oy, false, is_veh);
+                    }
+                } else if (at_safe) {
+                    u->retreat_fail_count = 0u;
+                    if (u->state == UNIT_STATE_MOVING || u->path_pending) {
+                        u->state = UNIT_STATE_IDLE;
+                        u->wp_count = 0;
+                        u->wp_idx = 0;
+                        u->path_pending = false;
+                        path_queue_cancel_unit(q, (uint16_t)i);
+                    }
+                } else if (u->retreat_repath_cd <= 0.0f && u->garrison_bldg < 0) {
+                    if (u->state == UNIT_STATE_IDLE && !u->path_pending && u->retreat_fail_count < 255u) {
+                        u->retreat_fail_count++;
+                    }
+                    if (u->retreat_fail_count >= 2u) {
+                        u->retreating = false;
+                        u->retreat_manual = false;
+                        u->retreat_fail_count = 0u;
+                        u->retreat_override_cd = 6.0f;
+                    } else {
+                        bool want_fixed = u->retreat_manual || (u->retreat_fail_count >= 1u);
+                        int skip_x = (u->retreat_fail_count >= 1u) ? (int)u->goal_tx : -1;
+                        int skip_y = (u->retreat_fail_count >= 1u) ? (int)u->goal_ty : -1;
+                        int rtx = -1, rty = -1;
+                        bool found = find_nearest_repair_ex(w, m, u, i, want_fixed, skip_x, skip_y, &rtx, &rty);
+                        if (!found && u->retreat_manual && u->retreat_fail_count == 0u) {
+                            found = find_nearest_repair_ex(w, m, u, i, false, -1, -1, &rtx, &rty);
+                        }
+                        if (!found) {
+                            u->retreating = false;
+                            u->retreat_manual = false;
+                            u->retreat_fail_count = 0u;
+                            u->retreat_override_cd = 6.0f;
+                        } else if ((u->state == UNIT_STATE_IDLE && !u->path_pending) ||
+                                   abs(rtx - (int)u->goal_tx) + abs(rty - (int)u->goal_ty) > 2) {
+                            u->goal_tx = (int16_t)rtx;
+                            u->goal_ty = (int16_t)rty;
+                            u->goal_ox = 0.5f;
+                            u->goal_oy = 0.5f;
+                            u->wp_count = 0;
+                            u->wp_idx = 0;
+                            u->path_truncated = false;
+                            u->stuck_timer = 0.0f;
+                            u->state = UNIT_STATE_MOVING;
+                            u->path_pending = true;
+                            u->path_fade = 1.0f;
+                            u->retreat_repath_cd = 2.0f;
+                            path_queue_enqueue_ex(q, (uint16_t)i, u->goal_tx, u->goal_ty, 0.5f, 0.5f, true, is_veh);
+                        } else {
+                            u->retreat_repath_cd = 2.0f;
+                        }
+                    }
+                }
+            }
+        }
+
         // Garrisoned units stay stationed inside their building
         if (u->garrison_bldg >= 0) {
             u->vx = 0.0f;
@@ -3621,7 +4090,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         }
 
         // Autonomous self-preservation: wounded infantry fall back to nearby medic, exposed infantry seek cover & high ground
-        if (!is_veh && !is_air && u->state == UNIT_STATE_IDLE && !u->path_pending &&
+        if (!is_veh && !is_air && !u->retreating && u->state == UNIT_STATE_IDLE && !u->path_pending &&
             u->enter_bldg < 0 && u->target_bldg < 0 && u->cover_seek_cd <= 0.0f) {
             bool did_auto = false;
             if (!u->selected && u->hp < u->hp_max * 0.35f && (u->suppression >= 10.0f || w->ai_enabled) && medic_cnt[uf] > 0) {
@@ -3746,7 +4215,7 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         }
 
         // Autonomous damaged armor pullback & drone evasive jink (respects player selection & direct air flight)
-        if (w->ai_enabled && !u->selected && unit_is_armored(uk) && u->state == UNIT_STATE_IDLE &&
+        if (w->ai_enabled && !u->selected && !u->retreating && unit_is_armored(uk) && u->state == UNIT_STATE_IDLE &&
             !u->path_pending && u->target_bldg < 0 && u->hp < u->hp_max * 0.35f &&
             u->target_id >= 0 && u->target_id < MAX_UNITS && u->cover_seek_cd <= 0.0f) {
             const unit_t* th = &w->units[u->target_id];
@@ -3811,11 +4280,17 @@ void units_tick(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, 
         }
 
         float inj_mult = (inj == INJURY_NONE) ? 1.0f : ((inj == INJURY_LIGHT) ? 0.70f : 0.35f);
+        if ((u->retreating || u->state == UNIT_STATE_ROUTED) && inj_mult < 0.80f) {
+            inj_mult = 0.80f;
+        }
         float sup_mult = (u->supply > 0.0f) ? 1.0f : 0.55f;
         float psych_mult = 1.0f;
         if (is_air) psych_mult = 1.0f;
         else if (u->psych_state == PSYCH_ROUTED) psych_mult = 1.15f;
-        else if (u->psych_state == PSYCH_PINNED) psych_mult = (!is_veh) ? 0.32f : 0.65f;
+        else if (u->psych_state == PSYCH_PINNED) {
+            if (u->retreating) psych_mult = (!is_veh) ? 0.65f : 0.85f;
+            else psych_mult = (!is_veh) ? 0.32f : 0.65f;
+        }
         float slope_mult = 1.0f;
         if (!is_air && u->state != UNIT_STATE_IDLE && u->wp_idx < u->wp_count) {
             float sdx = u->wps[u->wp_idx].x - u->x;

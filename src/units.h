@@ -295,6 +295,8 @@ void units_order_move(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_
 void units_order_building_interact(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q, int bldg_id);
 void units_eject_garrison_selected(unit_world_t* w, map_t* m);
 void units_order_all_cross_map(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q);
+bool units_find_nearest_repair(const unit_world_t* w, const map_t* m, const unit_t* u, int* out_tx, int* out_ty);
+int units_order_retreat_to_repair(unit_world_t* w, map_t* m, astar_ctx_t* astar, path_queue_t* q);
 void units_cycle_weather(unit_world_t* w);
 void units_cycle_temperature(unit_world_t* w, map_t* m);
 

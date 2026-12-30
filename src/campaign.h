@@ -9,7 +9,7 @@
 #include "map.h"
 #include "units.h"
 
-#define ISO_SOKOL_VERSION "v0.4.0"
+#define ISO_SOKOL_VERSION "v0.5.0"
 
 #define CAMPAIGN_MAX_FACTIONS 4
 #define HQ_QUEUE_MAX 5

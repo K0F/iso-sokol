@@ -444,10 +444,36 @@ int map_place_facility(map_t* m, int tx, int ty, building_kind_t kind, uint8_t f
             if (t == TERRAIN_WATER || t == TERRAIN_DEPOT) return -1;
         }
     }
+    uint8_t pad_h = map_get_height(m, tx, ty);
+    bool has_adj_road = false;
+    uint8_t min_rh = MAP_MAX_HEIGHT, max_rh = 0u;
+    for (int dy = 0; dy < bh; dy++) {
+        for (int dx = 0; dx < bw; dx++) {
+            static const int ox[4] = { -1, 1, 0, 0 };
+            static const int oy[4] = { 0, 0, -1, 1 };
+            for (int k = 0; k < 4; k++) {
+                int nx = tx + dx + ox[k], ny = ty + dy + oy[k];
+                if (nx >= tx && nx < tx + bw && ny >= ty && ny < ty + bh) continue;
+                if (!map_in_bounds(m, nx, ny)) continue;
+                terrain_t nt = (terrain_t)m->terrain[ny * m->w + nx];
+                if (nt == TERRAIN_ROAD || nt == TERRAIN_DEPOT) {
+                    uint8_t nh = map_get_height(m, nx, ny);
+                    if (nh < min_rh) min_rh = nh;
+                    if (nh > max_rh) max_rh = nh;
+                    has_adj_road = true;
+                }
+            }
+        }
+    }
+    if (has_adj_road) {
+        if (pad_h > (uint8_t)(min_rh + 1u)) pad_h = (uint8_t)(min_rh + 1u);
+        else if (max_rh > 1u && pad_h < (uint8_t)(max_rh - 1u)) pad_h = (uint8_t)(max_rh - 1u);
+    }
     for (int dy = 0; dy < bh; dy++) {
         for (int dx = 0; dx < bw; dx++) {
             int idx = (ty + dy) * m->w + (tx + dx);
             m->terrain[idx] = (uint8_t)TERRAIN_ROAD;
+            m->height[idx] = pad_h;
             m->prop_kind[idx] = (uint8_t)PROP_NONE;
             m->prop_hp[idx] = 0u;
         }
@@ -1560,7 +1586,8 @@ static void finalize_map_heights_and_lighting(map_t* m) {
             }
         }
     }
-    for (int pass = 0; pass < 8; pass++) {
+    for (int pass = 0; pass < 64; pass++) {
+        bool changed = false;
         for (int y = 1; y < h - 1; y++) {
             for (int x = 1; x < w - 1; x++) {
                 int idx = y * w + x;
@@ -1577,9 +1604,11 @@ static void finalize_map_heights_and_lighting(map_t* m) {
                 if (m->height[idx] > (uint8_t)(min_nb + 1u)) {
                     m->height[idx] = (uint8_t)(min_nb + 1u);
                     map_sync_vertices_around_tile(m, x, y);
+                    changed = true;
                 }
             }
         }
+        if (!changed) break;
     }
     m->generation = 1u;
     map_recompute_shadows(m);
@@ -2160,12 +2189,12 @@ void map_generate_demo(map_t* m, int w, int h, uint32_t seed) {
             paint_road_line(m, mid_rx + 6,  mid_y + 5, mid_rx + 14, mid_y + 5, 0);
             try_place_urban_prop(m, mid_rx - 10, mid_y - 6, PROP_FOUNTAIN, 90u);
             try_place_urban_prop(m, mid_rx + 10, mid_y + 6, PROP_FOUNTAIN, 90u);
-            try_place_urban_prop(m, mid_rx - 12, mid_y - 2, PROP_KIOSK, 55u);
-            try_place_urban_prop(m, mid_rx + 12, mid_y + 2, PROP_KIOSK, 55u);
+            try_place_urban_prop(m, mid_rx - 12, mid_y - 5, PROP_KIOSK, 55u);
+            try_place_urban_prop(m, mid_rx + 12, mid_y + 5, PROP_KIOSK, 55u);
             try_place_urban_prop(m, mid_rx - 5,  mid_y - 1, PROP_BARRICADE, 65u);
             try_place_urban_prop(m, mid_rx + 5,  mid_y + 1, PROP_BARRICADE, 65u);
-            try_place_urban_prop(m, mid_rx - 5,  bridges[0], PROP_BARRICADE, 65u);
-            try_place_urban_prop(m, mid_rx + 5,  bridges[2], PROP_BARRICADE, 65u);
+            try_place_urban_prop(m, river_center_x(w, h, bridges[0]) - 5, bridges[0], PROP_BARRICADE, 65u);
+            try_place_urban_prop(m, river_center_x(w, h, bridges[2]) + 5, bridges[2], PROP_BARRICADE, 65u);
             for (int sx = mid_rx - 14; sx <= mid_rx + 14; sx += 4) {
                 if (abs(sx - mid_rx) <= 4) continue;
                 try_place_urban_prop(m, sx, mid_y - 2, PROP_STREETLAMP, 20u);
@@ -2706,7 +2735,7 @@ void map_generate_campaign(map_t* m, int mission_idx, int w, int h, uint32_t see
         }
 
         // Grand E-W boulevard + 3 parallel boulevards + 4 canal bridges + N-S city grid avenues
-        int cbridges[4] = { (int)(h * 0.22f), (int)(h * 0.42f), (int)(h * 0.58f), (int)(h * 0.78f) };
+        int cbridges[4] = { (int)(h * 0.22f), (int)(h * 0.37f), (int)(h * 0.63f), (int)(h * 0.78f) };
         paint_road_line(m, 16, mid_y, w - 16, mid_y, 2); /* 5-tile grand boulevard */
         for (int b = 0; b < 4; b++) {
             paint_road_line(m, 22, cbridges[b], w - 22, cbridges[b], 1);
@@ -2774,10 +2803,10 @@ void map_generate_campaign(map_t* m, int mission_idx, int w, int h, uint32_t see
         // West Factory Quarter + Neutral Industrial Hubs
         (void)map_add_building(m, w / 3 - 7, mid_y - 12, BLDG_FACTORY,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
         (void)map_add_building(m, w / 3 - 7, mid_y + 10, BLDG_FACTORY,   (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
-        (void)map_add_building(m, w / 3 + 4, mid_y - 22, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
-        (void)map_add_building(m, w / 3 + 4, mid_y + 20, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
-        (void)map_add_building(m, canal_x - 14, mid_y - 22, BLDG_FACTORY, 1u, 0u);
-        (void)map_add_building(m, canal_x - 14, mid_y + 20, BLDG_FACTORY, 1u, 0u);
+        (void)map_add_building(m, w / 3 + 4, mid_y - 26, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, w / 3 + 4, mid_y + 24, BLDG_WAREHOUSE, (uint8_t)DEPOT_FACTION_NEUTRAL, 0u);
+        (void)map_add_building(m, canal_x - 14, mid_y - 26, BLDG_FACTORY, 1u, 0u);
+        (void)map_add_building(m, canal_x - 14, mid_y + 24, BLDG_FACTORY, 1u, 0u);
         (void)map_add_building(m, 34, mid_y - 8, BLDG_CANTEEN, 0u, 0u);
         (void)map_add_building(m, w - 36, mid_y + 8, BLDG_CANTEEN, 1u, 0u);
         (void)map_add_building(m, 34, mid_y + 8, BLDG_WAREHOUSE, 0u, 0u);

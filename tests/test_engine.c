@@ -4628,7 +4628,7 @@ static void test_campaign_5_missions_victory_defeat_and_veteran_carryover(void) 
             ASSERT_NEAR(m->freeze_level, 0.70f, 0.01);
             ASSERT_NEAR(m->temperature_c, -6.0f, 0.01);
             ASSERT_TRUE(urban_bldgs >= 28 && urban_props >= 16);
-            for (int t = 0; t < 60; t++) {
+            for (int t = 0; t < 120; t++) {
                 units_tick(w, m, astar, q, UNIT_FIXED_DT);
                 campaign_tick(c, m, w, astar, q, UNIT_FIXED_DT);
             }
@@ -5879,6 +5879,141 @@ static void test_massive_mission_scenes_atlas_trees_and_urban_detail(void) {
 
     free(a);
 }
+
+static void test_fix_massive_missions_review_findings(void) {
+    map_t* m = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    campaign_t* c = calloc(1, sizeof(campaign_t));
+
+    // 1. All 5 missions: |dh| <= 1 on all orthogonal road steps, passable inf+veh exits around all 6 base buildings,
+    //    and OP.01/OP.05 include all 4 urban props + HOUSE3 (variant % 4 == 3).
+    for (int mi = 0; mi < CAMPAIGN_MISSION_COUNT; mi++) {
+        campaign_new(c);
+        campaign_start_mission(c, mi, m, w, astar, q);
+
+        int steep_roads = 0;
+        for (int y = 0; y < m->h; y++) {
+            for (int x = 0; x < m->w; x++) {
+                if (m->terrain[y * m->w + x] != TERRAIN_ROAD) continue;
+                int h0 = (int)map_get_height(m, x, y);
+                if (x + 1 < m->w && m->terrain[y * m->w + (x + 1)] == TERRAIN_ROAD) {
+                    if (abs(h0 - (int)map_get_height(m, x + 1, y)) > 1) steep_roads++;
+                }
+                if (y + 1 < m->h && m->terrain[(y + 1) * m->w + x] == TERRAIN_ROAD) {
+                    if (abs(h0 - (int)map_get_height(m, x, y + 1)) > 1) steep_roads++;
+                }
+            }
+        }
+        ASSERT_EQ_INT(steep_roads, 0);
+
+        int base_ids[6] = {
+            c->econ[0].hq_bldg_id, c->econ[0].barracks_bldg_id, c->econ[0].tank_factory_bldg_id,
+            c->econ[1].hq_bldg_id, c->econ[1].barracks_bldg_id, c->econ[1].tank_factory_bldg_id
+        };
+        for (int bi = 0; bi < 6; bi++) {
+            ASSERT_TRUE(base_ids[bi] >= 0 && base_ids[bi] < m->building_count);
+            const building_t* b = &m->buildings[base_ids[bi]];
+            int inf_exits = 0, veh_exits = 0;
+            for (int dy = -1; dy <= (int)b->h; dy++) {
+                for (int dx = -1; dx <= (int)b->w; dx++) {
+                    if (dx >= 0 && dx < (int)b->w && dy >= 0 && dy < (int)b->h) continue;
+                    int nx = b->tx + dx, ny = b->ty + dy;
+                    if (!map_in_bounds(m, nx, ny)) continue;
+                    if (map_tile_move_cost(m, nx, ny, false) > 0u) inf_exits++;
+                    if (map_tile_move_cost(m, nx, ny, true) > 0u) veh_exits++;
+                }
+            }
+            ASSERT_TRUE(inf_exits >= 2);
+            ASSERT_TRUE(veh_exits >= 2);
+        }
+
+        if (mi == 0 || mi == 4) {
+            int n_lamp = 0, n_bar = 0, n_kiosk = 0, n_fnt = 0, n_h3 = 0;
+            for (int k = 0; k < m->w * m->h; k++) {
+                if (m->prop_kind[k] == PROP_STREETLAMP) n_lamp++;
+                else if (m->prop_kind[k] == PROP_BARRICADE) n_bar++;
+                else if (m->prop_kind[k] == PROP_KIOSK) n_kiosk++;
+                else if (m->prop_kind[k] == PROP_FOUNTAIN) n_fnt++;
+            }
+            for (int b = 0; b < m->building_count; b++) {
+                const building_t* bl = &m->buildings[b];
+                if (bl->active && bl->kind == BLDG_HOUSE && (bl->variant % 4u) == 3u) n_h3++;
+            }
+            ASSERT_TRUE(n_lamp > 0 && n_bar > 0 && n_kiosk > 0 && n_fnt > 0);
+            ASSERT_TRUE(n_h3 > 0);
+        }
+
+        // 2. OP.01 north & south bridgehead barricades sit near the actual river crossing
+        if (mi == 0) {
+            int by0 = (int)(m->h * 0.22f);
+            int by2 = (int)(m->h * 0.78f);
+            int sum0 = 0, cnt0 = 0, sum2 = 0, cnt2 = 0;
+            for (int x = 0; x < m->w; x++) {
+                if (m->terrain[(by0 - 3) * m->w + x] == TERRAIN_WATER) { sum0 += x; cnt0++; }
+                if (m->terrain[(by2 + 3) * m->w + x] == TERRAIN_WATER) { sum2 += x; cnt2++; }
+            }
+            ASSERT_TRUE(cnt0 > 0 && cnt2 > 0);
+            int rx0 = sum0 / cnt0;
+            int rx2 = sum2 / cnt2;
+            bool north_bar = false, south_bar = false;
+            for (int dx = -6; dx <= -3; dx++) {
+                if (map_in_bounds(m, rx0 + dx, by0) && m->prop_kind[by0 * m->w + (rx0 + dx)] == PROP_BARRICADE) {
+                    north_bar = true;
+                }
+            }
+            for (int dx = 3; dx <= 6; dx++) {
+                if (map_in_bounds(m, rx2 + dx, by2) && m->prop_kind[by2 * m->w + (rx2 + dx)] == PROP_BARRICADE) {
+                    south_bar = true;
+                }
+            }
+            ASSERT_TRUE(north_bar);
+            ASSERT_TRUE(south_bar);
+        }
+
+        // 3. OP.05: non-base buildings must not encroach on the E-W canal boulevards or N-S avenues
+        if (mi == 4) {
+            int canal_x = (2 * m->w) / 3;
+            bool ew_road_y[MAP_MAX_H] = { false };
+            for (int y = 0; y < m->h; y++) {
+                if (m->terrain[y * m->w + canal_x] == TERRAIN_ROAD) ew_road_y[y] = true;
+            }
+            int ns_av[4] = { m->w / 3, m->w / 2, canal_x - 9, canal_x + 9 };
+            int encroach = 0;
+            for (int b = 0; b < m->building_count; b++) {
+                const building_t* bl = &m->buildings[b];
+                if (!bl->active) continue;
+                if (bl->kind == BLDG_HQ || bl->kind == BLDG_BARRACKS || bl->kind == BLDG_TANK_FACTORY) continue;
+                for (int dy = 0; dy < (int)bl->h; dy++) {
+                    for (int dx = 0; dx < (int)bl->w; dx++) {
+                        int tx = bl->tx + dx, ty = bl->ty + dy;
+                        if (tx >= 22 && tx <= m->w - 22 && ew_road_y[ty]) encroach++;
+                        if (ty >= 18 && ty <= m->h - 18) {
+                            for (int ai = 0; ai < 4; ai++) {
+                                if (abs(tx - ns_av[ai]) <= 1) encroach++;
+                            }
+                        }
+                    }
+                }
+            }
+            ASSERT_EQ_INT(encroach, 0);
+        }
+    }
+
+    // 4. FOW honesty: enemy Barracks/Tank Factory live HP bars hidden in FOG_EXPLORED, visible only in FOG_VISIBLE
+    ASSERT_TRUE(!campaign_bldg_hp_visible(BLDG_BARRACKS, 1u, FOG_UNEXPLORED));
+    ASSERT_TRUE(!campaign_bldg_hp_visible(BLDG_BARRACKS, 1u, FOG_EXPLORED));
+    ASSERT_TRUE(campaign_bldg_hp_visible(BLDG_BARRACKS, 1u, FOG_VISIBLE));
+    ASSERT_TRUE(!campaign_bldg_hp_visible(BLDG_TANK_FACTORY, 1u, FOG_EXPLORED));
+    ASSERT_TRUE(campaign_bldg_hp_visible(BLDG_TANK_FACTORY, 1u, FOG_VISIBLE));
+    ASSERT_TRUE(campaign_bldg_hp_visible(BLDG_BARRACKS, 0u, FOG_EXPLORED));
+    ASSERT_TRUE(campaign_bldg_hp_visible(BLDG_TANK_FACTORY, 0u, FOG_EXPLORED));
+    ASSERT_TRUE(campaign_bldg_hp_visible(BLDG_HQ, 1u, FOG_EXPLORED));
+    ASSERT_TRUE(!campaign_bldg_hp_visible(BLDG_HQ, 1u, FOG_UNEXPLORED));
+
+    free(c); free(w); free(q); free(astar); free(m);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -6037,6 +6172,7 @@ int main(void) {
     RUN_TEST(test_barracks_tank_factory_buildings_props_and_repair);
     RUN_TEST(test_barracks_tank_factory_parallel_production_and_lockout);
     RUN_TEST(test_massive_mission_scenes_atlas_trees_and_urban_detail);
+    RUN_TEST(test_fix_massive_missions_review_findings);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

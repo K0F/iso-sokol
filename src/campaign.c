@@ -772,16 +772,27 @@ static int place_facility_near(map_t* m, int cx, int cy, building_kind_t kind, u
 }
 
 static int place_near(map_t* m, int cx, int cy, building_kind_t kind, uint8_t faction, float hp) {
+    int bw = (kind == BLDG_WAREHOUSE || kind == BLDG_FACTORY || kind == BLDG_HQ ||
+              kind == BLDG_BARRACKS || kind == BLDG_TANK_FACTORY) ? 2 : 1;
     for (int r = 0; r <= 14; r++) {
         for (int dy = -r; dy <= r; dy++) {
             for (int dx = -r; dx <= r; dx++) {
                 if (abs(dx) != r && abs(dy) != r) continue;
                 int tx = cx + dx, ty = cy + dy;
-                if (tx < 2 || ty < 2 || tx + 1 >= m->w - 2 || ty + 1 >= m->h - 2) continue;
-                int idx = ty * m->w + tx;
-                terrain_t t = (terrain_t)m->terrain[idx];
-                if (t == TERRAIN_WATER || t == TERRAIN_DEPOT || t == TERRAIN_ROCK) continue;
-                if (m->bldg_at[idx] >= 0) continue;
+                if (tx < 2 || ty < 2 || tx + bw > m->w - 2 || ty + bw > m->h - 2) continue;
+                bool ok = true;
+                for (int fy = 0; fy < bw && ok; fy++) {
+                    for (int fx = 0; fx < bw; fx++) {
+                        int idx = (ty + fy) * m->w + (tx + fx);
+                        terrain_t t = (terrain_t)m->terrain[idx];
+                        if (t == TERRAIN_WATER || t == TERRAIN_DEPOT ||
+                            t == TERRAIN_ROCK || t == TERRAIN_ROAD || m->bldg_at[idx] >= 0) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok) continue;
                 int id = map_add_building(m, tx, ty, kind, faction, 0u);
                 if (id >= 0) {
                     if (hp > 0.0f) {
@@ -821,7 +832,7 @@ static bool spawn_starter(unit_world_t* w, const map_t* m, unit_kind_t kind,
     return false;
 }
 
-static void connect_road_spur(map_t* m, int x0, int y0, int x1, int y1) {
+static void connect_road_spur(map_t* m, int x0, int y0, int x1, int y1, uint8_t target_h) {
     int dx = abs(x1 - x0), dy = abs(y1 - y0);
     int sx = (x0 < x1) ? 1 : -1, sy = (y0 < y1) ? 1 : -1;
     int err = dx - dy;
@@ -833,6 +844,7 @@ static void connect_road_spur(map_t* m, int x0, int y0, int x1, int y1) {
                 m->terrain[idx] = (uint8_t)TERRAIN_ROAD;
                 m->prop_kind[idx] = (uint8_t)PROP_NONE;
                 m->prop_hp[idx] = 0u;
+                map_set_height(m, x, y, target_h);
             }
         }
         if (x == x1 && y == y1) break;
@@ -885,23 +897,34 @@ void campaign_start_mission(campaign_t* c, int mission_idx, map_t* m,
     int ebrk  = place_facility_near(m, lay.brk_tx[1],  lay.brk_ty[1],  BLDG_BARRACKS,     1u, 550.0f);
     int etfac = place_facility_near(m, lay.tfac_tx[1], lay.tfac_ty[1], BLDG_TANK_FACTORY, 1u, 750.0f);
 
-    // Connect Barracks & Tank Factory gates to HQ pad with clean road spurs
-    if (phq >= 0 && pbrk >= 0) {
-        connect_road_spur(m, m->buildings[pbrk].tx + 1, m->buildings[pbrk].ty + 1,
-                          m->buildings[phq].tx + 1, m->buildings[phq].ty + 1);
+    // Level Barracks & Tank Factory to their HQ terrace and connect clean graded road spurs
+    if (phq >= 0) {
+        uint8_t phq_h = map_get_height(m, m->buildings[phq].tx, m->buildings[phq].ty);
+        if (pbrk >= 0) {
+            map_set_height(m, m->buildings[pbrk].tx, m->buildings[pbrk].ty, phq_h);
+            connect_road_spur(m, m->buildings[pbrk].tx + 1, m->buildings[pbrk].ty + 1,
+                              m->buildings[phq].tx + 1, m->buildings[phq].ty + 1, phq_h);
+        }
+        if (ptfac >= 0) {
+            map_set_height(m, m->buildings[ptfac].tx, m->buildings[ptfac].ty, phq_h);
+            connect_road_spur(m, m->buildings[ptfac].tx + 1, m->buildings[ptfac].ty + 1,
+                              m->buildings[phq].tx + 1, m->buildings[phq].ty + 1, phq_h);
+        }
     }
-    if (phq >= 0 && ptfac >= 0) {
-        connect_road_spur(m, m->buildings[ptfac].tx + 1, m->buildings[ptfac].ty + 1,
-                          m->buildings[phq].tx + 1, m->buildings[phq].ty + 1);
+    if (ehq >= 0) {
+        uint8_t ehq_h = map_get_height(m, m->buildings[ehq].tx, m->buildings[ehq].ty);
+        if (ebrk >= 0) {
+            map_set_height(m, m->buildings[ebrk].tx, m->buildings[ebrk].ty, ehq_h);
+            connect_road_spur(m, m->buildings[ebrk].tx + 1, m->buildings[ebrk].ty + 1,
+                              m->buildings[ehq].tx + 1, m->buildings[ehq].ty + 1, ehq_h);
+        }
+        if (etfac >= 0) {
+            map_set_height(m, m->buildings[etfac].tx, m->buildings[etfac].ty, ehq_h);
+            connect_road_spur(m, m->buildings[etfac].tx + 1, m->buildings[etfac].ty + 1,
+                              m->buildings[ehq].tx + 1, m->buildings[ehq].ty + 1, ehq_h);
+        }
     }
-    if (ehq >= 0 && ebrk >= 0) {
-        connect_road_spur(m, m->buildings[ebrk].tx + 1, m->buildings[ebrk].ty + 1,
-                          m->buildings[ehq].tx + 1, m->buildings[ehq].ty + 1);
-    }
-    if (ehq >= 0 && etfac >= 0) {
-        connect_road_spur(m, m->buildings[etfac].tx + 1, m->buildings[etfac].ty + 1,
-                          m->buildings[ehq].tx + 1, m->buildings[ehq].ty + 1);
-    }
+    map_recompute_shadows(m);
 
     for (int f = 0; f < CAMPAIGN_MAX_FACTIONS; f++) {
         faction_econ_t* e = &c->econ[f];

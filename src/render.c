@@ -2217,15 +2217,18 @@ void render_frame(
             // Campaign Base Complex (HQ / Barracks / Tank Factory) HP bar + overhead tag + selection brackets
             if (is_base_bldg && view->game_mode == GAME_MODE_CAMPAIGN &&
                 bfog != FOG_UNEXPLORED && bl->hp_max > 0.0f) {
-                float frac = bl->hp / bl->hp_max;
-                if (frac < 0.0f) frac = 0.0f;
-                if (frac > 1.0f) frac = 1.0f;
-                float bw = (bl->kind == BLDG_HQ) ? 34.0f : 28.0f;
-                uint32_t hc = (frac > 0.55f) ? abgr(112, 236, 108, 240)
-                            : ((frac > 0.25f) ? abgr(236, 198, 72, 240) : abgr(240, 76, 58, 245));
-                push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw, 3.0f, abgr(14, 16, 18, 225));
-                push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw * frac, 3.0f, hc);
                 bool is_enemy = (bl->faction == 1u);
+                bool show_hp = campaign_bldg_hp_visible(bl->kind, bl->faction, bfog);
+                if (show_hp) {
+                    float frac = bl->hp / bl->hp_max;
+                    if (frac < 0.0f) frac = 0.0f;
+                    if (frac > 1.0f) frac = 1.0f;
+                    float bw = (bl->kind == BLDG_HQ) ? 34.0f : 28.0f;
+                    uint32_t hc = (frac > 0.55f) ? abgr(112, 236, 108, 240)
+                                : ((frac > 0.25f) ? abgr(236, 198, 72, 240) : abgr(240, 76, 58, 245));
+                    push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw, 3.0f, abgr(14, 16, 18, 225));
+                    push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw * frac, 3.0f, hc);
+                }
                 const char* tag = "HQ";
                 float tx_off = 6.0f;
                 uint32_t tag_col = abgr(140, 250, 150, 255);
@@ -2239,14 +2242,18 @@ void render_frame(
                 } else if (bl->kind == BLDG_BARRACKS) {
                     tag = is_enemy ? "E-BRK" : "BRK";
                     tx_off = is_enemy ? 13.0f : 8.0f;
-                    tag_col = is_enemy ? abgr(248, 138, 118, 255) : abgr(158, 238, 160, 255);
+                    tag_col = is_enemy
+                        ? (show_hp ? abgr(248, 138, 118, 255) : abgr(182, 116, 108, 210))
+                        : abgr(158, 238, 160, 255);
                 } else {
                     tag = is_enemy ? "E-TFAC" : "TFAC";
                     tx_off = is_enemy ? 16.0f : 11.0f;
-                    tag_col = is_enemy ? abgr(248, 138, 118, 255) : abgr(244, 212, 128, 255);
+                    tag_col = is_enemy
+                        ? (show_hp ? abgr(248, 138, 118, 255) : abgr(182, 116, 108, 210))
+                        : abgr(244, 212, 128, 255);
                 }
-                push_semplice_text(r, atlas, p.x - tx_off, top_y - 11.0f, tag, tag_col);
-                top_y -= 14.0f;
+                push_semplice_text(r, atlas, p.x - tx_off, top_y - (show_hp ? 11.0f : 8.0f), tag, tag_col);
+                top_y -= (show_hp ? 14.0f : 11.0f);
                 if (view->hq_selected && bl->faction == 0u) {
                     float x0 = p.x - sr->pivot_x - 2.0f;
                     float y0 = p.y - sr->pivot_y - 2.0f;

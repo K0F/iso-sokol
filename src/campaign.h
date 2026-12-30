@@ -167,6 +167,12 @@ const char* campaign_kind_label(unit_kind_t k);
 int campaign_unit_branch(unit_kind_t k);
 int campaign_total_queued(const faction_econ_t* e);
 bool campaign_branch_alive(const campaign_t* c, const map_t* m, uint8_t faction, int branch);
+
+static inline bool campaign_bldg_hp_visible(uint8_t bldg_kind, uint8_t bldg_faction, uint8_t fog) {
+    if (fog == FOG_UNEXPLORED) return false;
+    if (bldg_faction == 0u || bldg_kind == BLDG_HQ) return true;
+    return fog == FOG_VISIBLE;
+}
 bool campaign_hq_enqueue(campaign_t* c, const map_t* m, const unit_world_t* w, uint8_t faction, unit_kind_t kind);
 bool campaign_hq_cancel_last(campaign_t* c, uint8_t faction);
 void campaign_hq_set_rally(campaign_t* c, const map_t* m, uint8_t faction, int tx, int ty);

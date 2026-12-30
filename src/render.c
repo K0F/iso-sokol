@@ -232,11 +232,19 @@ void render_build_ui(
         float card_w = (vp_w - 16.0f - gap * 11.0f) / 12.0f;
         if (card_w < 42.0f) card_w = 42.0f;
         float card_y = vp_h - 34.0f;
+        int total_q = campaign_total_queued(e);
         for (int i = 0; i < CAMP_PRODUCE_COUNT; i++) {
             unit_kind_t kind = campaign_produce_kind(i);
             uint32_t cost = campaign_unit_cost(kind);
-            bool can = hq_alive && e->queue_count < HQ_QUEUE_MAX &&
-                       e->req >= (float)cost && pop + e->queue_count < e->pop_cap;
+            int br = campaign_unit_branch(kind);
+            int br_q_count = e->queue_count;
+            if (e->prod_split) {
+                if (br == PROD_BRANCH_BARRACKS) br_q_count = e->barracks_q.count;
+                else if (br == PROD_BRANCH_TANK_FACTORY) br_q_count = e->tank_q.count;
+            }
+            bool br_ok = campaign_branch_alive(c, m, 0u, br);
+            bool can = hq_alive && br_ok && br_q_count < HQ_QUEUE_MAX &&
+                       e->req >= (float)cost && pop + total_q < e->pop_cap;
             int idx = view->ui_button_count;
             snprintf(s_ui_labels[idx], sizeof(s_ui_labels[idx]), "F%d %s %u",
                      i + 1, campaign_produce_label(i), (unsigned)cost);
@@ -244,7 +252,7 @@ void render_build_ui(
                         (ui_action_t)(UI_ACT_PRODUCE_0 + i), s_ui_labels[idx], can);
         }
         ui_btn_push(view, vp_w - 132.0f, vp_h - 56.0f, 124.0f, 18.0f,
-                    UI_ACT_CANCEL_QUEUE, "BSP: CANCEL Q", e->queue_count > 0);
+                    UI_ACT_CANCEL_QUEUE, "BSP: CANCEL Q", total_q > 0);
         return;
     }
 
@@ -866,7 +874,11 @@ static sprite_id_t building_sprite_id(const building_t* b) {
     if (st < 0) st = 0;
     if (st > 2) st = 2;
     switch ((building_kind_t)b->kind) {
-        case BLDG_HOUSE:        return (sprite_id_t)(SPR_BLDG_HOUSE0_OK + ((int)(b->variant % 3u)) * 3 + st);
+        case BLDG_HOUSE: {
+            int hv = (int)(b->variant % 4u);
+            if (hv == 3) return (sprite_id_t)(SPR_BLDG_HOUSE3_OK + st);
+            return (sprite_id_t)(SPR_BLDG_HOUSE0_OK + hv * 3 + st);
+        }
         case BLDG_COTTAGE:      return (sprite_id_t)(SPR_BLDG_COTTAGE_OK + st);
         case BLDG_BUNKER:       return (sprite_id_t)(SPR_BLDG_BUNKER_OK + st);
         case BLDG_CANTEEN:      return (sprite_id_t)(SPR_BLDG_CANTEEN_OK + st);
@@ -876,6 +888,8 @@ static sprite_id_t building_sprite_id(const building_t* b) {
         case BLDG_BARN:         return (sprite_id_t)(SPR_BLDG_BARN_OK + st);
         case BLDG_CORNER_BLOCK: return (sprite_id_t)(((b->variant & 1u) ? SPR_BLDG_CORNER1_OK : SPR_BLDG_CORNER0_OK) + st);
         case BLDG_HQ:           return (sprite_id_t)(SPR_BLDG_HQ_OK + st);
+        case BLDG_BARRACKS:     return (sprite_id_t)(SPR_BLDG_BARRACKS_OK + st);
+        case BLDG_TANK_FACTORY: return (sprite_id_t)(SPR_BLDG_TANK_FACTORY_OK + st);
     }
     return SPR_BLDG_HOUSE0_OK;
 }
@@ -883,10 +897,22 @@ static sprite_id_t building_sprite_id(const building_t* b) {
 static sprite_id_t prop_sprite_id(uint8_t prop, uint8_t var) {
     switch ((map_prop_t)prop) {
         case PROP_BIRCH:
-        case PROP_ALLEY_BIRCH:  return SPR_TREE_BIRCH;
-        case PROP_PINE:         return SPR_TREE_PINE;
-        case PROP_OAK:          return SPR_TREE_OAK;
-        case PROP_ALLEY_LINDEN: return SPR_TREE_LINDEN;
+        case PROP_ALLEY_BIRCH: {
+            uint8_t tv = var % 3u;
+            return (tv == 0u) ? SPR_TREE_BIRCH : ((tv == 1u) ? SPR_TREE_BIRCH1 : SPR_TREE_BIRCH2);
+        }
+        case PROP_PINE: {
+            uint8_t tv = var % 3u;
+            return (tv == 0u) ? SPR_TREE_PINE : ((tv == 1u) ? SPR_TREE_PINE1 : SPR_TREE_PINE2);
+        }
+        case PROP_OAK: {
+            uint8_t tv = var % 3u;
+            return (tv == 0u) ? SPR_TREE_OAK : ((tv == 1u) ? SPR_TREE_OAK1 : SPR_TREE_OAK2);
+        }
+        case PROP_ALLEY_LINDEN: {
+            uint8_t tv = var % 3u;
+            return (tv == 0u) ? SPR_TREE_LINDEN : ((tv == 1u) ? SPR_TREE_LINDEN1 : SPR_TREE_LINDEN2);
+        }
         case PROP_STUMP:        return SPR_TREE_STUMP;
         case PROP_FENCE:        return SPR_PROP_FENCE;
         case PROP_WALL:         return SPR_PROP_WALL;
@@ -903,6 +929,10 @@ static sprite_id_t prop_sprite_id(uint8_t prop, uint8_t var) {
         case PROP_HAYSTACK:     return SPR_PROP_HAYSTACK;
         case PROP_STONE_WALL:   return SPR_PROP_STONE_WALL;
         case PROP_BRIDGE_POST:  return SPR_PROP_BRIDGE_POST;
+        case PROP_STREETLAMP:   return SPR_PROP_STREETLAMP;
+        case PROP_BARRICADE:    return SPR_PROP_BARRICADE;
+        case PROP_KIOSK:        return SPR_PROP_KIOSK;
+        case PROP_FOUNTAIN:     return SPR_PROP_FOUNTAIN;
         default:                return SPR_WHITE_PX;
     }
 }
@@ -1420,6 +1450,35 @@ static void draw_ui_buttons(
     }
 }
 
+static void draw_branch_queue_widget(
+    render_state_t* r, const atlas_t* atlas,
+    float x, float by, float w, const char* tag, bool alive,
+    const uint8_t* items, int count, float timer, float total, uint32_t bar_col)
+{
+    char seg[64];
+    if (!alive) {
+        snprintf(seg, sizeof(seg), "%s:LOST", tag);
+        push_semplice_text(r, atlas, x, by + 3.0f, seg, abgr(248, 92, 78, 255));
+        push_rect_px(r, atlas, x, by + 15.0f, w, 3.0f, abgr(96, 30, 26, 235));
+        return;
+    }
+    if (count > 0 && total > 0.0f) {
+        float frac = 1.0f - timer / total;
+        if (frac < 0.0f) frac = 0.0f;
+        if (frac > 1.0f) frac = 1.0f;
+        snprintf(seg, sizeof(seg), "%s:%s %.0f%% Q%d/%d",
+                 tag, campaign_kind_label((unit_kind_t)items[0]),
+                 frac * 100.0f, count, HQ_QUEUE_MAX);
+        push_semplice_text(r, atlas, x, by + 3.0f, seg, abgr(228, 240, 212, 255));
+        push_rect_px(r, atlas, x, by + 15.0f, w, 3.0f, abgr(32, 42, 40, 235));
+        push_rect_px(r, atlas, x, by + 15.0f, w * frac, 3.0f, bar_col);
+    } else {
+        snprintf(seg, sizeof(seg), "%s:RDY Q0/%d", tag, HQ_QUEUE_MAX);
+        push_semplice_text(r, atlas, x, by + 3.0f, seg, abgr(180, 208, 188, 255));
+        push_rect_px(r, atlas, x, by + 15.0f, w, 3.0f, abgr(28, 36, 36, 210));
+    }
+}
+
 static void draw_campaign_hud(
     render_state_t* r, const map_t* m, const unit_world_t* w, const path_queue_t* q,
     const atlas_t* atlas, const render_view_t* view,
@@ -1438,6 +1497,10 @@ static void draw_campaign_hud(
         eh = m->buildings[ai->hq_bldg_id].hp;
         em = m->buildings[ai->hq_bldg_id].hp_max;
     }
+    bool hq_ok   = campaign_branch_alive(c, m, 0u, PROD_BRANCH_HQ);
+    bool brk_ok  = campaign_branch_alive(c, m, 0u, PROD_BRANCH_BARRACKS);
+    bool tfac_ok = campaign_branch_alive(c, m, 0u, PROD_BRANCH_TANK_FACTORY);
+
     int pop = campaign_count_faction_units(w, 0u);
     const campaign_mission_t* ms = campaign_get_mission(c->active_mission);
     char air_buf[16];
@@ -1450,9 +1513,10 @@ static void draw_campaign_hud(
 
     char buf[256];
     snprintf(buf, sizeof(buf),
-        "%s  REQ:%4.0f (+%.0f/s)  POP:%d/%d  OUR HQ:%4.0f/%4.0f  ENEMY HQ:%4.0f/%4.0f  AIR:%s  FPS:%.0f",
+        "%s  REQ:%4.0f (+%.0f/s)  POP:%d/%d  OUR HQ:%4.0f/%4.0f  BRK:%s  TFAC:%s  ENEMY HQ:%4.0f/%4.0f  AIR:%s  FPS:%.0f",
         ms ? ms->title : "CAMPAIGN", e->req, e->req_rate, pop, e->pop_cap,
-        ph, pm, eh, em, air_buf, view->fps);
+        ph, pm, brk_ok ? "OK" : "LOST", tfac_ok ? "OK" : "LOST",
+        eh, em, air_buf, view->fps);
     push_semplice_text(r, atlas, 8.0f, 6.0f, buf, abgr(232, 240, 210, 255));
 
     snprintf(buf, sizeof(buf),
@@ -1464,7 +1528,7 @@ static void draw_campaign_hud(
     push_semplice_text(r, atlas, 8.0f, 18.0f, buf, abgr(166, 204, 188, 255));
 
     push_semplice_text(r, atlas, 8.0f, 31.0f,
-        "TAB/[HQ]:HQ  R:RETREAT  RMB:RALLY  F1-F12:PRODUCE  BSP:CANCEL  J:AIR(120REQ)  ESC:PAUSE",
+        "TAB/[HQ]:BASE  R:RETREAT  K:EJECT  RMB:RALLY  F1-F12:PRODUCE  BSP:CANCEL  J:AIR(120REQ)  ESC:PAUSE",
         abgr(164, 182, 178, 255));
     push_semplice_text(r, atlas, 8.0f, 44.0f,
         "CAM:WASD/MMB/Wheel  SEL:LMB/Drag  RMB:Move/Attack/Garrison  E:Rng P:Path G:Grid U:OSC SPC",
@@ -1476,7 +1540,21 @@ static void draw_campaign_hud(
         push_rect_px(r, atlas, 0.0f, by - 1.0f, vp_w, 1.0f, abgr(64, 78, 72, 185));
         push_rect_px(r, atlas, 0.0f, by, vp_w, 56.0f, abgr(10, 14, 16, 218));
 
-        if (e->queue_count > 0 && e->build_total > 0.0f) {
+        if (e->prod_split) {
+            draw_branch_queue_widget(r, atlas, 8.0f, by, 124.0f, "BRK", brk_ok,
+                e->barracks_q.items, e->barracks_q.count, e->barracks_q.timer, e->barracks_q.total,
+                abgr(136, 240, 120, 240));
+            draw_branch_queue_widget(r, atlas, 142.0f, by, 132.0f, "TFAC", tfac_ok,
+                e->tank_q.items, e->tank_q.count, e->tank_q.timer, e->tank_q.total,
+                abgr(244, 198, 86, 240));
+            draw_branch_queue_widget(r, atlas, 284.0f, by, 118.0f, "HQ", hq_ok,
+                e->queue, e->queue_count, e->build_timer, e->build_total,
+                abgr(122, 222, 244, 240));
+            snprintf(buf, sizeof(buf),
+                "RALLY:(%d,%d)  RMB:SET RALLY  POP:%d/%d",
+                (int)e->rally_tx, (int)e->rally_ty, pop, e->pop_cap);
+            push_semplice_text(r, atlas, 414.0f, by + 6.0f, buf, abgr(206, 226, 198, 255));
+        } else if (e->queue_count > 0 && e->build_total > 0.0f) {
             float frac = 1.0f - e->build_timer / e->build_total;
             if (frac < 0.0f) frac = 0.0f;
             if (frac > 1.0f) frac = 1.0f;
@@ -1581,7 +1659,7 @@ static void draw_menu_screen(
                 c ? c->roster_count : 0, rank_cnt[3], rank_cnt[2], rank_cnt[1], rank_cnt[0]);
             push_semplice_text(r, atlas, px + 36.0f, py + 112.0f, buf, abgr(248, 232, 164, 255));
             push_semplice_text(r, atlas, px + 36.0f, py + 132.0f,
-                               "HQ PRODUCTION: F1-F12 / CLICK CARDS   RMB: RALLY   J: AIRSTRIKE (120 REQ)",
+                               "PARALLEL PRODUCTION (HQ+BRK+TFAC): F1-F12/CLICK  RMB:RALLY  K:EJECT  J:AIR(120REQ)",
                                abgr(140, 174, 160, 255));
             break;
         }
@@ -2123,8 +2201,9 @@ void render_frame(
             float bh = (float)map_get_height(m, bl->tx, bl->ty);
             iso_vec2_t p = iso_world_to_screen_h((float)bl->tx + (float)bl->w * 0.5f, (float)bl->ty + (float)bl->h * 0.5f, bh);
             sprite_id_t bsid = building_sprite_id(bl);
+            bool is_base_bldg = (bl->kind == BLDG_HQ || bl->kind == BLDG_BARRACKS || bl->kind == BLDG_TANK_FACTORY);
             uint32_t btint = apply_fow_shade(apply_frost_tint(abgr(244, 244, 246, 255), m->freeze_level * 0.65f), bfog);
-            if (bl->kind == BLDG_HQ && bl->faction < 2u) {
+            if (is_base_bldg && bl->faction < 2u) {
                 btint = scale_rgb_tint(btint,
                     (bl->faction == 0u) ? 0.90f : 1.14f,
                     (bl->faction == 0u) ? 0.98f : 0.90f,
@@ -2135,24 +2214,40 @@ void render_frame(
             const sprite_rect_t* sr = &atlas->rects[bsid];
             float top_y = p.y - sr->pivot_y - 3.0f;
 
-            // Campaign HQ objective HP bar + overhead marker (explored/visible only)
-            if (bl->kind == BLDG_HQ && view->game_mode == GAME_MODE_CAMPAIGN &&
+            // Campaign Base Complex (HQ / Barracks / Tank Factory) HP bar + overhead tag + selection brackets
+            if (is_base_bldg && view->game_mode == GAME_MODE_CAMPAIGN &&
                 bfog != FOG_UNEXPLORED && bl->hp_max > 0.0f) {
                 float frac = bl->hp / bl->hp_max;
                 if (frac < 0.0f) frac = 0.0f;
                 if (frac > 1.0f) frac = 1.0f;
-                float bw = 34.0f;
+                float bw = (bl->kind == BLDG_HQ) ? 34.0f : 28.0f;
                 uint32_t hc = (frac > 0.55f) ? abgr(112, 236, 108, 240)
                             : ((frac > 0.25f) ? abgr(236, 198, 72, 240) : abgr(240, 76, 58, 245));
                 push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw, 3.0f, abgr(14, 16, 18, 225));
                 push_rect_px(r, atlas, p.x - bw * 0.5f, top_y, bw * frac, 3.0f, hc);
-                uint8_t pulse = (uint8_t)(195.0f + 60.0f * sinf(view->anim_time * 6.0f));
-                bool enemy_hq = (bl->faction == 1u);
-                uint32_t tag_col = enemy_hq ? abgr(255, pulse, 110, 255) : abgr(140, 250, 150, 255);
-                push_semplice_text(r, atlas, p.x - (enemy_hq ? 20.0f : 6.0f),
-                                   top_y - 11.0f, enemy_hq ? "TARGET HQ" : "HQ", tag_col);
+                bool is_enemy = (bl->faction == 1u);
+                const char* tag = "HQ";
+                float tx_off = 6.0f;
+                uint32_t tag_col = abgr(140, 250, 150, 255);
+                if (bl->kind == BLDG_HQ) {
+                    if (is_enemy) {
+                        uint8_t pulse = (uint8_t)(195.0f + 60.0f * sinf(view->anim_time * 6.0f));
+                        tag = "TARGET HQ";
+                        tx_off = 22.0f;
+                        tag_col = abgr(255, pulse, 110, 255);
+                    }
+                } else if (bl->kind == BLDG_BARRACKS) {
+                    tag = is_enemy ? "E-BRK" : "BRK";
+                    tx_off = is_enemy ? 13.0f : 8.0f;
+                    tag_col = is_enemy ? abgr(248, 138, 118, 255) : abgr(158, 238, 160, 255);
+                } else {
+                    tag = is_enemy ? "E-TFAC" : "TFAC";
+                    tx_off = is_enemy ? 16.0f : 11.0f;
+                    tag_col = is_enemy ? abgr(248, 138, 118, 255) : abgr(244, 212, 128, 255);
+                }
+                push_semplice_text(r, atlas, p.x - tx_off, top_y - 11.0f, tag, tag_col);
                 top_y -= 14.0f;
-                if (view->hq_selected && !enemy_hq) {
+                if (view->hq_selected && bl->faction == 0u) {
                     float x0 = p.x - sr->pivot_x - 2.0f;
                     float y0 = p.y - sr->pivot_y - 2.0f;
                     float x1 = x0 + sr->w + 4.0f;
@@ -2171,7 +2266,8 @@ void render_frame(
             }
 
             // Micro HP bar & garrison badge ONLY when visible (or friendly-occupied)
-            if (bfog == FOG_VISIBLE && bl->hp < bl->hp_max && bl->hp_max > 0.0f) {
+            if (!(is_base_bldg && view->game_mode == GAME_MODE_CAMPAIGN) &&
+                bfog == FOG_VISIBLE && bl->hp < bl->hp_max && bl->hp_max > 0.0f) {
                 float bw = (bl->w > 1u) ? 26.0f : 16.0f;
                 float frac = bl->hp / bl->hp_max;
                 uint32_t hc = (frac > 0.55f) ? abgr(236, 198, 72, 235) : abgr(236, 84, 58, 240);

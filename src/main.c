@@ -249,10 +249,28 @@ static void launch_campaign_mission(int idx) {
     if (idx >= CAMPAIGN_MISSION_COUNT) idx = CAMPAIGN_MISSION_COUNT - 1;
     campaign_start_mission(&g_app->campaign, idx, &g_app->map, &g_app->world,
                            &g_app->astar, &g_app->queue);
-    const campaign_mission_t* ms = campaign_get_mission(idx);
-    float fx = ms ? (float)ms->map_w * 0.36f : 24.0f;
-    float fy = ms ? (float)ms->map_h * 0.5f : 32.0f;
-    iso_vec2_t focus = iso_world_to_screen_h(fx, fy, map_get_height_at(&g_app->map, (int)fx, (int)fy));
+    float fx = (float)g_app->map.w * 0.5f;
+    float fy = (float)g_app->map.h * 0.5f;
+    const faction_econ_t* pe = &g_app->campaign.econ[0];
+    if (pe->hq_bldg_id >= 0 && pe->hq_bldg_id < g_app->map.building_count &&
+        g_app->map.buildings[pe->hq_bldg_id].active) {
+        const building_t* hq = &g_app->map.buildings[pe->hq_bldg_id];
+        fx = (float)hq->tx + (float)hq->w * 0.5f;
+        fy = (float)hq->ty + (float)hq->h * 0.5f;
+        float rx = (float)pe->rally_tx + 0.5f - fx;
+        float ry = (float)pe->rally_ty + 0.5f - fy;
+        float rlen = hypotf(rx, ry);
+        if (rlen > 0.5f) {
+            float nudge = (rlen < 8.0f) ? rlen : 8.0f;
+            fx += (rx / rlen) * nudge;
+            fy += (ry / rlen) * nudge;
+        }
+        if (fx < 2.0f) fx = 2.0f;
+        if (fy < 2.0f) fy = 2.0f;
+        if (fx > (float)g_app->map.w - 2.0f) fx = (float)g_app->map.w - 2.0f;
+        if (fy > (float)g_app->map.h - 2.0f) fy = (float)g_app->map.h - 2.0f;
+    }
+    iso_vec2_t focus = iso_world_to_screen_h(fx, fy, map_get_height_at(&g_app->map, fx, fy));
     g_app->view.cam_x = focus.x;
     g_app->view.cam_y = focus.y;
     g_app->view.zoom = 1.65f;
@@ -370,7 +388,11 @@ static sprite_id_t main_building_sprite_id(const building_t* b) {
     if (st < 0) st = 0;
     if (st > 2) st = 2;
     switch ((building_kind_t)b->kind) {
-        case BLDG_HOUSE:        return (sprite_id_t)(SPR_BLDG_HOUSE0_OK + ((int)(b->variant % 3u)) * 3 + st);
+        case BLDG_HOUSE: {
+            int hv = (int)(b->variant % 4u);
+            if (hv == 3) return (sprite_id_t)(SPR_BLDG_HOUSE3_OK + st);
+            return (sprite_id_t)(SPR_BLDG_HOUSE0_OK + hv * 3 + st);
+        }
         case BLDG_COTTAGE:      return (sprite_id_t)(SPR_BLDG_COTTAGE_OK + st);
         case BLDG_BUNKER:       return (sprite_id_t)(SPR_BLDG_BUNKER_OK + st);
         case BLDG_CANTEEN:      return (sprite_id_t)(SPR_BLDG_CANTEEN_OK + st);
@@ -380,6 +402,8 @@ static sprite_id_t main_building_sprite_id(const building_t* b) {
         case BLDG_BARN:         return (sprite_id_t)(SPR_BLDG_BARN_OK + st);
         case BLDG_CORNER_BLOCK: return (sprite_id_t)(((b->variant & 1u) ? SPR_BLDG_CORNER1_OK : SPR_BLDG_CORNER0_OK) + st);
         case BLDG_HQ:           return (sprite_id_t)(SPR_BLDG_HQ_OK + st);
+        case BLDG_BARRACKS:     return (sprite_id_t)(SPR_BLDG_BARRACKS_OK + st);
+        case BLDG_TANK_FACTORY: return (sprite_id_t)(SPR_BLDG_TANK_FACTORY_OK + st);
     }
     return SPR_BLDG_HOUSE0_OK;
 }
@@ -479,14 +503,18 @@ static void handle_lmb_click(float sx, float sy, bool additive) {
         int bid = pick_building_at_screen(sx, sy);
         if (bid >= 0) {
             const building_t* b = &g_app->map.buildings[bid];
-            if (g_app->game_mode == GAME_MODE_CAMPAIGN &&
-                bid == g_app->campaign.econ[0].hq_bldg_id && b->active) {
+            const faction_econ_t* pe = &g_app->campaign.econ[0];
+            bool is_player_base = (g_app->game_mode == GAME_MODE_CAMPAIGN && b->active &&
+                (bid == pe->hq_bldg_id || bid == pe->barracks_bldg_id ||
+                 bid == pe->tank_factory_bldg_id));
+            bool can_select_garrison = (b->active && b->occupant_count > 0u && b->occupant_faction == 0u);
+            if (is_player_base && !(can_select_garrison && (g_app->view.hq_selected || additive))) {
                 set_hq_selected(true);
                 g_app->last_click_unit_id = -1;
                 g_app->last_click_tick = 0u;
                 return;
             }
-            if (b->active && b->occupant_count > 0u && b->occupant_faction == 0u) {
+            if (can_select_garrison) {
                 if (!additive) clear_selection();
                 g_app->view.hq_selected = false;
                 for (int i = 0; i < MAX_UNITS; i++) {
@@ -848,6 +876,9 @@ static void event(const sapp_event* ev) {
                 case SAPP_KEYCODE_H:
                     g_app->view.show_hud = !g_app->view.show_hud;
                     break;
+                case SAPP_KEYCODE_K:
+                    units_eject_garrison_selected(&g_app->world, &g_app->map);
+                    break;
                 case SAPP_KEYCODE_LEFT_BRACKET:
                     g_app->view.sim_speed -= 0.10f;
                     if (g_app->view.sim_speed < 0.25f) g_app->view.sim_speed = 0.25f;
@@ -948,9 +979,6 @@ static void event(const sapp_event* ev) {
                     break;
                 case SAPP_KEYCODE_Z:
                     units_cycle_temperature(&g_app->world, &g_app->map);
-                    break;
-                case SAPP_KEYCODE_K:
-                    units_eject_garrison_selected(&g_app->world, &g_app->map);
                     break;
                 case SAPP_KEYCODE_I:
                     g_app->world.fog_enabled = !g_app->world.fog_enabled;

@@ -27,6 +27,7 @@
 #include "atlas.h"
 #include "osc_audio.h"
 #include "campaign.h"
+#include "net.h"
 
 #ifndef BENCH_MODE
 static int g_tests_run = 0;
@@ -6127,6 +6128,154 @@ static void test_mp_faction_scoped_orders_and_pvp_symmetry(void) {
 
     free(c); free(w); free(q); free(astar); free(m);
 }
+
+static void test_sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static void test_mp_framing_and_map_rle_roundtrip(void) {
+    net_session_t* host = calloc(1, sizeof(net_session_t));
+    net_session_t* cli  = calloc(1, sizeof(net_session_t));
+    net_init(host);
+    net_init(cli);
+
+    // 1. Localhost TCP handshake (ephemeral port 0) -> HELLO / HELLO_ACK / LOBBY_STATE
+    ASSERT_TRUE(net_host_start(host, 0u, "HOST_T520", 2, true));
+    ASSERT_TRUE(host->listen_port > 0u);
+    ASSERT_TRUE(net_client_connect(cli, "127.0.0.1", host->listen_port, "CLI_WIN"));
+
+    for (int step = 0; step < 80; step++) {
+        net_lobby_poll(host, 0.01f);
+        net_lobby_poll(cli, 0.01f);
+        if (host->lobby.client_connected && cli->state == NET_STATE_LOBBY &&
+            cli->lobby.mission_idx == 2) break;
+        test_sleep_ms(5);
+    }
+    ASSERT_TRUE(host->lobby.client_connected);
+    ASSERT_EQ_INT(cli->state, NET_STATE_LOBBY);
+    ASSERT_EQ_INT(cli->lobby.mission_idx, 2);
+    ASSERT_TRUE(strcmp(host->lobby.client_name, "CLI_WIN") == 0);
+    ASSERT_TRUE(strcmp(cli->lobby.host_name, "HOST_T520") == 0);
+
+    // 2. Coalesced multi-frame delivery (3 frames sent back-to-back)
+    const uint8_t f0[4] = { 0x11, 0x22, 0x33, 0x44 };
+    const uint8_t f1[6] = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+    const uint8_t f2[2] = { 0x5A, 0xA5 };
+    ASSERT_TRUE(net_send_frame(host, 200u, f0, 4u));
+    ASSERT_TRUE(net_send_frame(host, 201u, f1, 6u));
+    ASSERT_TRUE(net_send_frame(host, 202u, f2, 2u));
+
+    uint8_t rtype[3] = { 0 };
+    uint32_t rlen[3] = { 0 };
+    uint8_t rbuf[3][16];
+    memset(rbuf, 0, sizeof(rbuf));
+    int got = 0;
+    for (int step = 0; step < 80 && got < 3; step++) {
+        net_flush(host);
+        int rc = net_recv_frame(cli, &rtype[got], rbuf[got], sizeof(rbuf[got]), &rlen[got]);
+        if (rc > 0) {
+            if (rtype[got] >= 200u) got++;
+        } else {
+            test_sleep_ms(5);
+        }
+    }
+    ASSERT_EQ_INT(got, 3);
+    ASSERT_EQ_INT(rtype[0], 200); ASSERT_EQ_INT(rlen[0], 4); ASSERT_TRUE(memcmp(rbuf[0], f0, 4) == 0);
+    ASSERT_EQ_INT(rtype[1], 201); ASSERT_EQ_INT(rlen[1], 6); ASSERT_TRUE(memcmp(rbuf[1], f1, 6) == 0);
+    ASSERT_EQ_INT(rtype[2], 202); ASSERT_EQ_INT(rlen[2], 2); ASSERT_TRUE(memcmp(rbuf[2], f2, 2) == 0);
+
+    // 3. Oversized frame header (> NET_MAX_FRAME_BYTES) cleanly disconnects receiver without overflow
+    uint8_t bad_hdr[5] = { 0x01, 0x00, 0x04, 0x00, 0x01 }; /* LE u32 = 262145 > 262144 */
+    ASSERT_TRUE(net_send_raw_for_test(host, bad_hdr, 5u));
+    for (int step = 0; step < 60 && cli->state != NET_STATE_DISCONNECTED; step++) {
+        net_flush(host);
+        net_lobby_poll(cli, 0.01f);
+        test_sleep_ms(5);
+    }
+    ASSERT_EQ_INT(cli->state, NET_STATE_DISCONNECTED);
+
+    net_shutdown(cli);
+    net_shutdown(host);
+
+    // 4. Protocol version mismatch rejects cleanly with "VERSION MISMATCH"
+    net_init(host);
+    net_init(cli);
+    ASSERT_TRUE(net_host_start(host, 0u, "HOST_V1", 0, true));
+    cli->proto_ver_override = 99u;
+    ASSERT_TRUE(net_client_connect(cli, "127.0.0.1", host->listen_port, "OLD_CLI"));
+    for (int step = 0; step < 80 && cli->state != NET_STATE_DISCONNECTED; step++) {
+        net_lobby_poll(host, 0.01f);
+        net_lobby_poll(cli, 0.01f);
+        test_sleep_ms(5);
+    }
+    ASSERT_EQ_INT(cli->state, NET_STATE_DISCONNECTED);
+    ASSERT_TRUE(strstr(cli->status_msg, "VERSION MISMATCH") != NULL);
+    ASSERT_TRUE(!host->lobby.client_connected);
+    net_shutdown(cli);
+    net_shutdown(host);
+
+    // 5. 160x160 OP.05 NET_MSG_MAP_INIT RLE round-trip + wire-level FOW economy hygiene
+    map_t* m = calloc(1, sizeof(map_t));
+    map_t* m2 = calloc(1, sizeof(map_t));
+    astar_ctx_t* astar = calloc(1, sizeof(astar_ctx_t));
+    path_queue_t* q = calloc(1, sizeof(path_queue_t));
+    unit_world_t* w = calloc(1, sizeof(unit_world_t));
+    unit_world_t* w2 = calloc(1, sizeof(unit_world_t));
+    campaign_t* c = calloc(1, sizeof(campaign_t));
+    campaign_t* c2 = calloc(1, sizeof(campaign_t));
+    uint8_t* enc = calloc(1, NET_MAX_FRAME_BYTES);
+
+    campaign_new(c);
+    campaign_start_pvp_mission(c, 4, 7777u, true, m, w, astar, q);
+    c->econ[0].req = 999.0f;
+    c->econ[0].rally_tx = 37;
+    c->econ[0].rally_ty = 41;
+    uint32_t elen = net_encode_map_init(m, c, w, 1u, enc, NET_MAX_FRAME_BYTES);
+    ASSERT_TRUE(elen > 64u && elen < NET_MAX_FRAME_BYTES);
+
+    uint8_t cf = 255u;
+    ASSERT_TRUE(net_decode_map_init(enc, elen, m2, c2, w2, &cf));
+    ASSERT_EQ_INT(cf, 1);
+    ASSERT_EQ_INT(m2->w, 160);
+    ASSERT_EQ_INT(m2->h, 160);
+    int ncells = m->w * m->h;
+    ASSERT_TRUE(memcmp(m->terrain, m2->terrain, (size_t)ncells) == 0);
+    ASSERT_TRUE(memcmp(m->height, m2->height, (size_t)ncells) == 0);
+    ASSERT_TRUE(memcmp(m->variant, m2->variant, (size_t)ncells) == 0);
+    ASSERT_TRUE(memcmp(m->prop_kind, m2->prop_kind, (size_t)ncells) == 0);
+    ASSERT_TRUE(memcmp(m->prop_hp, m2->prop_hp, (size_t)ncells) == 0);
+    ASSERT_EQ_INT(m2->depot_count, m->depot_count);
+    ASSERT_EQ_INT(m2->building_count, m->building_count);
+    for (int b = 0; b < m->building_count; b++) {
+        ASSERT_EQ_INT(m2->buildings[b].tx, m->buildings[b].tx);
+        ASSERT_EQ_INT(m2->buildings[b].ty, m->buildings[b].ty);
+        ASSERT_EQ_INT(m2->buildings[b].kind, m->buildings[b].kind);
+        ASSERT_EQ_INT(m2->buildings[b].faction, m->buildings[b].faction);
+    }
+    int nverts = (m->w + 1) * (m->h + 1);
+    for (int v = 0; v < nverts; v++) {
+        ASSERT_NEAR(m2->vheight[v], m->vheight[v], 0.006);
+    }
+    // Wire FOW hygiene: host's econ[0] req & rally must NOT be leaked to client (faction 1)
+    ASSERT_NEAR(c2->econ[0].req, 0.0f, 0.001);
+    ASSERT_EQ_INT(c2->econ[0].rally_tx, 0);
+    ASSERT_EQ_INT(c2->econ[0].rally_ty, 0);
+    ASSERT_EQ_INT(c2->econ[1].hq_bldg_id, c->econ[1].hq_bldg_id);
+    ASSERT_EQ_INT(c2->econ[1].barracks_bldg_id, c->econ[1].barracks_bldg_id);
+    ASSERT_EQ_INT(c2->econ[1].tank_factory_bldg_id, c->econ[1].tank_factory_bldg_id);
+    ASSERT_NEAR(c2->econ[1].req, c->econ[1].req, 0.01);
+    ASSERT_EQ_INT(c2->econ[1].pop_cap, c->econ[1].pop_cap);
+
+    free(enc); free(c2); free(c); free(w2); free(w); free(q); free(astar); free(m2); free(m);
+    free(cli); free(host);
+}
 #endif
 
 #ifdef BENCH_MODE
@@ -6287,6 +6436,7 @@ int main(void) {
     RUN_TEST(test_massive_mission_scenes_atlas_trees_and_urban_detail);
     RUN_TEST(test_fix_massive_missions_review_findings);
     RUN_TEST(test_mp_faction_scoped_orders_and_pvp_symmetry);
+    RUN_TEST(test_mp_framing_and_map_rle_roundtrip);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

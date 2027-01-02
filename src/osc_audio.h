@@ -5,9 +5,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "synth_audio.h"
 #include "units.h"
 
 #define ISO_OSC_DEFAULT_PORT 57120u
+
+typedef enum {
+    AUDIO_MODE_MUTE    = 0,
+    AUDIO_MODE_BUILTIN = 1,
+    AUDIO_MODE_OSC     = 2
+} audio_mode_t;
 
 typedef struct {
     int sock_fd;
@@ -17,6 +24,8 @@ typedef struct {
     void* win_sc_proc;
 #endif
     bool enabled;
+    audio_mode_t mode;
+    synth_audio_t* synth;
     uint16_t port;
     uint32_t addr_be;
     double last_step_t;
@@ -38,6 +47,7 @@ typedef struct {
     float last_weather_sent_int;
     float last_amp_sent;
     uint64_t packets_sent;
+    uint64_t synth_events_sent;
 } osc_audio_t;
 
 float osc_audio_scale_amp(float base_amp, uint8_t intensity);
@@ -47,6 +57,9 @@ size_t osc_encode_ifi(uint8_t* buf, size_t cap, const char* addr, int32_t a, flo
 size_t osc_encode_iffi(uint8_t* buf, size_t cap, const char* addr, int32_t a, float b, float c, int32_t d);
 
 void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enabled);
+void osc_audio_attach_synth(osc_audio_t* a, synth_audio_t* synth);
+audio_mode_t osc_audio_set_mode(osc_audio_t* a, audio_mode_t mode);
+audio_mode_t osc_audio_cycle_mode(audio_mode_t cur);
 bool osc_audio_set_enabled(osc_audio_t* a, bool enabled);
 bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path);
 void osc_audio_send_weather(osc_audio_t* a, int weather_kind, float intensity, int thunder_flag);

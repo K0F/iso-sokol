@@ -158,6 +158,38 @@ static void osc_send_packet(osc_audio_t* a, const uint8_t* buf, size_t len) {
     a->packets_sent++;
 }
 
+static audio_mode_t osc_effective_mode(const osc_audio_t* a) {
+    if (!a) return AUDIO_MODE_MUTE;
+    if (a->mode == AUDIO_MODE_BUILTIN && a->synth != NULL) return AUDIO_MODE_BUILTIN;
+    if (a->mode == AUDIO_MODE_OSC || a->enabled) return AUDIO_MODE_OSC;
+    return AUDIO_MODE_MUTE;
+}
+
+static void osc_send_udp_silence(osc_audio_t* a) {
+    if (!a || a->sock_fd < 0) return;
+    uint8_t pkt[128];
+    size_t len = osc_encode_ifi(pkt, sizeof(pkt), "/iso/weather", 0, 0.0f, 0);
+    if (len > 0u) {
+        osc_send_packet(a, pkt, len);
+        a->last_weather_sent_kind = 0;
+        a->last_weather_sent_int = 0.0f;
+    }
+}
+
+void osc_audio_attach_synth(osc_audio_t* a, synth_audio_t* synth) {
+    if (!a) return;
+    a->synth = synth;
+}
+
+audio_mode_t osc_audio_cycle_mode(audio_mode_t cur) {
+    switch (cur) {
+        case AUDIO_MODE_BUILTIN: return AUDIO_MODE_OSC;
+        case AUDIO_MODE_OSC:     return AUDIO_MODE_MUTE;
+        case AUDIO_MODE_MUTE:
+        default:                 return AUDIO_MODE_BUILTIN;
+    }
+}
+
 void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enabled) {
     memset(a, 0, sizeof(*a));
     a->sock_fd = -1;
@@ -169,6 +201,8 @@ void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enable
 #endif
     a->port = port ? port : (uint16_t)ISO_OSC_DEFAULT_PORT;
     a->enabled = false;
+    a->mode = AUDIO_MODE_MUTE;
+    a->synth = NULL;
     a->last_step_t = -10.0;
     a->last_tread_t = -10.0;
     for (int i = 0; i < 10; i++) a->last_fire_t[i] = -10.0;
@@ -196,12 +230,28 @@ void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enable
 
     if (enabled) {
         a->enabled = osc_open_socket(a);
+        a->mode = a->enabled ? AUDIO_MODE_OSC : AUDIO_MODE_MUTE;
     }
 }
 
 void osc_audio_send_weather(osc_audio_t* a, int weather_kind, float intensity, int thunder_flag) {
     if (!a) return;
-    if (!a->enabled && intensity > 0.0f) return;
+    audio_mode_t eff = osc_effective_mode(a);
+    if (eff == AUDIO_MODE_BUILTIN) {
+        synth_cmd_t cmd = {
+            .kind = SYNTH_CMD_WEATHER,
+            .a = (int8_t)weather_kind,
+            .b = (int8_t)thunder_flag,
+            .pan = 0.0f,
+            .amp = intensity
+        };
+        (void)synth_audio_push(a->synth, &cmd);
+        a->synth_events_sent++;
+        a->last_weather_sent_kind = weather_kind;
+        a->last_weather_sent_int = intensity;
+        return;
+    }
+    if (eff != AUDIO_MODE_OSC && intensity > 0.0f) return;
     uint8_t pkt[128];
     size_t len = osc_encode_ifi(pkt, sizeof(pkt), "/iso/weather", (int32_t)weather_kind, intensity, (int32_t)thunder_flag);
     if (len > 0u) {
@@ -211,22 +261,45 @@ void osc_audio_send_weather(osc_audio_t* a, int weather_kind, float intensity, i
     }
 }
 
+audio_mode_t osc_audio_set_mode(osc_audio_t* a, audio_mode_t mode) {
+    if (!a) return AUDIO_MODE_MUTE;
+    if (mode == AUDIO_MODE_BUILTIN) {
+        if (a->mode == AUDIO_MODE_OSC && a->sock_fd >= 0) {
+            osc_send_udp_silence(a);
+        }
+        if (!a->synth) {
+            a->mode = AUDIO_MODE_MUTE;
+            a->enabled = false;
+            return AUDIO_MODE_MUTE;
+        }
+        a->mode = AUDIO_MODE_BUILTIN;
+        a->enabled = true;
+        a->last_weather_sent_kind = -1;
+        return AUDIO_MODE_BUILTIN;
+    }
+    if (mode == AUDIO_MODE_OSC) {
+        if (!osc_open_socket(a)) {
+            a->mode = AUDIO_MODE_MUTE;
+            a->enabled = false;
+            return AUDIO_MODE_MUTE;
+        }
+        a->mode = AUDIO_MODE_OSC;
+        a->enabled = true;
+        a->last_weather_sent_kind = -1;
+        return AUDIO_MODE_OSC;
+    }
+    if (a->sock_fd >= 0 && (a->mode == AUDIO_MODE_OSC || a->enabled)) {
+        osc_send_udp_silence(a);
+    }
+    a->mode = AUDIO_MODE_MUTE;
+    a->enabled = false;
+    return AUDIO_MODE_MUTE;
+}
+
 bool osc_audio_set_enabled(osc_audio_t* a, bool enabled) {
     if (!a) return false;
-    if (!enabled) {
-        if (a->sock_fd >= 0) {
-            osc_audio_send_weather(a, 0, 0.0f, 0);
-        }
-        a->enabled = false;
-        return false;
-    }
-    if (!osc_open_socket(a)) {
-        a->enabled = false;
-        return false;
-    }
-    a->enabled = true;
-    a->last_weather_sent_kind = -1;
-    return true;
+    (void)osc_audio_set_mode(a, enabled ? AUDIO_MODE_OSC : AUDIO_MODE_MUTE);
+    return a->enabled;
 }
 
 static bool port_already_bound(uint16_t port) {
@@ -258,7 +331,7 @@ static bool port_already_bound(uint16_t port) {
 }
 
 bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path) {
-    if (!a || !a->enabled) return false;
+    if (!a || osc_effective_mode(a) != AUDIO_MODE_OSC) return false;
 
 #ifdef _WIN32
     if (a->win_sc_proc) {
@@ -399,7 +472,7 @@ void osc_audio_shutdown(osc_audio_t* a) {
     if (!a) return;
 #ifdef _WIN32
     if (a->sock_fd >= 0 && a->win_sock != (uintptr_t)INVALID_SOCKET) {
-        osc_audio_send_weather(a, 0, 0.0f, 0);
+        osc_send_udp_silence(a);
         closesocket((SOCKET)a->win_sock);
         a->win_sock = (uintptr_t)INVALID_SOCKET;
         a->sock_fd = -1;
@@ -412,9 +485,10 @@ void osc_audio_shutdown(osc_audio_t* a) {
         a->sc_pid = -1;
     }
     a->enabled = false;
+    a->mode = AUDIO_MODE_MUTE;
 #else
     if (a->sock_fd >= 0) {
-        osc_audio_send_weather(a, 0, 0.0f, 0);
+        osc_send_udp_silence(a);
         close(a->sock_fd);
         a->sock_fd = -1;
     }
@@ -446,6 +520,7 @@ void osc_audio_shutdown(osc_audio_t* a) {
         a->sc_pid = -1;
     }
     a->enabled = false;
+    a->mode = AUDIO_MODE_MUTE;
 #endif
 }
 
@@ -493,7 +568,8 @@ void osc_audio_emit_events_for(
     double now_sec, uint8_t local_faction)
 {
     if (!a || !w) return;
-    if (!a->enabled) {
+    audio_mode_t eff = osc_effective_mode(a);
+    if (eff == AUDIO_MODE_MUTE) {
         units_clear_audio_events(w);
         return;
     }
@@ -529,6 +605,7 @@ void osc_audio_emit_events_for(
         amp = osc_audio_scale_amp(amp, e->intensity);
 
         size_t len = 0u;
+        synth_cmd_t scmd = { 0 };
         switch ((audio_evt_kind_t)e->kind) {
             case AUDIO_EVT_STEP:
                 if (e->flag) {
@@ -538,14 +615,22 @@ void osc_audio_emit_events_for(
                     if (now_sec - a->last_step_t < 0.065) continue;
                     a->last_step_t = now_sec;
                 }
-                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/step", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                if (eff == AUDIO_MODE_BUILTIN) {
+                    scmd = (synth_cmd_t){ .kind = SYNTH_CMD_STEP, .a = (int8_t)e->subtype, .b = (int8_t)e->flag, .pan = pan, .amp = amp };
+                } else {
+                    len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/step", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                }
                 break;
 
             case AUDIO_EVT_FIRE: {
                 int wk = (e->subtype < 10u) ? (int)e->subtype : 0;
                 if (now_sec - a->last_fire_t[wk] < k_fire_cd[wk]) continue;
                 a->last_fire_t[wk] = now_sec;
-                len = osc_encode_iff(pkt, sizeof(pkt), "/iso/fire", (int32_t)wk, pan, amp);
+                if (eff == AUDIO_MODE_BUILTIN) {
+                    scmd = (synth_cmd_t){ .kind = SYNTH_CMD_FIRE, .a = (int8_t)wk, .b = 0, .pan = pan, .amp = amp };
+                } else {
+                    len = osc_encode_iff(pkt, sizeof(pkt), "/iso/fire", (int32_t)wk, pan, amp);
+                }
                 break;
             }
 
@@ -560,7 +645,11 @@ void osc_audio_emit_events_for(
                     if (now_sec - a->last_gore_t < 0.045) continue;
                     a->last_gore_t = now_sec;
                 }
-                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/hit", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                if (eff == AUDIO_MODE_BUILTIN) {
+                    scmd = (synth_cmd_t){ .kind = SYNTH_CMD_HIT, .a = (int8_t)e->subtype, .b = (int8_t)e->flag, .pan = pan, .amp = amp };
+                } else {
+                    len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/hit", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                }
                 break;
 
             case AUDIO_EVT_PSYCH:
@@ -574,19 +663,31 @@ void osc_audio_emit_events_for(
                     if (now_sec - a->last_vet_t < 0.14) continue;
                     a->last_vet_t = now_sec;
                 }
-                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/psych", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                if (eff == AUDIO_MODE_BUILTIN) {
+                    scmd = (synth_cmd_t){ .kind = SYNTH_CMD_PSYCH, .a = (int8_t)e->subtype, .b = (int8_t)e->flag, .pan = pan, .amp = amp };
+                } else {
+                    len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/psych", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                }
                 break;
 
             case AUDIO_EVT_COLLAPSE:
                 if (now_sec - a->last_collapse_t < 0.15) continue;
                 a->last_collapse_t = now_sec;
-                len = osc_encode_iff(pkt, sizeof(pkt), "/iso/collapse", (int32_t)e->subtype, pan, amp);
+                if (eff == AUDIO_MODE_BUILTIN) {
+                    scmd = (synth_cmd_t){ .kind = SYNTH_CMD_COLLAPSE, .a = (int8_t)e->subtype, .b = 0, .pan = pan, .amp = amp };
+                } else {
+                    len = osc_encode_iff(pkt, sizeof(pkt), "/iso/collapse", (int32_t)e->subtype, pan, amp);
+                }
                 break;
 
             case AUDIO_EVT_RELOAD:
                 if (now_sec - a->last_reload_t < 0.042) continue;
                 a->last_reload_t = now_sec;
-                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/reload", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                if (eff == AUDIO_MODE_BUILTIN) {
+                    scmd = (synth_cmd_t){ .kind = SYNTH_CMD_RELOAD, .a = (int8_t)e->subtype, .b = (int8_t)e->flag, .pan = pan, .amp = amp };
+                } else {
+                    len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/reload", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                }
                 break;
 
             case AUDIO_EVT_IMPACT:
@@ -597,25 +698,43 @@ void osc_audio_emit_events_for(
                     if (now_sec - a->last_impact_t < 0.038) continue;
                     a->last_impact_t = now_sec;
                 }
-                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/impact", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                if (eff == AUDIO_MODE_BUILTIN) {
+                    scmd = (synth_cmd_t){ .kind = SYNTH_CMD_IMPACT, .a = (int8_t)e->subtype, .b = (int8_t)e->flag, .pan = pan, .amp = amp };
+                } else {
+                    len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/impact", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                }
                 break;
 
             case AUDIO_EVT_ACTION:
                 if (now_sec - a->last_action_t < 0.095) continue;
                 a->last_action_t = now_sec;
-                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/action", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                if (eff == AUDIO_MODE_BUILTIN) {
+                    scmd = (synth_cmd_t){ .kind = SYNTH_CMD_ACTION, .a = (int8_t)e->subtype, .b = (int8_t)e->flag, .pan = pan, .amp = amp };
+                } else {
+                    len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/action", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                }
                 break;
 
             case AUDIO_EVT_AIR:
                 if (now_sec - a->last_air_t < 0.20) continue;
                 a->last_air_t = now_sec;
-                len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/air", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                if (eff == AUDIO_MODE_BUILTIN) {
+                    scmd = (synth_cmd_t){ .kind = SYNTH_CMD_AIR, .a = (int8_t)e->subtype, .b = (int8_t)e->flag, .pan = pan, .amp = amp };
+                } else {
+                    len = osc_encode_iffi(pkt, sizeof(pkt), "/iso/air", (int32_t)e->subtype, pan, amp, (int32_t)e->flag);
+                }
                 break;
 
             case AUDIO_EVT_WEATHER:
                 break;
         }
-        if (len > 0u) {
+        if (eff == AUDIO_MODE_BUILTIN) {
+            if (scmd.kind != SYNTH_CMD_NONE) {
+                a->last_amp_sent = amp;
+                (void)synth_audio_push(a->synth, &scmd);
+                a->synth_events_sent++;
+            }
+        } else if (len > 0u) {
             a->last_amp_sent = amp;
             osc_send_packet(a, pkt, len);
         }

@@ -7323,6 +7323,132 @@ static void test_synth_all_voices_panning_doppler_and_stealing(void) {
     ASSERT_TRUE(max_peak <= 0.95f);
 }
 
+static void test_osc_audio_builtin_dispatch_and_modes(void) {
+    /* 1. Review Focus #4: AUDIO_MODE_BUILTIN with synth == NULL falls back safely to MUTE */
+    osc_audio_t a;
+    osc_audio_init(&a, "127.0.0.1", 57120, false);
+    ASSERT_EQ_INT(osc_audio_set_mode(&a, AUDIO_MODE_BUILTIN), AUDIO_MODE_MUTE);
+    ASSERT_TRUE(!a.enabled);
+    ASSERT_EQ_INT(a.mode, AUDIO_MODE_MUTE);
+
+    /* 2. Attach synth and verify BUILTIN dispatch honors FOW, spatialization, rate limits */
+    static synth_audio_t s_inst;
+    synth_audio_t* s = &s_inst;
+    synth_audio_init(s, 48000);
+    synth_audio_set_enabled(s, true);
+    osc_audio_attach_synth(&a, s);
+    ASSERT_EQ_INT(osc_audio_set_mode(&a, AUDIO_MODE_BUILTIN), AUDIO_MODE_BUILTIN);
+    ASSERT_TRUE(a.enabled);
+    ASSERT_EQ_INT(a.mode, AUDIO_MODE_BUILTIN);
+    ASSERT_EQ_INT(a.sock_fd, -1);
+
+    /* Must NEVER spawn sclang while in BUILTIN mode */
+    ASSERT_TRUE(!osc_audio_launch_sc(&a, "audio/iso_sokol_audio.scd"));
+
+    map_t* m = (map_t*)calloc(1, sizeof(*m));
+    unit_world_t* w = (unit_world_t*)calloc(1, sizeof(*w));
+    ASSERT_TRUE(m != NULL && w != NULL);
+    map_init(m, 64, 64, TERRAIN_GRASS);
+    units_init(w);
+    w->fog_enabled = true;
+    int uid = units_spawn(w, m, UNIT_SOLDIER, 0u, 32.5f, 32.5f);
+    ASSERT_TRUE(uid >= 0);
+    units_update_fog(w, m);
+    ASSERT_EQ_INT(units_tile_fog(w, 0u, 32, 32), FOG_VISIBLE);
+    ASSERT_EQ_INT(units_tile_fog(w, 0u, 18, 32), FOG_UNEXPLORED);
+
+    iso_vec2_t cam = iso_world_to_screen(32.5f, 32.5f);
+    w->audio_event_count = 0;
+    /* Visible fire (passes) */
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_FIRE, .subtype = 0u, .flag = 0u, .intensity = 128u
+    };
+    /* Duplicate rifle fire at same timestamp (throttled) */
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_FIRE, .subtype = 0u, .flag = 0u, .intensity = 128u
+    };
+    /* Unexplored tile cannon inside viewport (filtered by FOW) */
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 18.5f, .wy = 32.5f, .kind = AUDIO_EVT_FIRE, .subtype = 1u, .flag = 0u, .intensity = 128u
+    };
+    /* Far offscreen tile (culled by spatialize) */
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 62.5f, .wy = 62.5f, .kind = AUDIO_EVT_STEP, .subtype = TERRAIN_GRASS, .flag = 0u, .intensity = 128u
+    };
+    /* Weather + thunder (global, passes) */
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_WEATHER, .subtype = WEATHER_STORM, .flag = 1u, .intensity = 128u
+    };
+
+    osc_audio_emit_events_for(&a, w, cam.x, cam.y, 1.0f, 1280.0f, 720.0f, 5.0, 0u);
+    ASSERT_EQ_INT(a.packets_sent, 0);
+    ASSERT_EQ_INT(a.synth_events_sent, 2);
+    ASSERT_EQ_INT(a.last_weather_sent_kind, WEATHER_STORM);
+    ASSERT_EQ_INT(w->audio_event_count, 0);
+
+    float pcm[2048 * 2];
+    synth_audio_render(s, pcm, 2048, 2);
+    float peak = 0.0f;
+    for (int i = 0; i < 2048 * 2; i++) {
+        ASSERT_TRUE(isfinite(pcm[i]));
+        float v = fabsf(pcm[i]);
+        if (v > peak) peak = v;
+    }
+    ASSERT_TRUE(peak > 0.01f);
+    ASSERT_TRUE(peak <= 0.95f);
+
+    /* Emit remaining event classes in BUILTIN mode */
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_STEP,     .subtype = 2u, .flag = 1u, .intensity = 128u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_HIT,      .subtype = 1u, .flag = 2u, .intensity = 128u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_PSYCH,    .subtype = 2u, .flag = 1u, .intensity = 128u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_COLLAPSE, .subtype = 0u, .flag = 0u, .intensity = 128u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_RELOAD,   .subtype = 1u, .flag = 0u, .intensity = 128u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_IMPACT,   .subtype = 2u, .flag = 1u, .intensity = 128u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_ACTION,   .subtype = 1u, .flag = 0u, .intensity = 128u };
+    w->audio_events[w->audio_event_count++] = (audio_event_t){ .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_AIR,      .subtype = 0u, .flag = 1u, .intensity = 128u };
+    osc_audio_emit_events_for(&a, w, cam.x, cam.y, 1.0f, 1280.0f, 720.0f, 6.0, 0u);
+    ASSERT_EQ_INT(a.synth_events_sent, 10);
+    ASSERT_EQ_INT(a.packets_sent, 0);
+
+    /* 3. Switch to MUTE -> clears events without dispatching; launch_sc remains false */
+    ASSERT_EQ_INT(osc_audio_set_mode(&a, AUDIO_MODE_MUTE), AUDIO_MODE_MUTE);
+    ASSERT_TRUE(!a.enabled);
+    ASSERT_TRUE(!osc_audio_launch_sc(&a, "audio/iso_sokol_audio.scd"));
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_FIRE, .subtype = 0u, .flag = 0u, .intensity = 128u
+    };
+    osc_audio_emit_events_for(&a, w, cam.x, cam.y, 1.0f, 1280.0f, 720.0f, 7.0, 0u);
+    ASSERT_EQ_INT(a.synth_events_sent, 10);
+    ASSERT_EQ_INT(w->audio_event_count, 0);
+
+    /* Re-enable BUILTIN resets last_weather_sent_kind so weather resync triggers immediately */
+    ASSERT_EQ_INT(osc_audio_set_mode(&a, AUDIO_MODE_BUILTIN), AUDIO_MODE_BUILTIN);
+    ASSERT_EQ_INT(a.last_weather_sent_kind, -1);
+
+    /* 4. Legacy dry-run OSC compatibility (a.enabled = true with mode == AUDIO_MODE_MUTE & sock_fd == -1) */
+    osc_audio_t leg;
+    osc_audio_init(&leg, "127.0.0.1", 57120, false);
+    leg.enabled = true;
+    w->audio_events[w->audio_event_count++] = (audio_event_t){
+        .wx = 32.5f, .wy = 32.5f, .kind = AUDIO_EVT_FIRE, .subtype = 0u, .flag = 0u, .intensity = 128u
+    };
+    osc_audio_emit_events_for(&leg, w, cam.x, cam.y, 1.0f, 1280.0f, 720.0f, 8.0, 0u);
+    osc_audio_send_weather(&leg, WEATHER_RAIN, 0.65f, 0);
+    ASSERT_EQ_INT(leg.packets_sent, 2);
+    ASSERT_EQ_INT(leg.synth_events_sent, 0);
+    ASSERT_EQ_INT(leg.last_weather_sent_kind, WEATHER_RAIN);
+
+    /* 5. Mode cycling helper */
+    ASSERT_EQ_INT(osc_audio_cycle_mode(AUDIO_MODE_BUILTIN), AUDIO_MODE_OSC);
+    ASSERT_EQ_INT(osc_audio_cycle_mode(AUDIO_MODE_OSC), AUDIO_MODE_MUTE);
+    ASSERT_EQ_INT(osc_audio_cycle_mode(AUDIO_MODE_MUTE), AUDIO_MODE_BUILTIN);
+
+    osc_audio_shutdown(&a);
+    osc_audio_shutdown(&leg);
+    free(w);
+    free(m);
+}
+
 int main(void) {
 #ifdef BENCH_MODE
     run_benchmarks();
@@ -7415,6 +7541,7 @@ int main(void) {
     RUN_TEST(test_fix_mp_review_findings);
     RUN_TEST(test_synth_ring_weather_reverb_and_rates);
     RUN_TEST(test_synth_all_voices_panning_doppler_and_stealing);
+    RUN_TEST(test_osc_audio_builtin_dispatch_and_modes);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

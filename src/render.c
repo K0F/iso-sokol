@@ -1688,6 +1688,13 @@ static void draw_branch_queue_widget(
     }
 }
 
+static const char* hud_audio_label(const render_view_t* view) {
+    if (!view) return "MUTE";
+    if (view->audio_mode == 1) return "INT";
+    if (view->audio_mode == 2) return "OSC";
+    return view->audio_enabled ? "OSC" : "MUTE";
+}
+
 static void draw_campaign_hud(
     render_state_t* r, const map_t* m, const unit_world_t* w, const path_queue_t* q,
     const atlas_t* atlas, const render_view_t* view,
@@ -1745,33 +1752,35 @@ static void draw_campaign_hud(
         uint32_t our_kia = w->kia_by_faction[lf];
         uint32_t en_kia  = w->kia_by_faction[ef];
         snprintf(buf, sizeof(buf),
-            "TIME:%3.0fs  MP:%s  SIDE:%s  PING:%dms  ENEMY KIA:%u  OUR KIA:%u  WTH:%s %+.0fC  ICE:%.2f",
+            "TIME:%3.0fs  MP:%s  SIDE:%s  PING:%dms  ENEMY KIA:%u  OUR KIA:%u  WTH:%s %+.0fC  ICE:%.2f  AUD:%s",
             c->mission_time, view->mp_is_host ? "HOST" : "CLIENT",
             (lf == 0u) ? "WEST" : "EAST", view->mp_rtt_ms,
             (unsigned)en_kia, (unsigned)our_kia,
-            units_weather_name(w, m), m->temperature_c, m->freeze_level);
+            units_weather_name(w, m), m->temperature_c, m->freeze_level,
+            hud_audio_label(view));
         push_semplice_text(r, atlas, 8.0f, 18.0f, buf, abgr(166, 204, 188, 255));
 
         push_semplice_text(r, atlas, 8.0f, 31.0f,
             "TAB/[HQ]:BASE  R:RETREAT  K:EJECT  RMB:RALLY  F1-F12:PRODUCE  BSP:CANCEL  J:AIR(120REQ)  ENTER:CHAT  ESC:MENU",
             abgr(164, 182, 178, 255));
         push_semplice_text(r, atlas, 8.0f, 44.0f,
-            "CAM:WASD/MMB/Wheel  SEL:LMB/Drag  RMB:Move/Attack/Garrison  E:Rng P:Path G:Grid U:OSC",
+            "CAM:WASD/MMB/Wheel  SEL:LMB/Drag  RMB:Move/Attack/Garrison  E:Rng P:Path G:Grid U:Aud",
             abgr(148, 168, 164, 255));
     } else {
         snprintf(buf, sizeof(buf),
-            "TIME:%3.0fs  ENEMY KIA:%u  OUR KIA:%u  VETS:%d  PROMO:%d  WTH:%s %+.0fC  ICE:%.2f  A*Q:%u",
+            "TIME:%3.0fs  ENEMY KIA:%u  OUR KIA:%u  VETS:%d  PROMO:%d  WTH:%s %+.0fC  ICE:%.2f  A*Q:%u  AUD:%s",
             c->mission_time, (unsigned)c->enemy_kia, (unsigned)c->player_kia,
             c->survivors_count, c->promotions_count,
             units_weather_name(w, m), m->temperature_c, m->freeze_level,
-            (unsigned)(q ? q->count : 0u));
+            (unsigned)(q ? q->count : 0u),
+            hud_audio_label(view));
         push_semplice_text(r, atlas, 8.0f, 18.0f, buf, abgr(166, 204, 188, 255));
 
         push_semplice_text(r, atlas, 8.0f, 31.0f,
             "TAB/[HQ]:BASE  R:RETREAT  K:EJECT  RMB:RALLY  F1-F12:PRODUCE  BSP:CANCEL  J:AIR(120REQ)  ESC:PAUSE",
             abgr(164, 182, 178, 255));
         push_semplice_text(r, atlas, 8.0f, 44.0f,
-            "CAM:WASD/MMB/Wheel  SEL:LMB/Drag  RMB:Move/Attack/Garrison  E:Rng P:Path G:Grid U:OSC SPC",
+            "CAM:WASD/MMB/Wheel  SEL:LMB/Drag  RMB:Move/Attack/Garrison  E:Rng P:Path G:Grid U:Aud SPC",
             abgr(148, 168, 164, 255));
     }
 
@@ -2214,14 +2223,14 @@ static void emit_hud_batch(
     else snprintf(air_buf, sizeof(air_buf), "%.0fs", ceilf(w->air_cd[0]));
 
     snprintf(buf, sizeof(buf),
-        "A* Q:%u AVG:%.0fus  DECALS:%d  FX:%d  FOW:%s  AIR:%s  BRUSH:%s  PATHS:%s  ERANGE:%s  OSC:%s",
+        "A* Q:%u AVG:%.0fus  DECALS:%d  FX:%d  FOW:%s  AIR:%s  BRUSH:%s  PATHS:%s  ERANGE:%s  AUD:%s",
         q->count, w->avg_astar_us,
         w->decal_count, w->particle_count,
         w->fog_enabled ? "ON" : "OFF",
         air_buf,
         k_brush[bm], k_pmode[pm],
         view->show_enemy_ranges ? "ON" : "OFF",
-        view->audio_enabled ? "ON" : "MUTE");
+        hud_audio_label(view));
     push_semplice_text(r, atlas, 8.0f, 17.0f, buf, abgr(168, 204, 188, 255));
 
     if (view->show_hud) {
@@ -2229,7 +2238,7 @@ static void emit_hud_batch(
             "CAM:WASD/MMB/Wheel  SEL:LMB/Drag/DblClick/Bldg  RMB:Move/Garrison/Attack  K:Eject  I:FOW  J:AirStrike  1-4:Army  T:Assault",
             abgr(164, 182, 178, 255));
         push_semplice_text(r, atlas, 8.0f, 39.0f,
-            "ENV: O:Weather Z:Temp  BRUSH: B:Rock R:Road M:Mud L:Forest N:Trench Y:Elev  E:Rng P:Path G:Grid U:OSC [ ]/0:Spd SPC/Q",
+            "ENV: O:Weather Z:Temp  BRUSH: B:Rock R:Road M:Mud L:Forest N:Trench Y:Elev  E:Rng P:Path G:Grid U:Aud [ ]/0:Spd SPC/Q",
             abgr(150, 168, 166, 255));
     }
 

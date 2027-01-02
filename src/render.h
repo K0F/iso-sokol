@@ -46,6 +46,7 @@ typedef struct {
     bool show_hud;
     bool paused;
     bool audio_enabled;
+    int audio_mode;        /* 0=MUTE, 1=BUILTIN(INT), 2=OSC */
     int brush_mode;        /* 0=select, 1=rock, 2=road, 3=mud, 4=forest, 5=trench, 6=elev */
     bool drag_active;
     float drag_x0, drag_y0, drag_x1, drag_y1;

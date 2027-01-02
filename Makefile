@@ -3,6 +3,7 @@ CFLAGS_COMMON := -std=c11 -Wall -Wextra -Isrc
 SOKOL ?= ../sokol
 SHDC ?= $(HOME)/.local/bin/sokol-shdc
 BACKEND ?= gles3
+AUDIO_BACKEND ?= pulse
 
 ifeq ($(BACKEND),glcore)
     BACKEND_DEFS := -DSOKOL_GLCORE
@@ -12,8 +13,16 @@ else
     GL_LIBS := -lEGL -lGLESv2
 endif
 
+ifeq ($(AUDIO_BACKEND),alsa)
+    AUDIO_DEFS := -DSAUDIO_USE_ALSA
+    AUDIO_LIBS := -lasound
+else
+    AUDIO_DEFS :=
+    AUDIO_LIBS := -lpulse-simple -lpulse
+endif
+
 SOKOL_INCS := -I$(SOKOL) -I$(SOKOL)/util
-APP_LIBS := $(GL_LIBS) -lX11 -lXi -lXcursor -ldl -lm -lpthread
+APP_LIBS := $(GL_LIBS) $(AUDIO_LIBS) -lX11 -lXi -lXcursor -ldl -lm -lpthread
 
 # Windows (MinGW-w64) cross-compilation settings
 WIN_CC ?= x86_64-w64-mingw32-gcc
@@ -42,7 +51,7 @@ shader: src/sprite.glsl src/terrain.glsl
 	$(SHDC) -i src/terrain.glsl -o src/terrain.glsl.h -l glsl410:glsl300es:hlsl5 -f sokol --ifdef
 
 iso-sokol: $(APP_SRCS) $(CORE_HDRS) src/sprite.glsl.h src/terrain.glsl.h
-	$(CC) -O2 $(CFLAGS_COMMON) $(BACKEND_DEFS) $(SOKOL_INCS) $(APP_SRCS) -o $@ $(APP_LIBS)
+	$(CC) -O2 $(CFLAGS_COMMON) $(BACKEND_DEFS) $(AUDIO_DEFS) $(SOKOL_INCS) $(APP_SRCS) -o $@ $(APP_LIBS)
 
 iso-sokol.exe: $(APP_SRCS) $(CORE_HDRS) src/sprite.glsl.h src/terrain.glsl.h
 	$(WIN_CC) $(WIN_CFLAGS) $(WIN_BACKEND_DEFS) $(WIN_SOKOL_INCS) $(APP_SRCS) -o $@ $(WIN_LDFLAGS) $(WIN_LIBS)

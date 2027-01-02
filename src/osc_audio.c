@@ -190,6 +190,20 @@ audio_mode_t osc_audio_cycle_mode(audio_mode_t cur) {
     }
 }
 
+audio_mode_t osc_audio_resolve_transition(
+    audio_mode_t target, bool from_user_toggle, bool builtin_ok, bool osc_ok)
+{
+    if (target == AUDIO_MODE_BUILTIN) {
+        if (builtin_ok) return AUDIO_MODE_BUILTIN;
+        if (from_user_toggle && osc_ok) return AUDIO_MODE_OSC;
+        return AUDIO_MODE_MUTE;
+    }
+    if (target == AUDIO_MODE_OSC) {
+        return osc_ok ? AUDIO_MODE_OSC : AUDIO_MODE_MUTE;
+    }
+    return AUDIO_MODE_MUTE;
+}
+
 void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enabled) {
     memset(a, 0, sizeof(*a));
     a->sock_fd = -1;

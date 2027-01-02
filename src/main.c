@@ -20,6 +20,7 @@
 #include "net.h"
 #include "osc_audio.h"
 #include "render.h"
+#include "synth_audio.h"
 #include "units.h"
 
 #define SOKOL_IMPL
@@ -28,6 +29,7 @@
 #include "sokol_glue.h"
 #include "sokol_log.h"
 #include "sokol_time.h"
+#include "sokol_audio.h"
 
 #define SOKOL_GL_IMPL
 #include "util/sokol_gl.h"
@@ -41,6 +43,8 @@ typedef struct {
     render_state_t render;
     render_view_t view;
     osc_audio_t audio;
+    synth_audio_t synth;
+    bool saudio_started;
     campaign_t campaign;
     net_session_t* net;
     char save_path[512];
@@ -89,6 +93,7 @@ typedef struct {
     bool smoke_airstrike;
     bool cli_smoke_campaign;
     bool cli_no_audio;
+    bool cli_sc_audio;
     int slog_errors;
     double last_weather_sync_sec;
 } app_state_t;
@@ -101,6 +106,7 @@ static bool g_cli_smoke_nofow = false;
 static bool g_cli_smoke_airstrike = false;
 static bool g_cli_smoke_campaign = false;
 static bool g_cli_no_audio = false;
+static bool g_cli_sc_audio = false;
 static bool g_cli_mp_host = false;
 static uint16_t g_cli_mp_port = NET_DEFAULT_PORT;
 static char g_cli_mp_join_ip[48] = "";
@@ -114,8 +120,84 @@ static void handle_term_signal(int sig) {
     g_sig_quit = 1;
 }
 
+static void audio_stream_cb(float* buffer, int num_frames, int num_channels, void* user_data) {
+    synth_audio_render((synth_audio_t*)user_data, buffer, num_frames, num_channels);
+}
+
+static bool app_ensure_saudio_started(void) {
+    if (!g_app) return false;
+    if (g_app->saudio_started) return true;
+    synth_audio_init(&g_app->synth, 48000);
+    saudio_setup(&(saudio_desc){
+        .sample_rate = 48000,
+        .num_channels = 2,
+        .buffer_frames = 1024,
+        .stream_userdata_cb = audio_stream_cb,
+        .user_data = &g_app->synth,
+        .logger.func = slog_func
+    });
+    if (!saudio_isvalid()) {
+        saudio_shutdown();
+        return false;
+    }
+    g_app->saudio_started = true;
+    int sr = saudio_sample_rate();
+    if (sr > 0) {
+        synth_audio_set_sample_rate(&g_app->synth, sr);
+    }
+    return true;
+}
+
+static void app_stop_saudio(void) {
+    if (g_app && g_app->saudio_started) {
+        g_app->saudio_started = false;
+        saudio_shutdown();
+    }
+}
+
+static void app_apply_audio_mode(audio_mode_t target, bool from_user_toggle) {
+    if (!g_app) return;
+
+    audio_mode_t final_mode = AUDIO_MODE_MUTE;
+    if (target == AUDIO_MODE_BUILTIN) {
+        bool builtin_ok = app_ensure_saudio_started();
+        bool osc_ok = false;
+        if (!builtin_ok && from_user_toggle) {
+            osc_ok = (osc_audio_set_mode(&g_app->audio, AUDIO_MODE_OSC) == AUDIO_MODE_OSC);
+        }
+        final_mode = osc_audio_resolve_transition(AUDIO_MODE_BUILTIN, from_user_toggle, builtin_ok, osc_ok);
+    } else if (target == AUDIO_MODE_OSC) {
+        if (g_app->saudio_started) synth_audio_set_enabled(&g_app->synth, false);
+        bool osc_ok = (osc_audio_set_mode(&g_app->audio, AUDIO_MODE_OSC) == AUDIO_MODE_OSC);
+        final_mode = osc_audio_resolve_transition(AUDIO_MODE_OSC, from_user_toggle, false, osc_ok);
+    } else {
+        final_mode = AUDIO_MODE_MUTE;
+    }
+
+    if (final_mode == AUDIO_MODE_BUILTIN) {
+        audio_mode_t actual = osc_audio_set_mode(&g_app->audio, AUDIO_MODE_BUILTIN);
+        synth_audio_set_enabled(&g_app->synth, actual == AUDIO_MODE_BUILTIN);
+        final_mode = actual;
+    } else if (final_mode == AUDIO_MODE_OSC) {
+        if (g_app->saudio_started) synth_audio_set_enabled(&g_app->synth, false);
+        audio_mode_t actual = osc_audio_set_mode(&g_app->audio, AUDIO_MODE_OSC);
+        if (actual == AUDIO_MODE_OSC && !g_app->cli_no_audio && g_app->smoke_frames <= 0) {
+            (void)osc_audio_launch_sc(&g_app->audio, "audio/iso_sokol_audio.scd");
+        }
+        final_mode = actual;
+    } else {
+        if (g_app->saudio_started) synth_audio_set_enabled(&g_app->synth, false);
+        (void)osc_audio_set_mode(&g_app->audio, AUDIO_MODE_MUTE);
+    }
+
+    g_app->last_weather_sync_sec = -10.0;
+    g_app->view.audio_mode = (int)final_mode;
+    g_app->view.audio_enabled = (final_mode != AUDIO_MODE_MUTE);
+}
+
 static void atexit_audio_cleanup(void) {
     if (g_app) {
+        app_stop_saudio();
         osc_audio_shutdown(&g_app->audio);
     }
 }
@@ -927,6 +1009,7 @@ static void init(void) {
     g_app->smoke_airstrike = g_cli_smoke_airstrike;
     g_app->cli_smoke_campaign = g_cli_smoke_campaign;
     g_app->cli_no_audio = g_cli_no_audio;
+    g_app->cli_sc_audio = g_cli_sc_audio;
     g_app->last_click_unit_id = -1;
     g_app->net = (net_session_t*)calloc(1, sizeof(net_session_t));
     if (!g_app->net) {
@@ -975,11 +1058,8 @@ static void init(void) {
     if (env_port && atoi(env_port) > 0 && atoi(env_port) <= 65535) {
         osc_port = (uint16_t)atoi(env_port);
     }
-    bool audio_on = !g_app->cli_no_audio && (g_app->smoke_frames <= 0);
-    osc_audio_init(&g_app->audio, "127.0.0.1", osc_port, audio_on);
-    if (audio_on) {
-        (void)osc_audio_launch_sc(&g_app->audio, "audio/iso_sokol_audio.scd");
-    }
+    osc_audio_init(&g_app->audio, "127.0.0.1", osc_port, false);
+    osc_audio_attach_synth(&g_app->audio, &g_app->synth);
 
     atlas_generate(&g_app->atlas);
     render_init(&g_app->render, &g_app->atlas);
@@ -990,10 +1070,19 @@ static void init(void) {
         .show_grid = false,
         .show_hud = true,
         .paused = false,
-        .audio_enabled = (g_app->audio.enabled && g_app->audio.sock_fd >= 0),
+        .audio_enabled = false,
+        .audio_mode = (int)AUDIO_MODE_MUTE,
         .brush_mode = 0,
         .sim_speed = 0.66f
     };
+
+    audio_mode_t start_audio = AUDIO_MODE_BUILTIN;
+    if (g_app->cli_no_audio || g_app->smoke_frames > 0) {
+        start_audio = AUDIO_MODE_MUTE;
+    } else if (g_app->cli_sc_audio) {
+        start_audio = AUDIO_MODE_OSC;
+    }
+    app_apply_audio_mode(start_audio, false);
 
     if (g_cli_mp_host) {
         setup_scenic_world();
@@ -1189,7 +1278,7 @@ static void frame(void) {
         g_app->view.cam_x, g_app->view.cam_y, g_app->view.zoom,
         (float)sapp_width(), (float)sapp_height(), now_sec, g_app->local_faction);
 
-    if (g_app->audio.enabled) {
+    if (g_app->audio.mode != AUDIO_MODE_MUTE) {
         int wk = (int)g_app->world.weather.kind;
         if (wk != g_app->audio.last_weather_sent_kind ||
             (now_sec - g_app->last_weather_sync_sec) >= 2.0) {
@@ -1422,16 +1511,9 @@ static void event(const sapp_event* ev) {
                 case SAPP_KEYCODE_P:
                     g_app->view.path_mode = (g_app->view.path_mode + 1) % 3;
                     break;
-                case SAPP_KEYCODE_U: {
-                    bool want = !g_app->audio.enabled;
-                    osc_audio_set_enabled(&g_app->audio, want);
-                    if (g_app->audio.enabled && !g_app->cli_no_audio && g_app->smoke_frames <= 0) {
-                        (void)osc_audio_launch_sc(&g_app->audio, "audio/iso_sokol_audio.scd");
-                    }
-                    g_app->last_weather_sync_sec = -10.0;
-                    g_app->view.audio_enabled = (g_app->audio.enabled && g_app->audio.sock_fd >= 0);
+                case SAPP_KEYCODE_U:
+                    app_apply_audio_mode(osc_audio_cycle_mode(g_app->audio.mode), true);
                     break;
-                }
                 case SAPP_KEYCODE_G:
                     g_app->view.show_grid = !g_app->view.show_grid;
                     break;
@@ -1852,6 +1934,8 @@ static void cleanup(void) {
     int err_exit = 0;
     if (g_app) {
         err_exit = g_app->slog_errors;
+        /* Stop sokol_audio streaming thread BEFORE freeing g_app->synth */
+        app_stop_saudio();
         if (g_app->net) {
             net_shutdown(g_app->net);
             free(g_app->net);
@@ -1884,6 +1968,8 @@ sapp_desc sokol_main(int argc, char* argv[]) {
             g_cli_smoke_campaign = true;
         } else if (strcmp(argv[i], "--no-audio") == 0) {
             g_cli_no_audio = true;
+        } else if (strcmp(argv[i], "--sc-audio") == 0) {
+            g_cli_sc_audio = true;
         } else if (strcmp(argv[i], "--mp-host") == 0) {
             g_cli_mp_host = true;
             g_cli_mp_port = NET_DEFAULT_PORT;

@@ -60,6 +60,8 @@ void osc_audio_init(osc_audio_t* a, const char* host, uint16_t port, bool enable
 void osc_audio_attach_synth(osc_audio_t* a, synth_audio_t* synth);
 audio_mode_t osc_audio_set_mode(osc_audio_t* a, audio_mode_t mode);
 audio_mode_t osc_audio_cycle_mode(audio_mode_t cur);
+audio_mode_t osc_audio_resolve_transition(
+    audio_mode_t target, bool from_user_toggle, bool builtin_ok, bool osc_ok);
 bool osc_audio_set_enabled(osc_audio_t* a, bool enabled);
 bool osc_audio_launch_sc(osc_audio_t* a, const char* script_path);
 void osc_audio_send_weather(osc_audio_t* a, int weather_kind, float intensity, int thunder_flag);

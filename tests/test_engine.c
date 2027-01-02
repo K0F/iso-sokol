@@ -7449,6 +7449,23 @@ static void test_osc_audio_builtin_dispatch_and_modes(void) {
     free(m);
 }
 
+static void test_audio_mode_cycle_and_fallback(void) {
+    /* Startup (from_user_toggle = false) */
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_BUILTIN, false, true,  true),  AUDIO_MODE_BUILTIN);
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_BUILTIN, false, false, true),  AUDIO_MODE_MUTE);
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_OSC,     false, true,  true),  AUDIO_MODE_OSC);
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_OSC,     false, true,  false), AUDIO_MODE_MUTE);
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_MUTE,    false, true,  true),  AUDIO_MODE_MUTE);
+
+    /* Manual [U] toggle (from_user_toggle = true): anti-deadlock skip to OSC if BUILTIN fails */
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_BUILTIN, true,  true,  true),  AUDIO_MODE_BUILTIN);
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_BUILTIN, true,  false, true),  AUDIO_MODE_OSC);
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_BUILTIN, true,  false, false), AUDIO_MODE_MUTE);
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_OSC,     true,  true,  true),  AUDIO_MODE_OSC);
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_OSC,     true,  true,  false), AUDIO_MODE_MUTE);
+    ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_MUTE,    true,  true,  true),  AUDIO_MODE_MUTE);
+}
+
 int main(void) {
 #ifdef BENCH_MODE
     run_benchmarks();
@@ -7542,6 +7559,7 @@ int main(void) {
     RUN_TEST(test_synth_ring_weather_reverb_and_rates);
     RUN_TEST(test_synth_all_voices_panning_doppler_and_stealing);
     RUN_TEST(test_osc_audio_builtin_dispatch_and_modes);
+    RUN_TEST(test_audio_mode_cycle_and_fallback);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

@@ -7102,6 +7102,227 @@ static void test_synth_ring_weather_reverb_and_rates(void) {
     free(s);
 }
 
+static void synth_verify_single_sound(synth_audio_t* s, const synth_cmd_t* cmd, int max_blocks) {
+    synth_audio_init(s, 48000);
+    synth_audio_set_enabled(s, true);
+    synth_cmd_t quiet_w = { .kind = SYNTH_CMD_WEATHER, .a = 0, .b = 0, .pan = 0.0f, .amp = 0.0f };
+    ASSERT_TRUE(synth_audio_push(s, &quiet_w));
+    float buf[1024 * 2];
+    /* Warm up 10ms master enable ramp with silent weather bed */
+    synth_audio_render(s, buf, 1024, 2);
+
+    ASSERT_TRUE(synth_audio_push(s, cmd));
+    float peak = 0.0f;
+    bool saw_active = false;
+    int blk = 0;
+    for (; blk < max_blocks; blk++) {
+        synth_audio_render(s, buf, 1024, 2);
+        for (int i = 0; i < 1024 * 2; i++) {
+            ASSERT_TRUE(isfinite(buf[i]));
+            float a = fabsf(buf[i]);
+            if (a > peak) peak = a;
+        }
+        int av = synth_audio_active_voices(s);
+        if (av > 0) saw_active = true;
+        if (blk >= 1 && av == 0) break;
+    }
+    ASSERT_TRUE(saw_active || peak > 0.005f);
+    ASSERT_TRUE(peak >= 0.005f);
+    ASSERT_TRUE(peak <= 0.95f);
+    ASSERT_EQ_INT(synth_audio_active_voices(s), 0);
+}
+
+static void test_synth_all_voices_panning_doppler_and_stealing(void) {
+    static synth_audio_t s_inst;
+    synth_audio_t* s = &s_inst;
+
+    /* 1. All 10 event classes / 24+ distinct sounds render finite non-silent audio & auto-release */
+    for (int t = 0; t <= 9; t++) {
+        synth_cmd_t c = { .kind = SYNTH_CMD_STEP, .a = (int8_t)t, .b = 0, .pan = 0.0f, .amp = 0.8f };
+        synth_verify_single_sound(s, &c, 20);
+    }
+    {
+        synth_cmd_t c = { .kind = SYNTH_CMD_STEP, .a = 2, .b = 1, .pan = 0.0f, .amp = 0.8f };
+        synth_verify_single_sound(s, &c, 20);
+    }
+    for (int wk = 0; wk <= 9; wk++) {
+        synth_cmd_t c = { .kind = SYNTH_CMD_FIRE, .a = (int8_t)wk, .b = 0, .pan = 0.0f, .amp = 0.85f };
+        synth_verify_single_sound(s, &c, 70);
+    }
+    {
+        static const int8_t hits[6][2] = { {0,0}, {0,1}, {1,0}, {1,1}, {1,2}, {2,0} };
+        for (int i = 0; i < 6; i++) {
+            synth_cmd_t c = { .kind = SYNTH_CMD_HIT, .a = hits[i][0], .b = hits[i][1], .pan = 0.0f, .amp = 0.85f };
+            synth_verify_single_sound(s, &c, 60);
+        }
+    }
+    {
+        static const int8_t psychs[4][2] = { {0,0}, {1,0}, {2,0}, {2,1} };
+        for (int i = 0; i < 4; i++) {
+            synth_cmd_t c = { .kind = SYNTH_CMD_PSYCH, .a = psychs[i][0], .b = psychs[i][1], .pan = 0.0f, .amp = 0.85f };
+            synth_verify_single_sound(s, &c, 35);
+        }
+    }
+    {
+        synth_cmd_t c = { .kind = SYNTH_CMD_COLLAPSE, .a = 0, .b = 0, .pan = 0.0f, .amp = 0.85f };
+        synth_verify_single_sound(s, &c, 85);
+    }
+    {
+        /* Thunder via WEATHER b=1 with amp=0.0f bed */
+        synth_cmd_t c = { .kind = SYNTH_CMD_WEATHER, .a = 3, .b = 1, .pan = 0.0f, .amp = 0.0f };
+        synth_verify_single_sound(s, &c, 165);
+    }
+    for (int wk = 0; wk <= 9; wk++) {
+        synth_cmd_t c = { .kind = SYNTH_CMD_RELOAD, .a = (int8_t)wk, .b = 0, .pan = 0.0f, .amp = 0.85f };
+        synth_verify_single_sound(s, &c, 35);
+    }
+    {
+        synth_cmd_t c = { .kind = SYNTH_CMD_RELOAD, .a = 0, .b = 1, .pan = 0.0f, .amp = 0.85f };
+        synth_verify_single_sound(s, &c, 25);
+    }
+    {
+        static const int8_t imps[4][2] = { {0,0}, {1,0}, {2,0}, {2,1} };
+        for (int i = 0; i < 4; i++) {
+            synth_cmd_t c = { .kind = SYNTH_CMD_IMPACT, .a = imps[i][0], .b = imps[i][1], .pan = 0.0f, .amp = 0.85f };
+            synth_verify_single_sound(s, &c, 55);
+        }
+    }
+    for (int ak = 0; ak <= 3; ak++) {
+        synth_cmd_t c = { .kind = SYNTH_CMD_ACTION, .a = (int8_t)ak, .b = 0, .pan = 0.0f, .amp = 0.85f };
+        synth_verify_single_sound(s, &c, 25);
+    }
+    {
+        static const int8_t airs[3][2] = { {0,0}, {0,1}, {1,1} };
+        for (int i = 0; i < 3; i++) {
+            synth_cmd_t c = { .kind = SYNTH_CMD_AIR, .a = airs[i][0], .b = airs[i][1], .pan = 0.0f, .amp = 0.85f };
+            synth_verify_single_sound(s, &c, 160);
+        }
+    }
+
+    /* 2. Equal-power stereo panning (pan=-1 -> L>>R, pan=+1 -> R>>L) */
+    float buf[1024 * 2];
+    for (int side = 0; side < 2; side++) {
+        synth_audio_init(s, 48000);
+        synth_audio_set_enabled(s, true);
+        synth_cmd_t qw = { .kind = SYNTH_CMD_WEATHER, .a = 0, .b = 0, .amp = 0.0f };
+        ASSERT_TRUE(synth_audio_push(s, &qw));
+        synth_audio_render(s, buf, 1024, 2);
+
+        synth_cmd_t fire = { .kind = SYNTH_CMD_FIRE, .a = 0, .b = 0, .pan = side ? 1.0f : -1.0f, .amp = 0.85f };
+        ASSERT_TRUE(synth_audio_push(s, &fire));
+        double sq_l = 0.0, sq_r = 0.0;
+        for (int blk = 0; blk < 10; blk++) {
+            synth_audio_render(s, buf, 1024, 2);
+            for (int f = 0; f < 1024; f++) {
+                sq_l += (double)buf[f * 2 + 0] * (double)buf[f * 2 + 0];
+                sq_r += (double)buf[f * 2 + 1] * (double)buf[f * 2 + 1];
+            }
+        }
+        double rms_l = sqrt(sq_l / (10.0 * 1024.0));
+        double rms_r = sqrt(sq_r / (10.0 * 1024.0));
+        if (side == 0) {
+            ASSERT_TRUE(rms_l > rms_r * 2.0);
+        } else {
+            ASSERT_TRUE(rms_r > rms_l * 2.0);
+        }
+    }
+
+    /* 3. Doppler jet flyover stereo sweep: faction=0 L->R, faction=1 R->L */
+    for (int fac = 0; fac < 2; fac++) {
+        synth_audio_init(s, 48000);
+        synth_audio_set_enabled(s, true);
+        synth_cmd_t qw = { .kind = SYNTH_CMD_WEATHER, .a = 0, .b = 0, .amp = 0.0f };
+        ASSERT_TRUE(synth_audio_push(s, &qw));
+        synth_audio_render(s, buf, 1024, 2);
+
+        synth_cmd_t jet = { .kind = SYNTH_CMD_AIR, .a = (int8_t)fac, .b = 1, .pan = 0.0f, .amp = 0.85f };
+        ASSERT_TRUE(synth_audio_push(s, &jet));
+        double early_l = 0.0, early_r = 0.0, late_l = 0.0, late_r = 0.0;
+        int total_frames = 0;
+        for (int blk = 0; blk < 115; blk++) {
+            synth_audio_render(s, buf, 1024, 2);
+            for (int f = 0; f < 1024; f++) {
+                float l = buf[f * 2 + 0], r = buf[f * 2 + 1];
+                ASSERT_TRUE(isfinite(l) && isfinite(r));
+                int idx = total_frames + f;
+                if (idx >= 4800 && idx < 28800) { /* 0.10s..0.60s */
+                    early_l += (double)l * l;
+                    early_r += (double)r * r;
+                } else if (idx >= 84000 && idx < 108000) { /* 1.75s..2.25s */
+                    late_l += (double)l * l;
+                    late_r += (double)r * r;
+                }
+            }
+            total_frames += 1024;
+        }
+        if (fac == 0) {
+            ASSERT_TRUE(early_l > early_r * 1.4);
+            ASSERT_TRUE(late_r > late_l * 1.4);
+        } else {
+            ASSERT_TRUE(early_r > early_l * 1.4);
+            ASSERT_TRUE(late_l > late_r * 1.4);
+        }
+    }
+
+    /* 4. 48-voice saturation & priority stealing */
+    synth_audio_init(s, 48000);
+    synth_audio_set_enabled(s, true);
+    synth_cmd_t qw = { .kind = SYNTH_CMD_WEATHER, .a = 0, .b = 0, .amp = 0.0f };
+    ASSERT_TRUE(synth_audio_push(s, &qw));
+    synth_audio_render(s, buf, 1024, 2);
+
+    synth_cmd_t step_cmd = { .kind = SYNTH_CMD_STEP, .a = 2, .b = 0, .pan = 0.0f, .amp = 0.5f };
+    for (int i = 0; i < 64; i++) ASSERT_TRUE(synth_audio_push(s, &step_cmd));
+    synth_cmd_t hcan = { .kind = SYNTH_CMD_FIRE, .a = 8, .b = 0, .pan = 0.0f, .amp = 0.9f };
+    ASSERT_TRUE(synth_audio_push(s, &hcan));
+    synth_audio_render(s, buf, 64, 2);
+    ASSERT_EQ_INT(synth_audio_active_voices(s), SYNTH_MAX_VOICES);
+    /* After 0.25s all 0.055s footsteps have released, heavy cannon (0.72s) must still be active */
+    for (int blk = 0; blk < 12; blk++) synth_audio_render(s, buf, 1024, 2);
+    ASSERT_TRUE(synth_audio_active_voices(s) >= 1);
+
+    /* Fill 48 Hero COLLAPSE voices, push 10 Foley STEPs -> none of the 48 collapses are stolen */
+    synth_audio_init(s, 48000);
+    synth_audio_set_enabled(s, true);
+    ASSERT_TRUE(synth_audio_push(s, &qw));
+    synth_audio_render(s, buf, 1024, 2);
+    synth_cmd_t col_cmd = { .kind = SYNTH_CMD_COLLAPSE, .a = 0, .b = 0, .pan = 0.0f, .amp = 0.5f };
+    for (int i = 0; i < SYNTH_MAX_VOICES; i++) ASSERT_TRUE(synth_audio_push(s, &col_cmd));
+    for (int i = 0; i < 10; i++) ASSERT_TRUE(synth_audio_push(s, &step_cmd));
+    for (int blk = 0; blk < 14; blk++) synth_audio_render(s, buf, 1024, 2); /* ~0.30s > max step dur */
+    ASSERT_EQ_INT(synth_audio_active_voices(s), SYNTH_MAX_VOICES);
+
+    /* 5. Review Focus #3: sustained battlefield burst stress (200 heavy sounds + full storm) */
+    synth_audio_init(s, 48000);
+    synth_audio_set_enabled(s, true);
+    synth_cmd_t storm = { .kind = SYNTH_CMD_WEATHER, .a = WEATHER_STORM, .b = 1, .pan = 0.0f, .amp = 1.0f };
+    ASSERT_TRUE(synth_audio_push(s, &storm));
+    float max_peak = 0.0f;
+    for (int wave = 0; wave < 20; wave++) {
+        for (int k = 0; k < 10; k++) {
+            synth_cmd_t c = { 0 };
+            c.pan = -1.0f + 0.2f * (float)k;
+            c.amp = 1.2f;
+            if (k < 4) { c.kind = SYNTH_CMD_FIRE; c.a = (int8_t)(k == 0 ? 1 : (k == 1 ? 4 : (k == 2 ? 8 : 9))); }
+            else if (k < 6) { c.kind = SYNTH_CMD_COLLAPSE; }
+            else if (k < 8) { c.kind = SYNTH_CMD_IMPACT; c.a = 2; c.b = (int8_t)(k & 1); }
+            else if (k == 8) { c.kind = SYNTH_CMD_HIT; c.a = 1; c.b = 1; }
+            else { c.kind = SYNTH_CMD_WEATHER; c.a = WEATHER_STORM; c.b = 1; c.amp = 1.0f; }
+            (void)synth_audio_push(s, &c);
+        }
+        for (int blk = 0; blk < 4; blk++) {
+            synth_audio_render(s, buf, 1024, 2);
+            for (int i = 0; i < 1024 * 2; i++) {
+                ASSERT_TRUE(isfinite(buf[i]));
+                float a = fabsf(buf[i]);
+                if (a > max_peak) max_peak = a;
+            }
+        }
+    }
+    ASSERT_TRUE(max_peak > 0.20f);
+    ASSERT_TRUE(max_peak <= 0.95f);
+}
+
 int main(void) {
 #ifdef BENCH_MODE
     run_benchmarks();
@@ -7193,6 +7414,7 @@ int main(void) {
     RUN_TEST(test_mp_loopback_lobby_snapshots_and_fow_honesty);
     RUN_TEST(test_fix_mp_review_findings);
     RUN_TEST(test_synth_ring_weather_reverb_and_rates);
+    RUN_TEST(test_synth_all_voices_panning_doppler_and_stealing);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

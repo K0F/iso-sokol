@@ -25,6 +25,7 @@
 #include "astar.h"
 #include "units.h"
 #include "atlas.h"
+#include "synth_audio.h"
 #include "osc_audio.h"
 #include "campaign.h"
 #include "net.h"
@@ -6958,6 +6959,149 @@ static void run_benchmarks(void) {
 }
 #endif
 
+static void test_synth_ring_weather_reverb_and_rates(void) {
+    synth_audio_t* s = (synth_audio_t*)calloc(1, sizeof(*s));
+    ASSERT_TRUE(s != NULL);
+    synth_audio_init(s, 48000);
+    synth_audio_set_enabled(s, true);
+
+    /* 1. SPSC ring overflow & wrap-around across 4 full 256-slot cycles */
+    synth_cmd_t wcmd = { .kind = SYNTH_CMD_WEATHER, .a = 0, .b = 0, .pan = 0.0f, .amp = 0.18f };
+    int ok_count = 0, fail_count = 0;
+    for (int i = 0; i < 1000; i++) {
+        if (synth_audio_push(s, &wcmd)) ok_count++;
+        else fail_count++;
+    }
+    ASSERT_EQ_INT(ok_count, 256);
+    ASSERT_EQ_INT(fail_count, 744);
+    ASSERT_EQ_INT(synth_audio_dropped_cmds(s), 744u);
+
+    float buf[1024 * 4];
+    synth_audio_render(s, buf, 64, 2);
+    for (int cyc = 0; cyc < 4; cyc++) {
+        for (int i = 0; i < 200; i++) {
+            ASSERT_TRUE(synth_audio_push(s, &wcmd));
+        }
+        synth_audio_render(s, buf, 64, 2);
+    }
+    ASSERT_EQ_INT(synth_audio_dropped_cmds(s), 744u);
+
+    /* 2. Weather bed clear vs storm RMS progression */
+    synth_cmd_t w_clear = { .kind = SYNTH_CMD_WEATHER, .a = WEATHER_CLEAR, .b = 0, .pan = 0.0f, .amp = 0.18f };
+    ASSERT_TRUE(synth_audio_push(s, &w_clear));
+    double clear_sq = 0.0;
+    int clear_n = 0;
+    float clear_peak = 0.0f;
+    for (int blk = 0; blk < 94; blk++) {
+        synth_audio_render(s, buf, 1024, 2);
+        for (int i = 0; i < 1024 * 2; i++) {
+            ASSERT_TRUE(isfinite(buf[i]));
+            float a = fabsf(buf[i]);
+            if (a > clear_peak) clear_peak = a;
+            if (blk >= 82) {
+                clear_sq += (double)buf[i] * (double)buf[i];
+                clear_n++;
+            }
+        }
+    }
+    double rms_clear = sqrt(clear_sq / (double)clear_n);
+    ASSERT_TRUE(rms_clear > 0.002);
+    ASSERT_TRUE(clear_peak <= 0.95f);
+
+    synth_cmd_t w_storm = { .kind = SYNTH_CMD_WEATHER, .a = WEATHER_STORM, .b = 0, .pan = 0.0f, .amp = 1.0f };
+    ASSERT_TRUE(synth_audio_push(s, &w_storm));
+    double storm_sq = 0.0;
+    int storm_n = 0;
+    float storm_peak = 0.0f;
+    for (int blk = 0; blk < 94; blk++) {
+        synth_audio_render(s, buf, 1024, 2);
+        for (int i = 0; i < 1024 * 2; i++) {
+            ASSERT_TRUE(isfinite(buf[i]));
+            float a = fabsf(buf[i]);
+            if (a > storm_peak) storm_peak = a;
+            if (blk >= 82) {
+                storm_sq += (double)buf[i] * (double)buf[i];
+                storm_n++;
+            }
+        }
+    }
+    double rms_storm = sqrt(storm_sq / (double)storm_n);
+    ASSERT_TRUE(rms_storm > rms_clear * 2.5);
+    ASSERT_TRUE(storm_peak <= 0.95f);
+
+    /* 3. Smooth mute ramp -> exact 0.0f silence within 100ms, no click jump */
+    float prev_l = buf[1024 * 2 - 2];
+    float prev_r = buf[1024 * 2 - 1];
+    synth_audio_set_enabled(s, false);
+    float max_jump = 0.0f;
+    float mute_buf[4800 * 2];
+    synth_audio_render(s, mute_buf, 4800, 2);
+    for (int f = 0; f < 4800; f++) {
+        float l = mute_buf[f * 2 + 0];
+        float r = mute_buf[f * 2 + 1];
+        ASSERT_TRUE(isfinite(l) && isfinite(r));
+        float jl = fabsf(l - prev_l);
+        float jr = fabsf(r - prev_r);
+        if (jl > max_jump) max_jump = jl;
+        if (jr > max_jump) max_jump = jr;
+        prev_l = l;
+        prev_r = r;
+    }
+    ASSERT_TRUE(max_jump < 0.35f);
+    for (int i = (4800 - 1024) * 2; i < 4800 * 2; i++) {
+        ASSERT_TRUE(mute_buf[i] == 0.0f);
+    }
+
+    /* 4. Review Focus #1: NaN/Inf/OOB command sanitization */
+    synth_audio_set_enabled(s, true);
+    synth_cmd_t bad_cmds[7] = {
+        { .kind = SYNTH_CMD_WEATHER, .a = -99, .b = -50, .pan = (float)NAN, .amp = (float)INFINITY },
+        { .kind = SYNTH_CMD_WEATHER, .a = 127, .b = 0,   .pan = -(float)INFINITY, .amp = -5.0f },
+        { .kind = SYNTH_CMD_FIRE,    .a = 127, .b = -1,  .pan = (float)NAN, .amp = (float)NAN },
+        { .kind = SYNTH_CMD_STEP,    .a = -50, .b = 100, .pan = 999.0f,     .amp = 999.0f },
+        { .kind = SYNTH_CMD_HIT,     .a = -1,  .b = 99,  .pan = -999.0f,    .amp = (float)INFINITY },
+        { .kind = SYNTH_CMD_RELOAD,  .a = 99,  .b = -5,  .pan = 0.0f,       .amp = 1.0f },
+        { .kind = 250u,              .a = 0,   .b = 0,   .pan = 0.0f,       .amp = 1.0f }
+    };
+    for (int i = 0; i < 7; i++) ASSERT_TRUE(synth_audio_push(s, &bad_cmds[i]));
+    float check_buf[2048 * 2];
+    synth_audio_render(s, check_buf, 2048, 2);
+    for (int i = 0; i < 2048 * 2; i++) {
+        ASSERT_TRUE(isfinite(check_buf[i]) && fabsf(check_buf[i]) <= 0.95f);
+    }
+
+    /* 5. Review Focus #2: odd frame counts, channels 1/2/4, sample rates 44100/48000/96000 */
+    synth_audio_render(s, buf, 0, 2);
+    ASSERT_TRUE(synth_audio_push(s, &w_storm));
+    static const int k_odd_frames[4] = { 1, 7, 137, 1024 };
+    static const int k_chans[3] = { 1, 2, 4 };
+    for (int ci = 0; ci < 3; ci++) {
+        int ch = k_chans[ci];
+        for (int fi = 0; fi < 4; fi++) {
+            int nf = k_odd_frames[fi];
+            memset(buf, 0x5A, sizeof(buf));
+            synth_audio_render(s, buf, nf, ch);
+            for (int f = 0; f < nf; f++) {
+                for (int c = 0; c < ch; c++) {
+                    float v = buf[f * ch + c];
+                    ASSERT_TRUE(isfinite(v) && fabsf(v) <= 0.95f);
+                    if (c >= 2) ASSERT_TRUE(v == 0.0f);
+                }
+            }
+        }
+    }
+    static const int k_rates[3] = { 44100, 96000, 48000 };
+    for (int ri = 0; ri < 3; ri++) {
+        synth_audio_set_sample_rate(s, k_rates[ri]);
+        synth_audio_render(s, check_buf, 2048, 2);
+        for (int i = 0; i < 2048 * 2; i++) {
+            ASSERT_TRUE(isfinite(check_buf[i]) && fabsf(check_buf[i]) <= 0.95f);
+        }
+    }
+
+    free(s);
+}
+
 int main(void) {
 #ifdef BENCH_MODE
     run_benchmarks();
@@ -7048,6 +7192,7 @@ int main(void) {
     RUN_TEST(test_mp_framing_and_map_rle_roundtrip);
     RUN_TEST(test_mp_loopback_lobby_snapshots_and_fow_honesty);
     RUN_TEST(test_fix_mp_review_findings);
+    RUN_TEST(test_synth_ring_weather_reverb_and_rates);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

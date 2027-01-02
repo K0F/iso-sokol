@@ -31,7 +31,7 @@ else
 endif
 WIN_LIBS := $(WIN_GFX_LIBS) -lole32 -lgdi32 -lkernel32 -luser32 -lshell32 -lws2_32 -lm
 
-CORE_SRCS := src/map.c src/astar.c src/units.c src/atlas.c src/osc_audio.c src/campaign.c src/net.c
+CORE_SRCS := src/map.c src/astar.c src/units.c src/atlas.c src/synth_audio.c src/osc_audio.c src/campaign.c src/net.c
 CORE_HDRS := $(wildcard src/*.h)
 APP_SRCS := $(CORE_SRCS) src/render.c src/main.c
 

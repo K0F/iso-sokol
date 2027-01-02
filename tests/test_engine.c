@@ -7466,6 +7466,81 @@ static void test_audio_mode_cycle_and_fallback(void) {
     ASSERT_EQ_INT(osc_audio_resolve_transition(AUDIO_MODE_MUTE,    true,  true,  true),  AUDIO_MODE_MUTE);
 }
 
+static void test_fix_audio_review_findings(void) {
+    static synth_audio_t s_inst;
+    synth_audio_t* s = &s_inst;
+    float buf[1024 * 2];
+
+    /* Important #1: Stale one-shot/thunder commands drained while muted must NOT play on unmute,
+       while weather bed target parameters DO still update for when unmuted. */
+    synth_audio_init(s, 48000);
+    synth_audio_set_enabled(s, true);
+    synth_cmd_t qw = { .kind = SYNTH_CMD_WEATHER, .a = WEATHER_CLEAR, .b = 0, .amp = 0.0f };
+    ASSERT_TRUE(synth_audio_push(s, &qw));
+    synth_audio_render(s, buf, 1024, 2);
+
+    synth_audio_set_enabled(s, false);
+    for (int i = 0; i < 6; i++) synth_audio_render(s, buf, 1024, 2); /* fully silenced */
+
+    synth_cmd_t stale_cannon = { .kind = SYNTH_CMD_FIRE, .a = 8, .b = 0, .pan = 0.0f, .amp = 1.0f };
+    synth_cmd_t stale_thunder = { .kind = SYNTH_CMD_WEATHER, .a = WEATHER_CLEAR, .b = 1, .pan = 0.0f, .amp = 0.0f };
+    ASSERT_TRUE(synth_audio_push(s, &stale_cannon));
+    ASSERT_TRUE(synth_audio_push(s, &stale_thunder));
+    synth_audio_render(s, buf, 1024, 2); /* drained while muted */
+
+    synth_audio_set_enabled(s, true);
+    float peak_after_unmute = 0.0f;
+    for (int blk = 0; blk < 4; blk++) {
+        synth_audio_render(s, buf, 1024, 2);
+        for (int i = 0; i < 1024 * 2; i++) {
+            float v = fabsf(buf[i]);
+            if (v > peak_after_unmute) peak_after_unmute = v;
+        }
+    }
+    ASSERT_EQ_INT(synth_audio_active_voices(s), 0);
+    ASSERT_TRUE(peak_after_unmute == 0.0f);
+
+    /* Weather bed target updated while muted takes effect cleanly once unmuted */
+    synth_audio_set_enabled(s, false);
+    for (int i = 0; i < 6; i++) synth_audio_render(s, buf, 1024, 2);
+    synth_cmd_t storm_bed = { .kind = SYNTH_CMD_WEATHER, .a = WEATHER_STORM, .b = 0, .amp = 1.0f };
+    ASSERT_TRUE(synth_audio_push(s, &storm_bed));
+    synth_audio_render(s, buf, 1024, 2);
+    synth_audio_set_enabled(s, true);
+    double sq = 0.0;
+    for (int blk = 0; blk < 80; blk++) {
+        synth_audio_render(s, buf, 1024, 2);
+        if (blk >= 70) {
+            for (int i = 0; i < 1024 * 2; i++) sq += (double)buf[i] * (double)buf[i];
+        }
+    }
+    ASSERT_TRUE(sqrt(sq / (10.0 * 1024.0 * 2.0)) > 0.01);
+
+    /* Important #2: Voice stealing must NOT steal freshly triggered or attacking hero voices (e.g. AIR flyover) */
+    synth_audio_init(s, 48000);
+    synth_audio_set_enabled(s, true);
+    ASSERT_TRUE(synth_audio_push(s, &qw));
+    synth_audio_render(s, buf, 1024, 2);
+
+    synth_cmd_t can = { .kind = SYNTH_CMD_FIRE, .a = 1, .b = 0, .pan = 0.0f, .amp = 0.85f };
+    for (int i = 0; i < 47; i++) ASSERT_TRUE(synth_audio_push(s, &can));
+    /* Advance ~0.25s so the 47 cannons decay well below initial amplitude */
+    for (int blk = 0; blk < 12; blk++) synth_audio_render(s, buf, 1024, 2);
+
+    /* Trigger 2.35s Doppler jet flyover (0.45s attack, priority 3) + 4 more 0.52s cannons in same batch & mid-attack */
+    synth_cmd_t jet = { .kind = SYNTH_CMD_AIR, .a = 0, .b = 1, .pan = 0.0f, .amp = 0.90f };
+    ASSERT_TRUE(synth_audio_push(s, &jet));
+    ASSERT_TRUE(synth_audio_push(s, &can));
+    ASSERT_TRUE(synth_audio_push(s, &can));
+    synth_audio_render(s, buf, 1024, 2); /* jet is now ~21ms into its 450ms attack */
+    ASSERT_TRUE(synth_audio_push(s, &can));
+    ASSERT_TRUE(synth_audio_push(s, &can));
+
+    /* Advance 0.75s: every 0.52s cannon has ended; ONLY the 2.35s jet flyover can remain active */
+    for (int blk = 0; blk < 36; blk++) synth_audio_render(s, buf, 1024, 2);
+    ASSERT_EQ_INT(synth_audio_active_voices(s), 1);
+}
+
 int main(void) {
 #ifdef BENCH_MODE
     run_benchmarks();
@@ -7560,6 +7635,7 @@ int main(void) {
     RUN_TEST(test_synth_all_voices_panning_doppler_and_stealing);
     RUN_TEST(test_osc_audio_builtin_dispatch_and_modes);
     RUN_TEST(test_audio_mode_cycle_and_fallback);
+    RUN_TEST(test_fix_audio_review_findings);
     printf("Summary: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed ? 1 : 0;
 #endif

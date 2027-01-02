@@ -85,6 +85,7 @@ typedef struct {
     int   lfo_rem;
     int   age_samples;
     int   total_samples;
+    uint32_t birth_seq;
     synth_svf_t   svf0, svf1;
     synth_ringz_t ring[3];
     synth_xline_t xl[3];
@@ -136,6 +137,7 @@ typedef struct synth_audio {
     float           enable_gain;
     bool            was_silenced;
     uint32_t        voice_seed;
+    uint32_t        voice_seq;
 
     synth_voice_t   voices[SYNTH_MAX_VOICES];
     synth_weather_t weather;

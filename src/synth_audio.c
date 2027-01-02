@@ -425,6 +425,7 @@ static synth_voice_t* synth_alloc_voice(synth_audio_t* s, uint8_t priority) {
             memset(&s->voices[i], 0, sizeof(s->voices[i]));
             s->voices[i].active = 1u;
             s->voices[i].priority = priority;
+            s->voices[i].birth_seq = ++s->voice_seq;
             s->voices[i].rng = synth_xorshift(&s->voice_seed);
             if (s->voices[i].rng == 0u) s->voices[i].rng = 0x12345678u;
             return &s->voices[i];
@@ -433,25 +434,36 @@ static synth_voice_t* synth_alloc_voice(synth_audio_t* s, uint8_t priority) {
 
     int best_idx = -1;
     uint8_t best_prio = 255u;
+    bool best_attacking = true;
     float best_energy = 1e30f;
-    int best_age = -1;
+    uint32_t best_seq = 0u;
 
     for (int i = 0; i < SYNTH_MAX_VOICES; i++) {
         const synth_voice_t* v = &s->voices[i];
         if (v->priority > priority) continue;
-        float energy = v->env0.val * v->amp;
+        bool attacking = (v->env0.delay_rem > 0 || v->env0.att_rem > 0);
+        float energy = attacking ? v->amp : (v->env0.val * v->amp);
         bool better = false;
         if (best_idx < 0 || v->priority < best_prio) {
             better = true;
         } else if (v->priority == best_prio) {
-            if (energy < best_energy - 1e-4f) better = true;
-            else if (fabsf(energy - best_energy) <= 1e-4f && v->age_samples > best_age) better = true;
+            if (!attacking && best_attacking) {
+                better = true;
+            } else if (attacking == best_attacking) {
+                if (energy < best_energy - 1e-4f) {
+                    better = true;
+                } else if (fabsf(energy - best_energy) <= 1e-4f &&
+                           (int32_t)(v->birth_seq - best_seq) < 0) {
+                    better = true;
+                }
+            }
         }
         if (better) {
             best_idx = i;
             best_prio = v->priority;
+            best_attacking = attacking;
             best_energy = energy;
-            best_age = v->age_samples;
+            best_seq = v->birth_seq;
         }
     }
     if (best_idx < 0) return NULL;
@@ -460,6 +472,7 @@ static synth_voice_t* synth_alloc_voice(synth_audio_t* s, uint8_t priority) {
     memset(dst, 0, sizeof(*dst));
     dst->active = 1u;
     dst->priority = priority;
+    dst->birth_seq = ++s->voice_seq;
     dst->rng = synth_xorshift(&s->voice_seed);
     if (dst->rng == 0u) dst->rng = 0x9E3779B1u;
     return dst;
@@ -1133,7 +1146,7 @@ static void synth_voice_step_block(synth_audio_t* s, synth_voice_t* v, int n, fl
     }
 }
 
-static void synth_handle_cmd(synth_audio_t* s, const synth_cmd_t* raw) {
+static void synth_handle_cmd(synth_audio_t* s, const synth_cmd_t* raw, bool allow_triggers) {
     synth_cmd_t c = *raw;
     c.pan = isfinite(c.pan) ? synth_clampf(c.pan, -1.0f, 1.0f) : 0.0f;
     c.amp = isfinite(c.amp) ? synth_clampf(c.amp, 0.0f, 2.0f) : 0.0f;
@@ -1144,7 +1157,7 @@ static void synth_handle_cmd(synth_audio_t* s, const synth_cmd_t* raw) {
             s->weather.target_amp = synth_clampf(c.amp, 0.0f, 1.0f);
             s->weather.target_rain = (wk == 1 || wk == 3) ? 1.0f : 0.0f;
             s->weather.target_storm = (wk == 3) ? 1.0f : 0.0f;
-            if (c.b > 0) {
+            if (allow_triggers && c.b > 0) {
                 synth_trigger_voice(s, &c);
             }
             break;
@@ -1158,7 +1171,7 @@ static void synth_handle_cmd(synth_audio_t* s, const synth_cmd_t* raw) {
         case SYNTH_CMD_IMPACT:
         case SYNTH_CMD_ACTION:
         case SYNTH_CMD_AIR:
-            if (c.amp > 1e-4f) {
+            if (allow_triggers && c.amp > 1e-4f) {
                 synth_trigger_voice(s, &c);
             }
             break;
@@ -1167,12 +1180,12 @@ static void synth_handle_cmd(synth_audio_t* s, const synth_cmd_t* raw) {
     }
 }
 
-static void synth_drain_commands(synth_audio_t* s) {
+static void synth_drain_commands(synth_audio_t* s, bool allow_triggers) {
     uint32_t r = atomic_load_explicit(&s->q_read, memory_order_relaxed);
     uint32_t w = atomic_load_explicit(&s->q_write, memory_order_acquire);
     while (r != w) {
         synth_cmd_t cmd = s->queue[r & (SYNTH_CMD_QUEUE_CAP - 1u)];
-        synth_handle_cmd(s, &cmd);
+        synth_handle_cmd(s, &cmd, allow_triggers);
         r++;
     }
     atomic_store_explicit(&s->q_read, r, memory_order_release);
@@ -1252,9 +1265,9 @@ void synth_audio_render(synth_audio_t* s, float* out, int num_frames, int num_ch
         synth_apply_sample_rate(s, req_sr);
     }
 
-    synth_drain_commands(s);
-
     bool enabled = (atomic_load_explicit(&s->target_enabled, memory_order_acquire) != 0);
+    synth_drain_commands(s, enabled);
+
     if (!enabled && s->enable_gain <= 0.0f) {
         if (!s->was_silenced) {
             synth_clear_active_state(s);

@@ -19,7 +19,7 @@ Requires `sokol` headers in `../sokol` (override via `SOKOL=/path/to/sokol`).
 make                        # GLES3 + PulseAudio (default)
 make BACKEND=glcore         # Desktop OpenGL 4.1 Core
 make AUDIO_BACKEND=alsa     # Direct ALSA backend instead of PulseAudio
-make test                   # 89 ASan + UBSan engine & DSP unit tests
+make test                   # 90 ASan + UBSan engine & DSP unit tests
 make bench                  # A* & simulation throughput benchmark
 ```
 

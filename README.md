@@ -1,4 +1,4 @@
-# iso-sokol (`v0.6.0`)
+# iso-sokol (`v0.7.0`)
 
 Lightweight C11 + [Sokol](https://github.com/floooh/sokol) isometric tactical RTS engine with zero external runtime dependencies, procedural pixel sprite atlas, smooth 3D terrain mesh, combined-arms combat, 5-mission campaign with persistent veteran carryover, built-in real-time procedural audio (`sokol_audio`), and optional SuperCollider OSC sonification.
 
